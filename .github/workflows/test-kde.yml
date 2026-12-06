@@ -1,0 +1,35 @@
+name: KDE proxy integration
+
+on:
+  workflow_call:
+
+jobs:
+  kde:
+    name: KDE ${{ matrix.version }} proxy and recovery
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '5'
+            image: ubuntu:24.04
+            packages: libkf5config-bin libkf5kio-dev
+          - version: '6'
+            image: debian:13-slim
+            packages: libkf6config-bin qt6-base-dev libproxy1v5
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install KConfig and real resolver test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential cmake python3 dbus-daemon dbus-bin ${{ matrix.packages }}
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kde-${{ matrix.version }}
+      - name: Test isolated KDE session
+        env:
+          KDE_TEST_VERSION: ${{ matrix.version }}
+        run: bash scripts/test-kde-proxy.sh

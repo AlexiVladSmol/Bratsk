@@ -1,0 +1,50 @@
+name: KWallet Secret Service integration
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kwallet:
+    name: KWallet ${{ matrix.version }} persistence and locking
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '5'
+            image: ubuntu:24.04
+            daemon: kwalletd5
+            packages: libkf5wallet-bin libqca-qt5-2-plugins
+          - version: '6'
+            image: debian:13-slim
+            daemon: kwalletd6
+            packages: kwallet6 libqca-qt6-plugins
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install real KWallet and dialog test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential dbus-x11 xvfb xauth \
+            python3 python3-gi python3-pyatspi at-spi2-core fonts-dejavu-core \
+            ${{ matrix.packages }}
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kwallet-${{ matrix.version }}
+      - name: Test encrypted wallet in isolated sessions
+        shell: bash
+        env:
+          KWALLET_TEST_DAEMON: ${{ matrix.daemon }}
+        run: bash scripts/test-kwallet-linux.sh 2>&1 | tee "$RUNNER_TEMP/kwallet.log"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwallet-${{ matrix.version }}-log
+          path: ${{ runner.temp }}/kwallet.log

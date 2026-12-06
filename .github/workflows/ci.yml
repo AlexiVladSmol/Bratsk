@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  kwallet:
+    uses: ./.github/workflows/test-kwallet.yml
+
+  kde-proxy:
+    uses: ./.github/workflows/test-kde.yml
+
+  linux:
+    name: Linux — тесты и clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y desktop-file-utils libglib2.0-bin
+      - run: desktop-file-validate assets/linux/share/applications/io.github.AlexeiSmol.bratsk.desktop
+      - run: python3 -m unittest discover -s scripts/tests -v
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  linux-secrets:
+    name: Linux — Secret Service persistence
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y dbus-daemon gnome-keyring libglib2.0-bin
+      - run: bash scripts/test-secret-service-linux.sh
+
+  gnome-proxy:
+    name: Linux — GNOME system proxy and recovery
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y dbus-daemon dconf-cli gsettings-desktop-schemas libglib2.0-bin python3-gi glib-networking
+      - run: bash scripts/test-gnome-proxy.sh
+
+  e2e:
+    name: Linux — сквозной тест (Squid, Dante, stunnel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y squid dante-server stunnel4 apache2-utils
+      - run: sudo systemctl stop squid danted || true
+      - run: cargo build -p bratsk-cli
+      - run: sudo -E env "PATH=$PATH" scripts/e2e-linux.sh "$RUNNER_TEMP/e2e"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: ${{ runner.temp }}/e2e/*.log
+
+  windows:
+    name: Windows — тесты, clippy, сборка
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Тесты платформы включают реальные маршруты и системный прокси (раннер — администратор).
+      - run: cargo test --workspace -- --nocapture --test-threads=1
+      - run: cargo build --release -p bratsk-cli -p bratsk-gui
+      - name: Проверка CLI на Windows
+        shell: pwsh
+        run: |
+          ./target/release/bratsk-cli.exe --version
+          ./target/release/bratsk-cli.exe route 8.8.8.8 127.0.0.1
+          ./target/release/bratsk-cli.exe recover --state-dir "$env:RUNNER_TEMP\bratsk-state"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bratsk-windows-x64
+          path: |
+            target/release/bratsk.exe
+            target/release/bratsk-cli.exe

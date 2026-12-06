@@ -1,0 +1,150 @@
+name: Linux release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - "assets/linux/**"
+      - ".github/workflows/release-linux.yml"
+      - ".github/workflows/test-kde.yml"
+      - ".github/workflows/test-kwallet.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  kwallet:
+    uses: ./.github/workflows/test-kwallet.yml
+
+  kde-proxy:
+    uses: ./.github/workflows/test-kde.yml
+
+  release:
+    # Build against glibc 2.35 so ALT Linux with glibc 2.38 can run the archive.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Validate release version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          test "$GITHUB_REF_NAME" = "v$version"
+          test -s "docs/releases/$GITHUB_REF_NAME.md"
+      - name: Install desktop validation tools
+        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils libglib2.0-bin
+      - run: desktop-file-validate assets/linux/share/applications/io.github.AlexeiSmol.bratsk.desktop
+      - run: python3 -m unittest discover -s scripts/tests -v
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Test persistent Linux credentials
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus-daemon gnome-keyring libglib2.0-bin
+          bash scripts/test-secret-service-linux.sh
+      - name: Test GNOME proxy and crash recovery
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus-daemon dconf-cli gsettings-desktop-schemas libglib2.0-bin python3-gi glib-networking
+          bash scripts/test-gnome-proxy.sh
+      - run: bash scripts/package-linux.sh
+      - name: Check glibc compatibility of both release binaries
+        run: python3 scripts/check-linux-abi.py target/release/bratsk target/release/bratsk-cli
+      - name: Smoke test release CLI
+        run: |
+          target/release/bratsk-cli --version
+          target/release/bratsk-cli recover --state-dir "$RUNNER_TEMP/bratsk-state"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bratsk-linux-x86_64
+          path: target/dist/*
+          if-no-files-found: error
+
+  smoke:
+    name: Archive smoke (${{ matrix.image }}, ${{ matrix.display }})
+    needs: release
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'ubuntu:24.04', 'debian:13-slim']
+        display: [x11, wayland]
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bratsk-linux-x86_64
+          path: assets
+      - name: Install runtime and display test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            xvfb xauth xdotool libgl1-mesa-dri libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libxcursor1 libxi6 libxrandr2 dbus-x11 procps weston python3 python3-gi desktop-file-utils libglib2.0-bin x11-utils libegl-mesa0 libwayland-egl1
+      - name: Test extracted binaries without Rust
+        shell: bash
+        run: |
+          archives=(assets/*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          bash scripts/smoke-linux.sh "${archives[0]}" "${{ matrix.display }}"
+
+  e2e:
+    name: Release CLI — Squid / Dante / TLS
+    needs: release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bratsk-linux-x86_64
+          path: assets
+      - name: Install test proxies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squid dante-server stunnel4 apache2-utils
+          sudo systemctl stop squid danted
+      - name: Test the packaged release CLI
+        shell: bash
+        run: |
+          cd assets
+          sha256sum -c *.sha256
+          tar -xzf *.tar.gz
+          binary=$(realpath bratsk-*/bratsk-cli)
+          cd ..
+          sudo env BRATSK_BIN="$binary" bash scripts/e2e-linux.sh "$RUNNER_TEMP/e2e"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-e2e-logs
+          path: ${{ runner.temp }}/e2e/*.log
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [release, smoke, e2e, kde-proxy, kwallet]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bratsk-linux-x86_64
+          path: assets
+      - name: Publish experimental Linux release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" assets/* --verify-tag --prerelease \
+            --title "Bratsk $RELEASE_TAG — Linux x86_64" \
+            --notes-file "docs/releases/$RELEASE_TAG.md"

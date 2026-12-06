@@ -1,0 +1,221 @@
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+
+/// Протокол, на котором говорит прокси-сервер.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyKind {
+    /// HTTP CONNECT (Squid, 3proxy, ...). Только TCP.
+    Http,
+    /// SOCKS5 (Dante, 3proxy, ssh -D). TCP, а также UDP (этап 5).
+    Socks5,
+}
+
+/// Профиль подключения к прокси-серверу.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyProfile {
+    pub name: String,
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// На этапе 3 пароль переедет в диспетчер учётных данных Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// Шифровать соединение с прокси (Squid `https_port`, stunnel перед Dante).
+    #[serde(default)]
+    pub tls: bool,
+    /// Имя для проверки сертификата, если отличается от `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
+    /// Доп. корневой сертификат (PEM) для собственного УЦ организации.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_file: Option<PathBuf>,
+}
+
+impl ProxyProfile {
+    pub fn credentials(&self) -> Option<(&str, &str)> {
+        match (&self.username, &self.password) {
+            (Some(u), p) if !u.is_empty() => Some((u.as_str(), p.as_deref().unwrap_or(""))),
+            _ => None,
+        }
+    }
+
+    /// Краткое описание типа для UI и лога: «HTTP», «SOCKS5+TLS», ...
+    pub fn kind_label(&self) -> String {
+        let base = match self.kind {
+            ProxyKind::Http => "HTTP",
+            ProxyKind::Socks5 => "SOCKS5",
+        };
+        if self.tls {
+            format!("{base}+TLS")
+        } else {
+            base.to_string()
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let err = |m: &str| Err(Error::Config(format!("профиль «{}»: {m}", self.name)));
+        if self.name.trim().is_empty() {
+            return Err(Error::Config("у профиля пустое имя".into()));
+        }
+        if self.host.trim().is_empty() {
+            return err("не указан адрес прокси");
+        }
+        if self.port == 0 {
+            return err("не указан порт");
+        }
+        if self.kind == ProxyKind::Socks5 {
+            if let Some((u, p)) = self.credentials() {
+                if u.len() > 255 || p.len() > 255 {
+                    return err("для SOCKS5 логин и пароль не длиннее 255 байт");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Предупреждение о небезопасной настройке (пароль без шифрования).
+    pub fn security_warning(&self) -> Option<String> {
+        (self.credentials().is_some() && !self.tls).then(|| {
+            format!(
+                "профиль «{}»: логин и пароль передаются прокси без шифрования — \
+                 включите TLS, если сервер это поддерживает",
+                self.name
+            )
+        })
+    }
+}
+
+impl fmt::Debug for ProxyProfile {
+    // Пароль никогда не попадает в лог.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyProfile")
+            .field("name", &self.name)
+            .field("kind", &self.kind_label())
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("tls_server_name", &self.tls_server_name)
+            .field("tls_ca_file", &self.tls_ca_file)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListenConfig {
+    /// Адрес локального прокси (HTTP и SOCKS5 на одном порту).
+    #[serde(default = "default_listen")]
+    pub addr: SocketAddr,
+    /// Имя профиля, через который идёт трафик.
+    pub profile: String,
+    /// Исключения системного прокси (формат Windows `ProxyOverride`):
+    /// эти адреса приложения открывают напрямую, мимо Bratsk.
+    #[serde(default = "default_bypass")]
+    pub bypass: String,
+}
+
+fn default_listen() -> SocketAddr {
+    "127.0.0.1:18080".parse().unwrap()
+}
+
+fn default_bypass() -> String {
+    if cfg!(target_os = "linux") {
+        "localhost;127.0.0.0/8;::1".into()
+    } else {
+        "<local>;localhost;127.*;[::1]".into()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Config {
+    pub listen: ListenConfig,
+    #[serde(default)]
+    pub profiles: Vec<ProxyProfile>,
+}
+
+impl Config {
+    pub fn from_toml(s: &str) -> Result<Self> {
+        let cfg: Config = toml::from_str(s).map_err(|e| Error::Config(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let s = std::fs::read_to_string(path)
+            .map_err(|e| Error::Config(format!("не удалось прочитать {}: {e}", path.display())))?;
+        Self::from_toml(&s)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (i, p) in self.profiles.iter().enumerate() {
+            p.validate()?;
+            if self.profiles[..i].iter().any(|q| q.name == p.name) {
+                return Err(Error::Config(format!("профиль «{}» указан дважды", p.name)));
+            }
+        }
+        self.profile(&self.listen.profile)?;
+        Ok(())
+    }
+
+    pub fn profile(&self, name: &str) -> Result<&ProxyProfile> {
+        self.profiles
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| Error::Config(format!("профиль «{name}» не найден")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+        [listen]
+        profile = "squid"
+
+        [[profiles]]
+        name = "squid"
+        kind = "http"
+        host = "10.0.0.5"
+        port = 3128
+        username = "ivan"
+        password = "secret"
+
+        [[profiles]]
+        name = "dante"
+        kind = "socks5"
+        host = "10.0.0.6"
+        port = 1080
+        tls = true
+    "#;
+
+    #[test]
+    fn parse_sample() {
+        let c = Config::from_toml(SAMPLE).unwrap();
+        assert_eq!(c.listen.addr.port(), 18080);
+        assert_eq!(c.profiles.len(), 2);
+        assert_eq!(c.profile("dante").unwrap().kind_label(), "SOCKS5+TLS");
+        assert!(c.profile("squid").unwrap().security_warning().is_some());
+    }
+
+    #[test]
+    fn debug_hides_password() {
+        let c = Config::from_toml(SAMPLE).unwrap();
+        let s = format!("{:?}", c.profile("squid").unwrap());
+        assert!(!s.contains("secret"), "{s}");
+    }
+
+    #[test]
+    fn unknown_profile_rejected() {
+        let s = SAMPLE.replace("profile = \"squid\"", "profile = \"nope\"");
+        assert!(Config::from_toml(&s).is_err());
+    }
+}

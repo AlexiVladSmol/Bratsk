@@ -1,0 +1,20 @@
+[package]
+name = "bratsk-gui"
+description = "Bratsk — окно приложения"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bratsk"
+path = "src/main.rs"
+
+[dependencies]
+bratsk-core = { path = "../bratsk-core" }
+bratsk-platform = { path = "../bratsk-platform" }
+bratsk-app = { path = "../bratsk-app" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "clipboard", "glow", "x11", "wayland", "accesskit"] }

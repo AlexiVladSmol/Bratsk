@@ -1,0 +1,16 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Bratsk
+GenericName=Proxy client
+GenericName[ru]=Клиент прокси-серверов
+Comment=Connect through HTTP and SOCKS5 proxies
+Comment[ru]=Подключение через HTTP и SOCKS5 прокси
+Exec=bratsk
+Icon=io.github.AlexeiSmol.bratsk
+Terminal=false
+Categories=Network;
+Keywords=proxy;SOCKS;HTTP;network;
+Keywords[ru]=прокси;сеть;SOCKS;HTTP;
+StartupNotify=true
+StartupWMClass=io.github.AlexeiSmol.bratsk

@@ -1,0 +1,151 @@
+{
+  "date": "2026-11-07",
+  "source_base": "4d64227e272546243faba114a8d1248d86cd9339",
+  "source_changes": "glibc baseline and display validation changes accompanying this report",
+  "archive": {
+    "name": "bratsk-v0.1.0-linux-x86_64.tar.gz",
+    "sha256": "3f03d02b5f1503a74152506a2f27a9fa1142e5d6d59f97c18ea2405630b12a20",
+    "published_to_github_releases": false
+  },
+  "binaries": {
+    "bratsk": {
+      "sha256": "8e7c63ab78bfda605b3f6b55ee29385c3aa1d0ee478d51517c6444ef4cef03c3",
+      "required_glibc": "2.35"
+    },
+    "bratsk-cli": {
+      "sha256": "07e837d23c5b33ead4a2020667d16cefcc54b1c6abfc7a3d3e1c2fad384b3b2c",
+      "required_glibc": "2.34"
+    }
+  },
+  "build_environment": "Ubuntu 22.04 x86_64",
+  "archive_smoke": {
+    "Ubuntu 22.04": [
+      "x11",
+      "native-wayland"
+    ]
+  },
+  "e2e": {
+    "environment": "Ubuntu 22.04",
+    "http": true,
+    "socks5": true,
+    "tls": true,
+    "authentication": true,
+    "authentication_rejection": true,
+    "connect_rejection": true
+  },
+  "python_tests": 25,
+  "desktop_versions": {
+    "gnome-keyring": "48.0-1",
+    "gnome-shell": "48.7-0+deb13u2",
+    "kwin-wayland": "4:6.3.6-1",
+    "libkf6config-bin": "6.13.0-2",
+    "mutter-common": "48.7-0+deb13u1",
+    "plasma-workspace": "4:6.3.6-2"
+  },
+  "desktop_flow": {
+    "case": "kde-wayland-scaling",
+    "keyboard": true,
+    "clipboard": true,
+    "profile": true,
+    "zoom": [
+      280,
+      336
+    ],
+    "http": true,
+    "socks5": true,
+    "rollback": true,
+    "restart_credentials": true,
+    "close_rollback": true
+  },
+  "display": {
+    "physical_gpu_tested": false,
+    "backend": "KWin nested Wayland; llvmpipe",
+    "cases": [
+      {
+        "output": "X11-0",
+        "scale": 1,
+        "input_width_px": 280,
+        "new_wayland_frame": true,
+        "mouse_keyboard_save": true
+      },
+      {
+        "output": "X11-0",
+        "scale": 1.25,
+        "input_width_px": 350,
+        "new_wayland_frame": true,
+        "mouse_keyboard_save": true
+      },
+      {
+        "output": "X11-1",
+        "scale": 1,
+        "input_width_px": 280,
+        "new_wayland_frame": true,
+        "mouse_keyboard_save": true
+      },
+      {
+        "output": "X11-0",
+        "scale": 1.5,
+        "input_width_px": 420,
+        "new_wayland_frame": true,
+        "mouse_keyboard_save": true
+      },
+      {
+        "output": "X11-1",
+        "scale": 1,
+        "input_width_px": 280,
+        "new_wayland_frame": true,
+        "mouse_keyboard_save": true
+      },
+      {
+        "output": "X11-0",
+        "scale": 1.75,
+        "input_width_px": 490,
+        "new_wayland_frame": true,
+        "mouse_keyboard_save": true
+      },
+      {
+        "output": "X11-0",
+        "scale": 2,
+        "input_width_px": 560,
+        "new_wayland_frame": true,
+        "mouse_keyboard_save": true
+      },
+      {
+        "output": "X11-1",
+        "scale": 1,
+        "input_width_px": 280,
+        "new_wayland_frame": true,
+        "mouse_keyboard_save": true
+      },
+      {
+        "output": "X11-0",
+        "scale": 1,
+        "input_width_px": 280,
+        "new_wayland_frame": true,
+        "mouse_keyboard_save": true
+      },
+      {
+        "small_window": {
+          "x": 41,
+          "y": 76,
+          "width": 760,
+          "height": 520,
+          "left": 41,
+          "right": 801,
+          "top": 76,
+          "bottom": 596
+        },
+        "scroll_mouse_save": true
+      },
+      {
+        "disabled_output_recovery": true,
+        "mouse_keyboard_save": true
+      }
+    ]
+  },
+  "pending": [
+    "Physical ALT Linux / NVIDIA RTX 5070 Ti / two monitors",
+    "Remote GitHub Actions results",
+    "New GitHub Release"
+  ]
+}

@@ -1,0 +1,29 @@
+[package]
+name = "bratsk-platform"
+description = "Bratsk: ОС-зависимая часть — защищённые сокеты, маршруты, системный прокси, журнал изменений"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bratsk-core = { path = "../bratsk-core" }
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Networking_WinInet",
+    "Win32_System_Console",
+] }
+
+[dev-dependencies]
+tempfile = "3"

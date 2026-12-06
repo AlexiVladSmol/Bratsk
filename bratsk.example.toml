@@ -1,0 +1,36 @@
+# Пример конфигурации Bratsk (этап 1, консольный клиент).
+# Скопируйте в bratsk.toml и поправьте адреса/учётные данные.
+# Файлы *.local.toml игнорируются git — удобно хранить реальные пароли там.
+
+[listen]
+# Локальный прокси: HTTP и SOCKS5 на одном порту.
+addr = "127.0.0.1:18080"
+# Через какой профиль идёт трафик.
+profile = "squid-office"
+
+[[profiles]]
+name = "squid-office"
+kind = "http"            # http | socks5
+host = "10.0.0.5"
+port = 3128
+username = "ivanov"
+password = "change-me"   # на этапе 3 переедет в диспетчер учётных данных Windows
+
+[[profiles]]
+name = "squid-tls"
+kind = "http"
+host = "proxy.example.ru"
+port = 3129
+username = "ivanov"
+password = "change-me"
+tls = true               # шифровать соединение с прокси
+# tls_server_name = "proxy.example.ru"   # если имя в сертификате отличается от host
+# tls_ca_file = "C:/Bratsk/corp-ca.pem"  # корневой сертификат вашего УЦ
+
+[[profiles]]
+name = "dante"
+kind = "socks5"
+host = "10.0.0.6"
+port = 1080
+username = "ivanov"
+password = "change-me"

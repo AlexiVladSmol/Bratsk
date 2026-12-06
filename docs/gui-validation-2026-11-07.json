@@ -1,0 +1,77 @@
+{
+  "date": "2026-11-07",
+  "os": "Debian 13 x86_64",
+  "renderer": "Mesa llvmpipe; nested Wayland compositors",
+  "secret_service": "GNOME Keyring (including KDE sessions)",
+  "archive_sha256": "dd607fafe70ad4d71a376962b2b7aa4229352aa3d34455900ebbae89684e84d8",
+  "packages": {
+    "gnome-keyring": "48.0-1",
+    "gnome-shell": "48.7-0+deb13u2",
+    "kwin-wayland": "4:6.3.6-1",
+    "libkf6config-bin": "6.13.0-2",
+    "mutter-common": "48.7-0+deb13u1",
+    "plasma-workspace": "4:6.3.6-2"
+  },
+  "cases": {
+    "gnome-x11": {
+      "case": "gnome-x11",
+      "keyboard": true,
+      "clipboard": true,
+      "profile": true,
+      "zoom": [
+        280,
+        336
+      ],
+      "http": true,
+      "socks5": true,
+      "rollback": true,
+      "restart_credentials": true,
+      "close_rollback": true
+    },
+    "gnome-wayland": {
+      "case": "gnome-wayland",
+      "keyboard": true,
+      "clipboard": true,
+      "profile": true,
+      "zoom": [
+        280,
+        336
+      ],
+      "http": true,
+      "socks5": true,
+      "rollback": true,
+      "restart_credentials": true,
+      "close_rollback": true
+    },
+    "kde-x11": {
+      "case": "kde-x11",
+      "keyboard": true,
+      "clipboard": true,
+      "profile": true,
+      "zoom": [
+        280,
+        336
+      ],
+      "http": true,
+      "socks5": true,
+      "rollback": true,
+      "restart_credentials": true,
+      "close_rollback": true
+    },
+    "kde-wayland": {
+      "case": "kde-wayland",
+      "keyboard": true,
+      "clipboard": true,
+      "profile": true,
+      "zoom": [
+        280,
+        336
+      ],
+      "http": true,
+      "socks5": true,
+      "rollback": true,
+      "restart_credentials": true,
+      "close_rollback": true
+    }
+  }
+}
