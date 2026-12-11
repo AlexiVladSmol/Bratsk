@@ -62,8 +62,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y squid dante-server stunnel4 apache2-utils
       - run: sudo systemctl stop squid danted || true
-      - run: cargo build -p bratsk-cli
-      - run: sudo -E env "PATH=$PATH" scripts/e2e-linux.sh "$RUNNER_TEMP/e2e"
+      - run: cargo build --locked -p bratsk-cli
+      - run: sudo env "PATH=$PATH" "BRATSK_BIN=$PWD/target/debug/bratsk-cli" scripts/e2e-linux.sh "$RUNNER_TEMP/e2e"
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
