@@ -18,18 +18,19 @@
 аппаратное ускорение ещё предстоит проверить. Отдельно прошла проверка KDE
 Wayland с двумя виртуальными экранами и масштабами 100–200%:
 [результаты и инструкция для ALT Linux / NVIDIA](display-validation-linux.md).
-Методика и ограничения: [gui-validation-linux.md](https://github.com/AlexeiSmol/bratsk/blob/main/docs/gui-validation-linux.md).
+Методика и ограничения: [gui-validation-linux.md](gui-validation-linux.md).
 В v0.2.0 исправлен обмен текстом с другими приложениями.
 
 ## Скачать и запустить
 
-Откройте https://github.com/AlexeiSmol/bratsk/releases и скачайте
+Откройте https://github.com/AlexiVladSmol/Bratsk/releases и скачайте
 `bratsk-v<VERSION>-linux-x86_64.tar.gz` и соответствующий `.sha256`.
 Начиная с v0.2.0 база понижена до Ubuntu 22.04: требуется glibc 2.35
 или новее, x86_64, для GUI — рабочий X11/Wayland и OpenGL. Это устраняет
 ограничение glibc для ALT Linux с glibc 2.38; полный аппаратный прогон ALT
 пока не завершён. Старый опубликованный v0.1.0 по-прежнему требует glibc 2.39.
 Версию своей библиотеки можно узнать командой `getconf GNU_LIBC_VERSION`.
+Если готового архива нет, клиент собирается из исходников: [Сборка и публикация](#сборка-и-публикация).
 
 ```sh
 sha256sum -c bratsk-v<VERSION>-linux-x86_64.tar.gz.sha256
@@ -225,7 +226,7 @@ Bratsk не сможет прочитать или сохранить парол
 Если установлены и GNOME Keyring, и KWallet, Bratsk использует текущего владельца
 имени `org.freedesktop.secrets` в пользовательском D-Bus. Он не переключает
 провайдера автоматически по названию рабочего стола. Методика и зависимости
-для тестов: [проверка KWallet](https://github.com/AlexeiSmol/bratsk/blob/main/docs/kwallet-validation-linux.md).
+для тестов: [проверка KWallet](kwallet-validation-linux.md).
 
 Пароли записываются в default-коллекцию с атрибутами `application=bratsk` и
 `profile=Bratsk/<имя профиля>`. В `settings.toml` пароли GUI не сохраняются;
@@ -258,7 +259,7 @@ ELF к glibc командой `python3 scripts/check-linux-abi.py target/release
 Перед публикацией проверяются SHA256, запуск CLI, установка из архива и запуск окна GUI через desktop-файл на Ubuntu 22.04, Ubuntu 24.04 и Debian 13
 в X11 и нативном Wayland, а также передача трафика через Squid/Dante/stunnel релизным CLI.
 Публикация также требует успешных интеграционных проверок системного прокси KDE 5/6 и хранилища KWallet 5/6.
-Результаты проверки рабочей базы: [отчёт этапа 1](https://github.com/AlexeiSmol/bratsk/blob/main/docs/baseline-v0.1.0.md).
+Результаты проверки рабочей базы: [отчёт этапа 1](baseline-v0.1.0.md).
 Ручной запуск в Actions создаёт скачиваемый artifact. Push тега `v*`
 (например, `v0.2.0`, совпадающего с версией Cargo.toml) дополнительно публикует
 экспериментальный GitHub prerelease с архивом и SHA256 в Assets.
