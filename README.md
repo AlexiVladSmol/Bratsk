@@ -56,6 +56,8 @@ rustup target add x86_64-pc-windows-gnu && apt install gcc-mingw-w64-x86-64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
+Нужен Rust 1.89 или новее.
+
 ## Использование (окно)
 
 Запустите `bratsk.exe`:

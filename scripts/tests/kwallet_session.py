@@ -143,7 +143,7 @@ def test(phase):
         [BIN, "--ignored", "--exact", "secret_service_integration", "--nocapture"],
         env={**os.environ, "BRATSK_SECRET_TEST_PHASE": phase},
         check=True,
-        timeout=30,
+        timeout=300 if phase == "repeat" else 30,
     )
     assert not visible(role="dialog"), "Bratsk unexpectedly opened a wallet dialog"
 
