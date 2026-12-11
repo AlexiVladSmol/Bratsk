@@ -5,7 +5,8 @@
 # Требования (проверено на Ubuntu 24.04, запуск от root в одноразовой среде):
 #   apt-get install squid dante-server stunnel4 apache2-utils openssl
 # Использование: scripts/e2e-linux.sh [рабочий_каталог]
-# BRATSK_BIN=/absolute/path/bratsk-cli — проверить готовый бинарник без Rust.
+# BRATSK_BIN=/absolute/path/bratsk-cli — проверить готовый бинарник без сборки.
+# Без BRATSK_BIN под root сборка выполняется от SUDO_USER, а не от root.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,10 +35,37 @@ for port in 13128 13129 11080 11443 18000 18080; do
   fi
 done
 
+build_cli() {
+  echo "== сборка"
+  if [[ "$(id -u)" -ne 0 ]]; then
+    (cd "$ROOT" && cargo build --locked -q -p bratsk-cli)
+    return
+  fi
+  if [[ -z "${SUDO_USER:-}" || "${SUDO_USER}" == "root" ]]; then
+    echo "запуск под root без SUDO_USER: соберите bratsk-cli от пользователя" >&2
+    echo "и передайте его через BRATSK_BIN=/путь/к/bratsk-cli" >&2
+    exit 2
+  fi
+  local user_home
+  user_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+  if [[ -z "$user_home" ]]; then
+    echo "не удалось определить домашний каталог $SUDO_USER: задайте BRATSK_BIN" >&2
+    exit 2
+  fi
+  echo "   от пользователя $SUDO_USER"
+  sudo -u "$SUDO_USER" env HOME="$user_home" \
+    PATH="$user_home/.cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+    bash -c 'cd "$1" && cargo build --locked -q -p bratsk-cli' _ "$ROOT"
+}
+
 if [[ -z "${BRATSK_BIN:-}" ]]; then
-  echo "== сборка"; (cd "$ROOT" && cargo build --locked -q -p bratsk-cli)
+  build_cli
 fi
-[[ -x "$BIN" ]] || { echo "нет исполняемого файла: $BIN" >&2; exit 2; }
+[[ -x "$BIN" ]] || {
+  echo "нет исполняемого файла: $BIN" >&2
+  echo "соберите его от пользователя или задайте BRATSK_BIN=/путь/к/bratsk-cli" >&2
+  exit 2
+}
 
 echo "== целевой HTTP-сервер :18000 (IPv4 и IPv6: localhost может разрешаться в ::1)"
 mkdir -p "$WORK/www" && echo "hello-from-target" > "$WORK/www/index.html"
