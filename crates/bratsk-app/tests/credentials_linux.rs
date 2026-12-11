@@ -65,6 +65,17 @@ fn secret_service_integration() {
         "read-after-lock" => {
             assert_eq!(store.get(&key).unwrap().as_deref(), Some("keep-when-locked"));
         }
+        "repeat" => {
+            // KWallet 6 rejects DH public keys shorter than 128 bytes. A key with
+            // leading zero bytes occurred about once in 256 connections before
+            // secret-service 6 padded it; 500 attempts make a regression visible.
+            for attempt in 1..=500 {
+                let service = SecretService::connect(EncryptionType::Dh)
+                    .unwrap_or_else(|error| panic!("подключение {attempt} из 500: {error}"));
+                let collection = service.get_default_collection().expect("default collection");
+                collection.ensure_unlocked().expect("unlocked collection");
+            }
+        }
         "no-default" | "missing-default" => {
             if phase == "no-default" {
                 let service = SecretService::connect(EncryptionType::Dh).unwrap();

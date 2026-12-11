@@ -38,11 +38,14 @@ CONF
 # Prefer our daemon even when GNOME Keyring is installed on the test machine.
 printf '[D-BUS Service]\nName=org.freedesktop.secrets\nExec=%s\n' "$BRATSK_KWALLET_DAEMON" \
   > "$XDG_DATA_HOME/dbus-1/services/org.freedesktop.secrets.service"
-for phase in write replace delete locked after-lock no-default; do
+for phase in write replace delete locked after-lock repeat no-default; do
   echo "KWallet phase: $phase"
+  # 500 DH connections take longer than the functional phases.
+  phase_timeout=90
+  [[ "$phase" == "repeat" ]] && phase_timeout=300
   # New client, daemon and bus each time; the same encrypted wallet stays on disk.
-  timeout 90 xvfb-run -a dbus-run-session -- python3 "$ROOT/scripts/tests/kwallet_session.py" "$BIN" "$phase"
+  timeout "$phase_timeout" xvfb-run -a dbus-run-session -- python3 "$ROOT/scripts/tests/kwallet_session.py" "$BIN" "$phase"
 done
 BRATSK_SECRET_TEST_PHASE=unavailable DBUS_SESSION_BUS_ADDRESS="unix:path=$WORK/missing-bus" \
   "$BIN" --ignored --exact secret_service_integration --nocapture
-echo 'PASS KWallet persistence, replacement, deletion, locking and unavailable service'
+echo 'PASS KWallet persistence, replacement, deletion, locking, 500 DH connections and unavailable service'
