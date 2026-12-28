@@ -82,10 +82,61 @@ pub mod windows {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn last_error(what: &str) -> io::Error {
-        let code = unsafe { GetLastError() };
+    fn os_error(what: &str, code: u32) -> io::Error {
         let e = io::Error::from_raw_os_error(code as i32);
         io::Error::new(e.kind(), format!("{what}: {e}"))
+    }
+
+    fn invalid_secret(reason: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Повреждённые данные пароля в диспетчере учётных данных: {reason}."),
+        )
+    }
+
+    /// Освобождает запись, полученную через `CredReadW`, ровно один раз.
+    struct CredentialGuard(*mut CREDENTIALW);
+
+    impl Drop for CredentialGuard {
+        fn drop(&mut self) {
+            unsafe { CredFree(self.0 as *const _) };
+        }
+    }
+
+    /// Декодирует blob пароля (UTF-16LE без завершающего нуля).
+    ///
+    /// `size == 0` — пустой пароль; `blob` при этом не разыменовывается и
+    /// может быть пустым. При `size > 0` указатель не может быть пустым, а
+    /// выравнивание не требуется: байты читаются как `u8` и собираются в
+    /// `u16` вручную. Нечётная длина и повреждённый UTF-16 — явная ошибка без
+    /// значения пароля в тексте.
+    ///
+    /// # Safety
+    ///
+    /// Если `size` не равно нулю, `blob` должен быть пригоден для чтения
+    /// `size` байт. Если `size == 0`, `blob` не используется.
+    pub(crate) unsafe fn decode_credential_blob(blob: *const u8, size: u32) -> io::Result<String> {
+        if size == 0 {
+            return Ok(String::new());
+        }
+        if blob.is_null() {
+            return Err(invalid_secret("ненулевая длина без данных"));
+        }
+        if size & 1 != 0 {
+            return Err(invalid_secret("нечётная длина"));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(blob, size as usize) };
+        let mut words = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            words.push(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        match String::from_utf16(&words) {
+            Ok(secret) => Ok(secret),
+            Err(_) => {
+                words.iter_mut().for_each(|w| *w = 0);
+                Err(invalid_secret("неверная кодировка UTF-16"))
+            }
+        }
     }
 
     impl SecretStore for CredentialManager {
@@ -94,20 +145,24 @@ pub mod windows {
             let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
             let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) };
             if ok == 0 {
-                if unsafe { GetLastError() } == ERROR_NOT_FOUND {
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NOT_FOUND {
                     return Ok(None);
                 }
-                return Err(last_error("чтение пароля из диспетчера учётных данных"));
+                return Err(os_error("чтение пароля из диспетчера учётных данных", code));
             }
-            // Пароль хранится как UTF-16 без завершающего нуля.
-            let secret = unsafe {
-                let c = &*cred;
-                let n = c.CredentialBlobSize as usize / 2;
-                let words = std::slice::from_raw_parts(c.CredentialBlob as *const u16, n);
-                let s = String::from_utf16_lossy(words);
-                CredFree(cred as *const _);
-                s
+            if cred.is_null() {
+                return Err(io::Error::other(
+                    "чтение пароля из диспетчера учётных данных: пустой указатель на запись",
+                ));
+            }
+            // Ресурс освобождается ровно один раз при любом исходе декодирования.
+            let guard = CredentialGuard(cred);
+            let (blob, size) = {
+                let c = unsafe { &*guard.0 };
+                (c.CredentialBlob as *const u8, c.CredentialBlobSize)
             };
+            let secret = unsafe { decode_credential_blob(blob, size) }?;
             Ok(Some(secret))
         }
 
@@ -115,10 +170,16 @@ pub mod windows {
             let mut target = wide(key);
             let mut user = wide("bratsk");
             let mut blob: Vec<u16> = secret.encode_utf16().collect();
+            let size = u32::try_from(blob.len()).ok().and_then(|n| n.checked_mul(2)).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "пароль слишком длинный для диспетчера учётных данных",
+                )
+            })?;
             let cred = CREDENTIALW {
                 Type: CRED_TYPE_GENERIC,
                 TargetName: target.as_mut_ptr(),
-                CredentialBlobSize: (blob.len() * 2) as u32,
+                CredentialBlobSize: size,
                 CredentialBlob: blob.as_mut_ptr() as *mut u8,
                 Persist: CRED_PERSIST_LOCAL_MACHINE,
                 UserName: user.as_mut_ptr(),
@@ -128,7 +189,8 @@ pub mod windows {
             // Затираем копию пароля в памяти.
             blob.iter_mut().for_each(|w| *w = 0);
             if ok == 0 {
-                return Err(last_error("запись пароля в диспетчер учётных данных"));
+                let code = unsafe { GetLastError() };
+                return Err(os_error("запись пароля в диспетчер учётных данных", code));
             }
             Ok(())
         }
@@ -136,8 +198,11 @@ pub mod windows {
         fn delete(&self, key: &str) -> io::Result<()> {
             let target = wide(key);
             let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
-            if ok == 0 && unsafe { GetLastError() } != ERROR_NOT_FOUND {
-                return Err(last_error("удаление пароля из диспетчера учётных данных"));
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                if code != ERROR_NOT_FOUND {
+                    return Err(os_error("удаление пароля из диспетчера учётных данных", code));
+                }
             }
             Ok(())
         }
