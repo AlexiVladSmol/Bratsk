@@ -1,6 +1,6 @@
 //! Настройки приложения (`settings.toml`). Пароли в файл не пишутся — они в [`SecretStore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -290,6 +290,64 @@ fn move_to_corrupt(path: &Path) -> io::Result<()> {
     fs::rename(path, &corrupt).map_err(|e| {
         io::Error::new(e.kind(), format!("не удалось сохранить копию текущего файла {}: {e}", path.display()))
     })
+}
+
+fn collect_profile_keys(settings: &Settings, out: &mut BTreeSet<String>) {
+    for profile in &settings.profiles {
+        out.insert(profile_key(&profile.name));
+    }
+}
+
+fn add_profile_keys_from_file(fs: &dyn SettingsFs, path: &Path, out: &mut BTreeSet<String>) {
+    let Ok(bytes) = fs.read_file(path) else {
+        return;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    let Ok(settings) = toml::from_str::<Settings>(&text) else {
+        return;
+    };
+    collect_profile_keys(&settings, out);
+}
+
+/// Проверяет весь набор ключей маркера до любых изменений: каждый ключ должен
+/// принадлежать пространству имён приложения и подтверждаться профилем из
+/// файла настроек, резервной копии, временного файла или сохранённой копии
+/// текущего файла. Это пропускает штатные добавление, удаление и переименование
+/// профилей, но не позволяет маркеру удалить посторонний секрет. Сообщение об
+/// отказе не содержит имён ключей и значений.
+fn verify_pending_keys_confirmed(
+    fs: &dyn SettingsFs,
+    path: &Path,
+    backup_settings: Option<&Settings>,
+    keys: &[String],
+) -> io::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut confirmed = BTreeSet::new();
+    if let Some(settings) = backup_settings {
+        collect_profile_keys(settings, &mut confirmed);
+    }
+    add_profile_keys_from_file(fs, path, &mut confirmed);
+    add_profile_keys_from_file(fs, &temp_path(path), &mut confirmed);
+    add_profile_keys_from_file(fs, &corrupt_backup_path(path), &mut confirmed);
+    if keys.iter().all(|key| confirmed.contains(key)) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "маркер незавершённого сохранения {} содержит ключи, не подтверждённые профилями приложения; \
+             удаление паролей и изменение файлов отменены; проверьте файл настроек {} и резервную копию {} \
+             либо выполните явный сброс с сохранением текущего файла в {}",
+            pending_path(path).display(),
+            path.display(),
+            backup_path(path).display(),
+            corrupt_backup_path(path).display()
+        ),
+    ))
 }
 
 fn clear_pending_secrets(secrets: &dyn SecretStore, keys: &[String]) -> io::Result<()> {
@@ -600,7 +658,7 @@ impl Settings {
                 format!("резервная копия {} не является корректным UTF-8", bak.display()),
             )
         })?;
-        toml::from_str::<Settings>(&text).map_err(|e| {
+        let backup_settings: Settings = toml::from_str(&text).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: {}", bak.display(), describe_toml_error(&text, &e)),
@@ -609,7 +667,10 @@ impl Settings {
         let pending = read_pending_state(&fs, path);
         match &pending {
             PendingState::Absent => {}
-            PendingState::Present(keys) => clear_pending_secrets(secrets, keys)?,
+            PendingState::Present(keys) => {
+                verify_pending_keys_confirmed(&fs, path, Some(&backup_settings), keys)?;
+                clear_pending_secrets(secrets, keys)?;
+            }
             PendingState::Invalid(reason) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -673,7 +734,7 @@ impl Settings {
             PendingState::Present(keys) => keys,
         };
         let bak = backup_path(path);
-        let backup_text = match fs.read_file(&bak) {
+        let backup = match fs.read_file(&bak) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|_| {
                     io::Error::new(
@@ -681,13 +742,13 @@ impl Settings {
                         format!("резервная копия {} не является корректным UTF-8", bak.display()),
                     )
                 })?;
-                toml::from_str::<Settings>(&text).map_err(|e| {
+                let settings = toml::from_str::<Settings>(&text).map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("{}: {}", bak.display(), describe_toml_error(&text, &e)),
                     )
                 })?;
-                Some(text)
+                Some((text, settings))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -697,9 +758,10 @@ impl Settings {
                 ));
             }
         };
+        verify_pending_keys_confirmed(&fs, path, backup.as_ref().map(|(_, s)| s), &keys)?;
         clear_pending_secrets(secrets, &keys)?;
-        match backup_text {
-            Some(text) => {
+        match backup {
+            Some((text, _)) => {
                 let same = fs.read_file(path).map(|b| b == text.as_bytes()).unwrap_or(false);
                 if !same {
                     move_to_corrupt(path)?;
