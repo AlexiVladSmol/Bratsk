@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +72,10 @@ pub struct Settings {
     /// Ошибки чтения секретов: блокируют сохранение, чтобы не стереть непрочитанные пароли.
     #[serde(skip)]
     pub secret_load_errors: BTreeMap<String, String>,
+    /// Ошибка чтения или разбора файла настроек: блокирует перезапись файла,
+    /// чтобы не затереть повреждённый оригинал без явного действия пользователя.
+    #[serde(skip)]
+    pub file_load_error: Option<String>,
 }
 
 fn default_listen() -> SocketAddr {
@@ -98,8 +102,210 @@ impl Default for Settings {
             check_target: default_check_target(),
             profiles: Vec::new(),
             secret_load_errors: BTreeMap::new(),
+            file_load_error: None,
         }
     }
+}
+
+/// Файловые операции, которые выполняет загрузка и сохранение настроек.
+///
+/// Типаж выделен, чтобы проверять отказы записи, синхронизации, замены файла
+/// и отката подменной реализацией без изменения реальной файловой системы.
+pub trait SettingsFs {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()>;
+    fn read_file(&self, path: &Path) -> io::Result<Vec<u8>>;
+    fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()>;
+    fn sync_file(&self, path: &Path) -> io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+}
+
+/// Реальная файловая система для [`SettingsFs`].
+pub struct RealFs;
+
+impl SettingsFs for RealFs {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)
+    }
+
+    fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
+    fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let mut file = fs::File::create(path)?;
+        file.write_all(data)?;
+        file.flush()
+    }
+
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        fs::OpenOptions::new().write(true).open(path)?.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            fs::File::open(dir)?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Временный файл рядом с `settings.toml` (до синхронизации и замены).
+fn temp_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.tmp")
+}
+
+/// Резервная копия предыдущих настроек без паролей (`settings.toml.bak`).
+pub fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.bak")
+}
+
+/// Копия повреждённого файла, сохраняемая при явном сбросе (`settings.toml.corrupt`).
+pub fn corrupt_backup_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.corrupt")
+}
+
+/// Описывает ошибку TOML без цитирования содержимого файла: в строке может
+/// оказаться пароль, а секреты не должны попадать в сообщения об ошибках.
+fn describe_toml_error(text: &str, e: &toml::de::Error) -> String {
+    match e.span() {
+        Some(span) => {
+            let start = span.start.min(text.len());
+            let prefix = text.get(..start).unwrap_or("");
+            let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+            let col = prefix.rsplit('\n').next().map(|s| s.chars().count()).unwrap_or(0) + 1;
+            format!("ошибка разбора TOML в строке {line}, столбце {col}")
+        }
+        None => "ошибка разбора TOML".into(),
+    }
+}
+
+/// Имя профиля из ключа хранилища для сообщений об ошибках (без секрета).
+fn display_key(key: &str) -> &str {
+    key.strip_prefix("Bratsk/").unwrap_or(key)
+}
+
+enum SecretChange {
+    Set { key: String, old: Option<String>, new: String },
+    Delete { key: String, old: String },
+}
+
+fn rollback_sets(secrets: &dyn SecretStore, applied: &[(String, Option<String>)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (key, old) in applied.iter().rev() {
+        let res = match old {
+            Some(value) => secrets.set(key, value),
+            None => secrets.delete(key),
+        };
+        if let Err(e) = res {
+            failures.push(format!("пароль «{}»: {e}", display_key(key)));
+        }
+    }
+    failures
+}
+
+fn rollback_deletes(secrets: &dyn SecretStore, applied: &[(String, String)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (key, old) in applied.iter().rev() {
+        if let Err(e) = secrets.set(key, old) {
+            failures.push(format!("пароль «{}»: {e}", display_key(key)));
+        }
+    }
+    failures
+}
+
+/// Возвращает прежний файл настроек после частично выполненного сохранения.
+fn rollback_file(fs: &dyn SettingsFs, path: &Path, old_bytes: &Option<Vec<u8>>, tmp: &Path) -> Vec<String> {
+    let mut failures = Vec::new();
+    match old_bytes {
+        Some(old) => {
+            if let Err(e) = fs.write_file(tmp, old) {
+                failures.push(format!("восстановление файла настроек: {e}"));
+                let _ = fs.remove_file(tmp);
+                return failures;
+            }
+            if let Err(e) = fs.sync_file(tmp) {
+                failures.push(format!("синхронизация восстановленного файла: {e}"));
+            }
+            match fs.rename(tmp, path) {
+                Ok(()) => {}
+                Err(e) => {
+                    failures.push(format!("замена файла настроек при откате: {e}"));
+                    let _ = fs.remove_file(tmp);
+                    return failures;
+                }
+            }
+        }
+        None => {
+            if let Err(e) = fs.remove_file(path) {
+                failures.push(format!("удаление нового файла настроек при откате: {e}"));
+            }
+        }
+    }
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            if let Err(e) = fs.sync_dir(dir) {
+                failures.push(format!("синхронизация каталога при откате: {e}"));
+            }
+        }
+    }
+    failures
+}
+
+fn save_failure(primary: String, rollback_failures: Vec<String>, path: &Path, bak: &Path) -> io::Error {
+    if rollback_failures.is_empty() {
+        io::Error::other(format!(
+            "не удалось сохранить настройки: {primary}; прежние настройки и пароли восстановлены"
+        ))
+    } else {
+        io::Error::other(format!(
+            "неустранимая ошибка сохранения настроек: {primary}; откат выполнен не полностью: {}; \
+             проверьте файл {} и резервную копию {} (пароли в резервную копию не записываются)",
+            rollback_failures.join("; "),
+            path.display(),
+            bak.display()
+        ))
+    }
+}
+
+/// Сериализует прежние настройки для резервной копии без паролей.
+fn sanitize_for_backup(bytes: &[u8], path: &Path) -> io::Result<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("файл настроек {} не является корректным UTF-8", path.display()),
+        )
+    })?;
+    let mut old: Settings = toml::from_str(text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {}", path.display(), describe_toml_error(text, &e)),
+        )
+    })?;
+    for p in &mut old.profiles {
+        p.password = None;
+    }
+    toml::to_string_pretty(&old)
+        .map(String::into_bytes)
+        .map_err(|_| io::Error::other("не удалось сериализовать резервную копию настроек"))
 }
 
 impl Settings {
@@ -113,15 +319,40 @@ impl Settings {
     }
 
     /// Загружает настройки и подставляет пароли из хранилища.
-    /// Нет файла — настройки по умолчанию.
+    ///
+    /// Нет файла — настройки по умолчанию. Повреждённый файл не изменяется:
+    /// возвращаются настройки по умолчанию с ошибкой в [`Settings::file_load_error`],
+    /// а сохранение блокируется до явного сброса или восстановления.
     pub fn load(path: &Path, secrets: &dyn SecretStore) -> io::Result<Self> {
-        let mut s: Settings = match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))
-            })?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
-            Err(e) => return Err(e),
+        Self::load_with(path, secrets, &RealFs)
+    }
+
+    /// То же, что [`Settings::load`], но с подменяемой файловой системой.
+    pub fn load_with(path: &Path, secrets: &dyn SecretStore, fs: &dyn SettingsFs) -> io::Result<Self> {
+        let bytes = match fs.read_file(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+            Err(e) => {
+                let msg = format!("{}: {e}", path.display());
+                warn!("не удалось прочитать настройки: {msg}");
+                return Ok(Settings { file_load_error: Some(msg), ..Settings::default() });
+            }
         };
+        let Ok(text) = String::from_utf8(bytes) else {
+            let msg = format!("{}: файл не является корректным UTF-8", path.display());
+            warn!("файл настроек повреждён: {msg}");
+            return Ok(Settings { file_load_error: Some(msg), ..Settings::default() });
+        };
+        let mut s: Settings = match toml::from_str(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("{}: {}", path.display(), describe_toml_error(&text, &e));
+                warn!("файл настроек повреждён: {msg}");
+                return Ok(Settings { file_load_error: Some(msg), ..Settings::default() });
+            }
+        };
+        s.file_load_error = None;
+        s.secret_load_errors.clear();
         for p in &mut s.profiles {
             if p.password.is_some() {
                 // Пароль вписан в файл вручную — при следующем сохранении уедет в хранилище.
@@ -138,37 +369,280 @@ impl Settings {
         Ok(s)
     }
 
+    /// Явный сброс повреждённого файла настроек: переносит оригинал в
+    /// [`corrupt_backup_path`] (данные не удаляются) и возвращает настройки по
+    /// умолчанию, готовые к сохранению. Без явного вызова оригинала не трогается.
+    pub fn reset_corrupt(path: &Path) -> io::Result<Self> {
+        let backup = corrupt_backup_path(path);
+        match fs::rename(path, &backup) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("не удалось сохранить копию повреждённого файла {}: {e}", path.display()),
+                ));
+            }
+        }
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                RealFs.sync_dir(dir)?;
+            }
+        }
+        Ok(Settings::default())
+    }
+
+    /// Явное восстановление настроек из резервной копии `.bak` (без паролей).
+    /// Текущий файл при наличии сохраняется как `.corrupt`; пароли подтягиваются
+    /// из хранилища.
+    pub fn restore_backup(path: &Path, secrets: &dyn SecretStore) -> io::Result<Self> {
+        let bak = backup_path(path);
+        let fs = RealFs;
+        let bytes = fs.read_file(&bak).map_err(|e| {
+            io::Error::new(e.kind(), format!("не удалось прочитать резервную копию {}: {e}", bak.display()))
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("резервная копия {} не является корректным UTF-8", bak.display()),
+            )
+        })?;
+        toml::from_str::<Settings>(&text).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {}", bak.display(), describe_toml_error(&text, &e)),
+            )
+        })?;
+        if path.exists() {
+            let corrupt = corrupt_backup_path(path);
+            fs::rename(path, &corrupt).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("не удалось сохранить копию текущего файла {}: {e}", path.display()),
+                )
+            })?;
+        }
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs.create_dir_all(dir)?;
+            }
+        }
+        let tmp = temp_path(path);
+        let res = (|| -> io::Result<()> {
+            fs.write_file(&tmp, text.as_bytes())?;
+            fs.sync_file(&tmp)?;
+            fs.rename(&tmp, path)?;
+            if let Some(dir) = path.parent() {
+                if !dir.as_os_str().is_empty() {
+                    fs.sync_dir(dir)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs.remove_file(&tmp);
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "не удалось восстановить настройки из {}: {e}; исходный файл сохранён в {}",
+                    bak.display(),
+                    corrupt_backup_path(path).display()
+                ),
+            ));
+        }
+        Settings::load(path, secrets)
+    }
+
     /// Сохраняет настройки: пароли — в хранилище, остальное — в файл
     /// (атомарно). `removed` — имена удалённых/переименованных профилей,
     /// чьи пароли надо стереть.
+    ///
+    /// Сначала готовится и синхронизируется временный файл и резервная копия,
+    /// затем применяются только изменившиеся секреты, заменяется файл и только
+    /// после этого удаляются пароли удалённых профилей. При отказе выполненные
+    /// шаги откатываются; если откат не удался, ошибка содержит явный путь к
+    /// резервной копии.
     pub fn save(&self, path: &Path, secrets: &dyn SecretStore, removed: &[String]) -> io::Result<()> {
+        self.save_with(path, secrets, removed, &RealFs)
+    }
+
+    /// То же, что [`Settings::save`], но с подменяемой файловой системой.
+    pub fn save_with(
+        &self,
+        path: &Path,
+        secrets: &dyn SecretStore,
+        removed: &[String],
+        fs: &dyn SettingsFs,
+    ) -> io::Result<()> {
+        if let Some(err) = &self.file_load_error {
+            return Err(io::Error::other(format!(
+                "Файл настроек повреждён и защищён от перезаписи ({err}). Исправьте файл {} или \
+                 выполните явный сброс: оригинал будет сохранён в {}.",
+                path.display(),
+                corrupt_backup_path(path).display()
+            )));
+        }
         if !self.secret_load_errors.is_empty() {
             return Err(io::Error::other("Не все пароли удалось загрузить. Разблокируйте хранилище и перезапустите Bratsk перед сохранением настроек."));
         }
+
+        let tmp = temp_path(path);
+        let bak = backup_path(path);
+
+        // Прежний файл нужен для резервной копии (без паролей) и для отката.
+        let old_bytes = match fs.read_file(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("не удалось прочитать прежние настройки {}: {e}", path.display()),
+                ));
+            }
+        };
+        let backup_bytes = match &old_bytes {
+            Some(bytes) => Some(sanitize_for_backup(bytes, path)?),
+            None => None,
+        };
+
+        // Новый файл настроек никогда не содержит паролей.
         let mut on_disk = self.clone();
         for p in &mut on_disk.profiles {
-            let key = profile_key(&p.name);
-            match p.password.take() {
-                Some(pw) if !pw.is_empty() => secrets.set(&key, &pw)?,
-                _ => secrets.delete(&key)?,
+            p.password = None;
+        }
+        let new_bytes = toml::to_string_pretty(&on_disk)
+            .map(String::into_bytes)
+            .map_err(|_| io::Error::other("не удалось сериализовать настройки"))?;
+
+        // План изменений секретов: только изменившиеся ключи.
+        let mut desired: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for p in &self.profiles {
+            let password = p.password.as_deref().filter(|v| !v.is_empty()).map(str::to_owned);
+            desired.insert(profile_key(&p.name), password);
+        }
+        for name in removed {
+            if !self.profiles.iter().any(|p| &p.name == name) {
+                desired.entry(profile_key(name)).or_insert(None);
             }
         }
+        let mut sets = Vec::new();
+        let mut deletes = Vec::new();
+        for (key, want) in desired {
+            let current = secrets.get(&key).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("не удалось прочитать пароль «{}» из хранилища: {e}", display_key(&key)),
+                )
+            })?;
+            if current == want {
+                continue;
+            }
+            match want {
+                Some(new) => sets.push(SecretChange::Set { key, old: current, new }),
+                None => {
+                    if let Some(old) = current {
+                        deletes.push(SecretChange::Delete { key, old });
+                    }
+                }
+            }
+        }
+
         if !secrets.persistent() && self.profiles.iter().any(|p| p.password.is_some()) {
             warn!("пароли на этой ОС пока не сохраняются между запусками");
         }
-        let text = toml::to_string_pretty(&on_disk).map_err(io::Error::other)?;
+
+        // Подготовка: временный файл и резервная копия синхронизируются до замены.
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, path)?;
-        // Старый пароль удаляется только после сохранения нового профиля и файла.
-        for name in removed {
-            if !self.profiles.iter().any(|p| &p.name == name) {
-                secrets.delete(&profile_key(name))?;
+            if !dir.as_os_str().is_empty() {
+                fs.create_dir_all(dir)?;
             }
         }
+        let prepare = (|| -> io::Result<()> {
+            fs.write_file(&tmp, &new_bytes)?;
+            fs.sync_file(&tmp)?;
+            if let Some(data) = &backup_bytes {
+                fs.write_file(&bak, data)?;
+                fs.sync_file(&bak)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = prepare {
+            let _ = fs.remove_file(&tmp);
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "не удалось подготовить файл настроек {}: {e}; прежние настройки не изменены",
+                    path.display()
+                ),
+            ));
+        }
+
+        // Применение новых паролей до замены файла, чтобы при сбое старый файл
+        // оставался рабочим; удаления выполняются только после замены файла.
+        let mut applied_sets: Vec<(String, Option<String>)> = Vec::new();
+        for change in &sets {
+            let SecretChange::Set { key, old, new } = change else {
+                continue;
+            };
+            if let Err(e) = secrets.set(key, new) {
+                let failures = rollback_sets(secrets, &applied_sets);
+                let _ = fs.remove_file(&tmp);
+                return Err(save_failure(
+                    format!("не удалось записать пароль «{}»: {e}", display_key(key)),
+                    failures,
+                    path,
+                    &bak,
+                ));
+            }
+            applied_sets.push((key.clone(), old.clone()));
+        }
+
+        if let Err(e) = fs.rename(&tmp, path) {
+            let failures = rollback_sets(secrets, &applied_sets);
+            let _ = fs.remove_file(&tmp);
+            return Err(save_failure(
+                format!("не удалось заменить файл настроек {}: {e}", path.display()),
+                failures,
+                path,
+                &bak,
+            ));
+        }
+
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                if let Err(e) = fs.sync_dir(dir) {
+                    let mut failures = rollback_sets(secrets, &applied_sets);
+                    failures.extend(rollback_file(fs, path, &old_bytes, &tmp));
+                    return Err(save_failure(
+                        format!("не удалось синхронизировать каталог настроек {}: {e}", dir.display()),
+                        failures,
+                        path,
+                        &bak,
+                    ));
+                }
+            }
+        }
+
+        // Старый пароль удаляется только после сохранения нового профиля и файла.
+        let mut applied_deletes: Vec<(String, String)> = Vec::new();
+        for change in &deletes {
+            let SecretChange::Delete { key, old } = change else {
+                continue;
+            };
+            if let Err(e) = secrets.delete(key) {
+                let mut failures = rollback_deletes(secrets, &applied_deletes);
+                failures.extend(rollback_sets(secrets, &applied_sets));
+                failures.extend(rollback_file(fs, path, &old_bytes, &tmp));
+                return Err(save_failure(
+                    format!("не удалось удалить пароль «{}»: {e}", display_key(key)),
+                    failures,
+                    path,
+                    &bak,
+                ));
+            }
+            applied_deletes.push((key.clone(), old.clone()));
+        }
+
         Ok(())
     }
 }

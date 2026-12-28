@@ -39,6 +39,13 @@ fn main() -> eframe::Result {
         error!("не удалось прочитать настройки ({e}) — используются настройки по умолчанию");
         Settings::default()
     });
+    if let Some(e) = &settings.file_load_error {
+        error!(
+            "файл настроек повреждён ({e}); автосохранение заблокировано, чтобы не затереть оригинал. \
+             Исправьте {} или выполните явный сброс.",
+            settings_path.display()
+        );
+    }
     info!("Bratsk {} — настройки: {}", env!("CARGO_PKG_VERSION"), settings_path.display());
 
     let engine =
