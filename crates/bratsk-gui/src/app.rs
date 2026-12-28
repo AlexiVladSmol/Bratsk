@@ -5,11 +5,13 @@
 //! └ низ: окно лога (фильтр, поиск, очистка, сохранение в файл)    ┘
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
+use bratsk_core::inbound::check_listen_policy;
 use bratsk_core::ProxyKind;
 use eframe::egui::{self, Color32, RichText};
 use tokio::sync::oneshot;
@@ -26,6 +28,14 @@ const GRAY: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
 enum Check {
     Running(oneshot::Receiver<Result<Duration, String>>),
     Done(Result<Duration, String>),
+}
+
+/// Запрос разового согласия на запуск с конкретным внешним адресом.
+/// Согласие не сохраняется и не переносится на другой профиль или адрес.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExternalStartRequest {
+    listen: SocketAddr,
+    profile: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +86,8 @@ pub struct BratskApp {
     log_search: String,
 
     notice: Option<(String, bool, Instant)>,
+    /// Ожидающее разовое согласие на запуск с внешним адресом.
+    pending_external_start: Option<ExternalStartRequest>,
 }
 
 impl BratskApp {
@@ -115,6 +127,7 @@ impl BratskApp {
             log_filter: LogFilter::Info,
             log_search: String::new(),
             notice: None,
+            pending_external_start: None,
         }
     }
 
@@ -141,6 +154,104 @@ impl BratskApp {
             (Some(f), Some(i)) => *f != ProfileForm::from_profile(&self.settings.profiles[i]),
             (Some(_), None) => true,
             _ => false,
+        }
+    }
+
+    fn request_start(&mut self) {
+        let Some(profile) = self.settings.active().map(|p| p.name.clone()) else {
+            self.notify("не выбран профиль подключения", true);
+            return;
+        };
+        let listen = self.settings.listen;
+        if check_listen_policy(listen, false).is_err() {
+            // Разовое согласие: адрес и профиль фиксируются в запросе и
+            // сверяются перед запуском; в настройках ничего не сохраняется.
+            self.pending_external_start = Some(ExternalStartRequest { listen, profile });
+            return;
+        }
+        if let Err(e) = self.engine.start(&self.settings) {
+            self.notify(e, true);
+        }
+    }
+
+    fn external_consent_modal(&mut self, ctx: &egui::Context) {
+        let Some(req) = self.pending_external_start.clone() else { return };
+        if self.settings.listen != req.listen
+            || self.settings.active_profile.as_deref() != Some(req.profile.as_str())
+        {
+            self.pending_external_start = None;
+            self.notify(
+                "Адрес или профиль изменились — подтвердите разрешение на внешний доступ заново",
+                true,
+            );
+            return;
+        }
+
+        let mut decision = None;
+        let response = egui::Modal::new(egui::Id::unique("external_access_confirm")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("Внешний доступ к локальному прокси");
+            ui.add_space(4.0);
+            if req.listen.ip().is_unspecified() {
+                ui.label(format!(
+                    "Адрес {} принимает подключения на всех сетевых интерфейсах этого компьютера.",
+                    req.listen
+                ));
+            } else {
+                ui.label(format!("Адрес {} доступен другим устройствам в сети.", req.listen));
+            }
+            ui.label(format!("Профиль: «{}».", req.profile));
+            ui.colored_label(
+                RED,
+                "Другие устройства смогут подключиться к прокси Bratsk и использовать его \
+                 с вашими учётными данными прокси-сервера.",
+            );
+            ui.label(
+                "Разрешение действует только на этот запуск и не сохраняется. \
+                 При смене профиля или адреса его нужно подтвердить заново.",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Отмена").clicked() {
+                    decision = Some(false);
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new("Разрешить запуск").color(Color32::WHITE)).fill(RED))
+                    .clicked()
+                {
+                    decision = Some(true);
+                }
+            });
+        });
+        if decision.is_none() && response.should_close() {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                self.pending_external_start = None;
+                if self.settings.listen != req.listen
+                    || self.settings.active_profile.as_deref() != Some(req.profile.as_str())
+                {
+                    self.notify(
+                        "Адрес или профиль изменились — подтвердите разрешение на внешний доступ заново",
+                        true,
+                    );
+                } else if let Err(e) = self.engine.start_with_external_access(&self.settings) {
+                    self.notify(e, true);
+                }
+            }
+            Some(false) => {
+                self.pending_external_start = None;
+                self.notify(
+                    format!(
+                        "Запуск отменён: адрес {} доступен другим устройствам, \
+                         для него требуется явное разрешение",
+                        req.listen
+                    ),
+                    false,
+                );
+            }
+            None => {}
         }
     }
 
@@ -229,9 +340,7 @@ impl BratskApp {
                             false,
                         );
                     }
-                    if let Err(e) = self.engine.start(&self.settings) {
-                        self.notify(e, true);
-                    }
+                    self.request_start();
                 }
             });
         });
@@ -250,6 +359,7 @@ impl BratskApp {
                             let sel = self.settings.active_profile.as_deref() == Some(&n);
                             if ui.selectable_label(sel, &n).clicked() && !sel {
                                 self.settings.active_profile = Some(n);
+                                self.pending_external_start = None;
                                 self.save_settings();
                             }
                         }
@@ -380,6 +490,7 @@ impl BratskApp {
                     if self.settings.active_profile.as_deref() == Some(&p.name) {
                         self.settings.active_profile = self.settings.profiles.first().map(|p| p.name.clone());
                     }
+                    self.pending_external_start = None;
                     self.checks.remove(&p.name);
                     self.removed.push(p.name.clone());
                     self.form = None;
@@ -566,6 +677,7 @@ impl BratskApp {
                 }
             }
         }
+        self.pending_external_start = None;
         self.form = self.selected.map(|i| ProfileForm::from_profile(&self.settings.profiles[i]));
         if self.save_settings() {
             info!("профиль «{name}» сохранён");
@@ -625,7 +737,10 @@ impl BratskApp {
                         ui.label("Локальный прокси");
                         let mut s = self.settings.listen.to_string();
                         if ui.add(egui::TextEdit::singleline(&mut s).desired_width(180.0)).changed() {
-                            if let Ok(a) = s.trim().parse() {
+                            if let Ok(a) = s.trim().parse::<SocketAddr>() {
+                                if self.settings.listen != a {
+                                    self.pending_external_start = None;
+                                }
                                 self.settings.listen = a;
                                 changed = true;
                             }
@@ -735,7 +850,8 @@ impl eframe::App for BratskApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
         // Статус и статистика обновляются из сетевого потока — перерисовываем периодически.
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let ctx = ui.ctx().clone();
+        ctx.request_repaint_after(Duration::from_millis(500));
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("log")
@@ -758,6 +874,7 @@ impl eframe::App for BratskApp {
                 self.advanced_section(ui);
             });
         });
+        self.external_consent_modal(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

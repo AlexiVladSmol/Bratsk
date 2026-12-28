@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bratsk_core::dialer::{Dialer, DirectDialer};
-use bratsk_core::inbound::LocalProxy;
+use bratsk_core::inbound::{check_listen_policy, system_proxy_addr, LocalProxy};
 use bratsk_core::relay::{Stats, StatsSnapshot};
 use bratsk_core::{ProxyProfile, TargetAddr, Upstream};
 use bratsk_platform::journal::JournalError;
@@ -122,7 +122,24 @@ impl Engine {
     }
 
     /// Запуск с профилем `settings.active()`.
+    ///
+    /// По умолчанию разрешены только loopback-адреса: внешний адрес или
+    /// wildcard отклоняются до открытия слушателя и изменения системных
+    /// настроек. Для явно разрешённого внешнего доступа используйте
+    /// [`Engine::start_with_external_access`].
     pub fn start(&self, settings: &Settings) -> Result<(), String> {
+        self.start_with_policy(settings, false)
+    }
+
+    /// Запуск с явным разовым разрешением на внешний адрес или wildcard.
+    ///
+    /// Согласие не сохраняется: каждый запуск с таким адресом требует нового
+    /// явного разрешения. Во всём остальном поведение совпадает с [`Engine::start`].
+    pub fn start_with_external_access(&self, settings: &Settings) -> Result<(), String> {
+        self.start_with_policy(settings, true)
+    }
+
+    fn start_with_policy(&self, settings: &Settings, allow_external: bool) -> Result<(), String> {
         let profile = settings.active().cloned().ok_or("не выбран профиль подключения")?;
         profile.validate().map_err(|e| e.to_string())?;
         if !settings.mode.available() {
@@ -134,6 +151,8 @@ impl Engine {
         if st.status.is_active() || st.active.is_some() {
             return Err("уже запущено".into());
         }
+        // Общая политика адресов до открытия слушателя и изменений ОС.
+        check_listen_policy(settings.listen, allow_external).map_err(|e| e.to_string())?;
         let id = st.next_id;
         st.next_id = st.next_id.wrapping_add(1);
         st.status = Status::Starting;
@@ -144,6 +163,7 @@ impl Engine {
             id,
             profile,
             listen: settings.listen,
+            allow_external,
             bypass: settings.bypass.clone(),
             mode: settings.mode,
             state_dir: self.state_dir.clone(),
@@ -260,6 +280,7 @@ struct Job {
     id: u64,
     profile: ProxyProfile,
     listen: SocketAddr,
+    allow_external: bool,
     bypass: String,
     mode: Mode,
     state_dir: PathBuf,
@@ -352,6 +373,7 @@ impl Job {
         if token.is_cancelled() {
             return Ok(());
         }
+        check_listen_policy(self.listen, self.allow_external).map_err(|e| e.to_string())?;
         let dialer = make_dialer(self.protect, &[&self.profile]).await;
         if token.is_cancelled() {
             return Ok(());
@@ -399,10 +421,7 @@ impl Job {
                 *changes = Some(ch);
                 return Ok(());
             }
-            let mut server = listen;
-            if server.ip().is_unspecified() {
-                server.set_ip([127, 0, 0, 1].into());
-            }
+            let server = system_proxy_addr(listen);
             let state = SystemProxyState {
                 enabled: true,
                 server: Some(server.to_string()),
