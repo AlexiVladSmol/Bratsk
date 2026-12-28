@@ -480,3 +480,685 @@ fn main() -> eframe::Result {
     drop(rt);
     result
 }
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use bratsk_core::{ProxyKind, ProxyProfile};
+    use eframe::App as _;
+
+    const OLD_OFFICE: &str = "synthetic-gui-old-office-secret";
+    const OLD_HOME: &str = "synthetic-gui-old-home-secret";
+    const NEW_OFFICE: &str = "synthetic-gui-new-office-secret";
+    const FOREIGN_SECRET: &str = "synthetic-gui-foreign-secret";
+    const ORPHAN_SECRET: &str = "synthetic-gui-orphan-secret";
+    const ALL_SECRETS: [&str; 5] = [OLD_OFFICE, OLD_HOME, NEW_OFFICE, FOREIGN_SECRET, ORPHAN_SECRET];
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
+            let path =
+                std::env::temp_dir().join(format!("bratsk-gui-recovery-{}-{n}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct StoreState {
+        map: HashMap<String, String>,
+        sets: Vec<(String, String)>,
+        deletes: Vec<String>,
+        fail_delete: HashSet<String>,
+    }
+
+    /// Имитация хранилища паролей: только память, синтетические значения.
+    #[derive(Default)]
+    struct SpyStore(Mutex<StoreState>);
+
+    impl SpyStore {
+        fn value(&self, key: &str) -> Option<String> {
+            self.0.lock().unwrap().map.get(key).cloned()
+        }
+
+        fn put(&self, key: &str, value: &str) {
+            self.0.lock().unwrap().map.insert(key.into(), value.into());
+        }
+
+        fn fail_delete(&self, key: &str) {
+            self.0.lock().unwrap().fail_delete.insert(key.into());
+        }
+
+        fn snapshot(&self) -> HashMap<String, String> {
+            self.0.lock().unwrap().map.clone()
+        }
+
+        fn sets(&self) -> Vec<(String, String)> {
+            self.0.lock().unwrap().sets.clone()
+        }
+
+        fn deletes(&self) -> Vec<String> {
+            self.0.lock().unwrap().deletes.clone()
+        }
+
+        fn clear_log(&self) {
+            let mut s = self.0.lock().unwrap();
+            s.sets.clear();
+            s.deletes.clear();
+        }
+    }
+
+    impl SecretStore for SpyStore {
+        fn get(&self, key: &str) -> io::Result<Option<String>> {
+            Ok(self.0.lock().unwrap().map.get(key).cloned())
+        }
+
+        fn set(&self, key: &str, secret: &str) -> io::Result<()> {
+            let mut s = self.0.lock().unwrap();
+            s.sets.push((key.into(), secret.into()));
+            s.map.insert(key.into(), secret.into());
+            Ok(())
+        }
+
+        fn delete(&self, key: &str) -> io::Result<()> {
+            let mut s = self.0.lock().unwrap();
+            s.deletes.push(key.into());
+            if s.fail_delete.contains(key) {
+                return Err(io::Error::other("synthetic delete failure"));
+            }
+            s.map.remove(key);
+            Ok(())
+        }
+
+        fn persistent(&self) -> bool {
+            true
+        }
+    }
+
+    fn profile(name: &str, password: Option<&str>) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Http,
+            host: "10.0.0.5".into(),
+            port: 3128,
+            username: Some("ivan".into()),
+            password: password.map(Into::into),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+        }
+    }
+
+    fn seed_two_profiles(path: &Path, store: &Arc<SpyStore>) -> Settings {
+        let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+        v1.profiles.push(profile("office", Some(OLD_OFFICE)));
+        v1.profiles.push(profile("home", Some(OLD_HOME)));
+        v1.active_profile = Some("office".into());
+        v1.save(path, store.as_ref(), &[]).unwrap();
+        let mut v2 = v1.clone();
+        v2.listen = "127.0.0.1:19092".parse().unwrap();
+        v2.save(path, store.as_ref(), &[]).unwrap();
+        store.clear_log();
+        v2
+    }
+
+    fn write_pending(path: &Path, keys: &[&str]) {
+        let list = keys.iter().map(|key| format!("\"{key}\"")).collect::<Vec<_>>().join(", ");
+        fs::write(pending_path(path), format!("version = 1\nsecret_keys = [{list}]\n")).unwrap();
+    }
+
+    fn test_engine(rt: &tokio::runtime::Runtime, dir: &Path) -> Engine {
+        Engine::new(
+            rt.handle().clone(),
+            dir.join("state"),
+            Arc::new(bratsk_platform::journal::UnsupportedOps),
+        )
+    }
+
+    fn recovery_app(engine: Engine, path: &Path, store: &Arc<SpyStore>, error: String) -> RecoveryApp {
+        let secrets: Arc<dyn SecretStore> = store.clone();
+        RecoveryApp {
+            engine,
+            settings_path: path.to_path_buf(),
+            secrets,
+            error,
+            confirm: None,
+            notice: None,
+            resolved: false,
+            resolved_note: None,
+        }
+    }
+
+    fn dir_snapshot(dir: &Path) -> HashMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, out: &mut HashMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.insert(path.clone(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        walk(dir, &mut out);
+        out
+    }
+
+    fn render(app: &mut RecoveryApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                out.push((text.galley.text().to_string(), rect));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_texts(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn normalize(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn ui_text(output: &egui::FullOutput) -> String {
+        texts(output).into_iter().map(|(text, _)| text).collect::<Vec<_>>().join("\n")
+    }
+
+    fn find_label_pos(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        let needle = normalize(label);
+        texts(output)
+            .into_iter()
+            .find(|(text, _)| normalize(text).contains(&needle))
+            .map(|(_, rect)| rect.center())
+    }
+
+    fn click_label(app: &mut RecoveryApp, ctx: &egui::Context, label: &str) -> egui::FullOutput {
+        let output = render(app, ctx, Vec::new());
+        let pos = find_label_pos(&output, label).unwrap_or_else(|| {
+            panic!("не найдена кнопка «{label}»; отрисованные тексты:\n{}", ui_text(&output))
+        });
+        let _ = render(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        let _ = render(
+            app,
+            ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        render(
+            app,
+            ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        )
+    }
+
+    fn assert_no_secret_in_text(text: &str, place: &str) {
+        for secret in ALL_SECRETS {
+            assert!(!text.contains(secret), "секрет в {place}: {text}");
+        }
+    }
+
+    fn assert_no_secret_in_dir(dir: &Path, context: &str) {
+        for (path, bytes) in dir_snapshot(dir) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert_no_secret_in_text(&text, &format!("{context}: {}", path.display()));
+        }
+    }
+
+    fn assert_stopped(app: &RecoveryApp) {
+        assert!(
+            matches!(app.engine.status(), bratsk_app::Status::Stopped),
+            "движок не должен запускаться до разрешения настроек: {:?}",
+            app.engine.status()
+        );
+    }
+
+    #[test]
+    fn recovery_ui_warns_and_requires_single_explicit_confirmation_without_autostart() {
+        let dir = TempDir::new("confirm");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("маркер должен давать ошибку загрузки");
+        let files_before = dir_snapshot(dir.path());
+        let secrets_before = store.snapshot();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = ui_text(&output);
+        assert!(screen.contains("Bratsk — восстановление настроек"), "{screen}");
+        assert!(screen.contains("Не удалось безопасно загрузить настройки"), "{screen}");
+        assert!(screen.contains("незавершён"), "ошибка загрузки должна быть показана: {screen}");
+        for path_to_show in [
+            path.display().to_string(),
+            backup_path(&path).display().to_string(),
+            corrupt_backup_path(&path).display().to_string(),
+            pending_path(&path).display().to_string(),
+        ] {
+            assert!(screen.contains(&path_to_show), "нет пути {path_to_show} в экране: {screen}");
+        }
+        assert!(screen.contains("Маркер: найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Выйти без изменений"), "{screen}");
+        assert_no_secret_in_text(&screen, "экран восстановления");
+        assert_stopped(&app);
+        assert_eq!(dir_snapshot(dir.path()), files_before, "открытие экрана не должно менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "открытие экрана не должно менять секреты");
+        assert!(store.sets().is_empty(), "не должно быть записи секретов: {:?}", store.sets());
+        assert!(store.deletes().is_empty(), "не должно быть удаления секретов: {:?}", store.deletes());
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        assert_stopped(&app);
+        assert_eq!(dir_snapshot(dir.path()), files_before, "выбор действия не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "выбор действия не должен менять секреты");
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("Подтверждение"), "{confirm}");
+        assert!(confirm.contains("Внимание"), "нужно предупреждение о паролях: {confirm}");
+        assert!(confirm.contains("затронутые пароли"), "{confirm}");
+        assert!(confirm.contains("удаляются из хранилища паролей"), "{confirm}");
+        assert!(confirm.contains("потребуется ввести повторно"), "{confirm}");
+        assert!(confirm.contains("Подтвердить восстановление"), "{confirm}");
+        assert!(confirm.contains("Отменить"), "{confirm}");
+        assert_no_secret_in_text(&confirm, "подтверждение восстановления");
+        assert_eq!(dir_snapshot(dir.path()), files_before, "экран подтверждения не меняет файлы");
+        assert_eq!(store.snapshot(), secrets_before, "экран подтверждения не меняет секреты");
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(app.resolved, "после подтверждения восстановление должно завершиться");
+        assert!(app.confirm.is_none());
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        assert_stopped(&app);
+        assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+        assert_env_not_written_in_store(&store, "после восстановления");
+        assert_eq!(store.value("Bratsk/office"), None);
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+        assert!(!pending_path(&path).exists(), "маркер должен быть снят");
+        assert_eq!(fs::read(&path).unwrap(), fs::read(backup_path(&path)).unwrap());
+        assert!(corrupt_backup_path(&path).exists(), "текущий файл сохранён в .corrupt");
+        assert_no_secret_in_dir(dir.path(), "после восстановления через GUI");
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let resolved_screen = normalize(&ui_text(&output));
+        assert!(resolved_screen.contains("Настройки восстановлены и согласованы"), "{resolved_screen}");
+        assert!(resolved_screen.contains("после повторного запуска"), "{resolved_screen}");
+        assert!(resolved_screen.contains("Закрыть"), "{resolved_screen}");
+        assert!(
+            !resolved_screen.contains("Подтвердить восстановление"),
+            "после успеха повторное подтверждение недоступно: {resolved_screen}"
+        );
+        assert_no_secret_in_text(&resolved_screen, "экран после восстановления");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        assert!(reopened.file_load_error.is_none(), "{:?}", reopened.file_load_error);
+        assert!(reopened.secret_load_errors.is_empty(), "{:?}", reopened.secret_load_errors);
+        assert_eq!(reopened.listen.port(), 19091);
+        let office = reopened.profiles.iter().find(|p| p.name == "office").unwrap();
+        assert_eq!(office.password, None);
+        let home = reopened.profiles.iter().find(|p| p.name == "home").unwrap();
+        assert_eq!(home.password.as_deref(), Some(OLD_HOME));
+
+        let before_close = dir_snapshot(dir.path());
+        let secrets_at_close = store.snapshot();
+        let output = click_label(&mut app, &ctx, "Закрыть");
+        assert!(
+            output
+                .viewport_output
+                .values()
+                .any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close))),
+            "кнопка «Закрыть» должна запросить закрытие окна"
+        );
+        assert_eq!(dir_snapshot(dir.path()), before_close, "закрытие не должно писать файлы");
+        assert_eq!(store.snapshot(), secrets_at_close, "секреты не меняются");
+        assert_stopped(&app);
+    }
+
+    fn assert_env_not_written_in_store(store: &SpyStore, context: &str) {
+        assert!(
+            !store.sets().iter().any(|(key, _)| key.starts_with("Bratsk/")),
+            "{context}: восстановление не должно записывать пароли: {:?}",
+            store.sets()
+        );
+    }
+
+    #[test]
+    fn cancel_and_exit_without_changes_write_nothing() {
+        let dir = TempDir::new("cancel");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().unwrap();
+        let files_before = dir_snapshot(dir.path());
+        let secrets_before = store.snapshot();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        click_label(&mut app, &ctx, "Отменить");
+        assert!(app.confirm.is_none());
+        assert!(!app.resolved);
+        assert_stopped(&app);
+        assert_eq!(dir_snapshot(dir.path()), files_before, "отмена не должна менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "отмена не должна менять секреты");
+        assert!(store.sets().is_empty());
+        assert!(store.deletes().is_empty());
+
+        let output = click_label(&mut app, &ctx, "Выйти без изменений");
+        assert!(
+            output
+                .viewport_output
+                .values()
+                .any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close))),
+            "выход без изменений должен запросить закрытие окна"
+        );
+        assert!(!app.resolved);
+        assert_stopped(&app);
+        assert_eq!(dir_snapshot(dir.path()), files_before, "выход не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "выход не должен менять секреты");
+        assert!(store.sets().is_empty());
+        assert!(store.deletes().is_empty());
+
+        <RecoveryApp as eframe::App>::on_exit(&mut app, None);
+        assert_stopped(&app);
+        assert_eq!(dir_snapshot(dir.path()), files_before, "закрытие окна не должно менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "закрытие окна не должно менять секреты");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        let reopened_err = reopened
+            .file_load_error
+            .as_deref()
+            .expect("после отказа маркер должен по-прежнему требовать восстановления");
+        assert!(reopened_err.contains("незавершён"), "{reopened_err}");
+        assert_no_secret_in_text(reopened_err, "ошибка повторного открытия");
+    }
+
+    #[test]
+    fn restore_backup_action_recovers_corrupt_file_without_touching_secrets() {
+        let dir = TempDir::new("restore");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        let corrupt = b"this is not valid toml {{{{";
+        fs::write(&path, corrupt).unwrap();
+        let backup_before = fs::read(backup_path(&path)).unwrap();
+        let secrets_before = store.snapshot();
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("повреждённый файл даёт ошибку");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: не найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Восстановить из резервной копии"), "{screen}");
+        assert!(!screen.contains("Восстановить после прерванного сохранения"), "{screen}");
+
+        click_label(&mut app, &ctx, "Восстановить из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RestoreBackup)));
+        assert_eq!(fs::read(&path).unwrap(), corrupt, "выбор действия не меняет файл");
+        assert_eq!(store.snapshot(), secrets_before, "выбор действия не меняет секреты");
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("Подтвердить восстановление"), "{confirm}");
+        assert!(confirm.contains("затронутые пароли"), "{confirm}");
+        assert!(confirm.contains("потребуется ввести повторно"), "{confirm}");
+        assert_no_secret_in_text(&confirm, "подтверждение резервной копии");
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(app.resolved, "восстановление из резервной копии должно завершиться");
+        assert_stopped(&app);
+        assert_eq!(fs::read(&path).unwrap(), backup_before, "должна вернуться резервная копия");
+        assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), corrupt);
+        assert!(store.deletes().is_empty(), "без маркера пароли не удаляются: {:?}", store.deletes());
+        assert!(store.sets().is_empty(), "восстановление не записывает пароли: {:?}", store.sets());
+        assert_eq!(store.snapshot(), secrets_before);
+        assert_no_secret_in_dir(dir.path(), "после восстановления из резервной копии");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        assert!(reopened.file_load_error.is_none(), "{:?}", reopened.file_load_error);
+        assert!(reopened.secret_load_errors.is_empty(), "{:?}", reopened.secret_load_errors);
+        assert_eq!(reopened.listen.port(), 19091);
+        assert_eq!(reopened.profiles[0].password.as_deref(), Some(OLD_OFFICE));
+        assert_eq!(reopened.profiles[1].password.as_deref(), Some(OLD_HOME));
+    }
+
+    #[test]
+    fn reset_action_requires_confirmation_and_preserves_secrets_and_corrupt_copy() {
+        let dir = TempDir::new("reset");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+        let current = fs::read(&path).unwrap();
+        let secrets_before = store.snapshot();
+        let files_before = dir_snapshot(dir.path());
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        click_label(&mut app, &ctx, "Явный сброс к настройкам по умолчанию");
+        assert!(matches!(app.confirm, Some(RecoveryAction::Reset)));
+        assert_eq!(dir_snapshot(dir.path()), files_before, "выбор сброса не меняет файлы");
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("Подтвердить сброс"), "{confirm}");
+        assert!(confirm.contains("Пароли из хранилища сброс не удаляет"), "{confirm}");
+        assert!(confirm.contains("не будет удалён"), "{confirm}");
+        assert_no_secret_in_text(&confirm, "подтверждение сброса");
+
+        click_label(&mut app, &ctx, "Подтвердить сброс");
+        assert!(app.resolved, "явный сброс должен завершиться");
+        assert_stopped(&app);
+        assert!(!path.exists(), "файл настроек должен быть перенесён");
+        assert!(!pending_path(&path).exists(), "маркер должен быть снят");
+        assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), current);
+        assert_eq!(store.snapshot(), secrets_before, "сброс не должен менять пароли");
+        assert!(store.sets().is_empty());
+        assert!(store.deletes().is_empty());
+        assert_no_secret_in_dir(dir.path(), "после явного сброса");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        assert_eq!(reopened, Settings::default());
+        assert!(reopened.file_load_error.is_none());
+        assert!(reopened.secret_load_errors.is_empty());
+    }
+
+    #[test]
+    fn failed_recovery_action_shows_notice_without_partial_changes_and_reopens_blocked() {
+        let dir = TempDir::new("failure");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        store.put("OtherApp/account", FOREIGN_SECRET);
+        store.put("Bratsk/orphan", ORPHAN_SECRET);
+        write_pending(&path, &["Bratsk/office", "OtherApp/account", "Bratsk/orphan"]);
+        let files_before = dir_snapshot(dir.path());
+        let secrets_before = store.snapshot();
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(!app.resolved, "отказ не должен считаться успешным восстановлением");
+        assert!(app.confirm.is_none());
+        assert_stopped(&app);
+        let notice = app.notice.clone().expect("ошибка действия должна показываться пользователю");
+        assert!(notice.contains("Действие не выполнено"), "{notice}");
+        assert_no_secret_in_text(&notice, "уведомление об ошибке");
+        assert_eq!(dir_snapshot(dir.path()), files_before, "отказ не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "отказ не должен частично удалять секреты");
+        assert!(store.sets().is_empty());
+        assert!(
+            store.deletes().is_empty(),
+            "при отказе нельзя удалять даже подтверждённый ключ: {:?}",
+            store.deletes()
+        );
+        assert_eq!(store.value("OtherApp/account").as_deref(), Some(FOREIGN_SECRET));
+        assert_eq!(store.value("Bratsk/orphan").as_deref(), Some(ORPHAN_SECRET));
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Действие не выполнено"), "уведомление должно остаться на экране: {screen}");
+        assert!(screen.contains("Подтвердить восстановление") || screen.contains("Восстановить"));
+        assert_no_secret_in_text(&screen, "экран после ошибки");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        let reopened_err = reopened
+            .file_load_error
+            .as_deref()
+            .expect("повторное открытие должно снова требовать восстановления");
+        assert!(reopened_err.contains("незавершён"), "{reopened_err}");
+        let mut reopened_app =
+            recovery_app(test_engine(&rt, dir.path()), &path, &store, reopened_err.to_string());
+        let reopened_ctx = egui::Context::default();
+        let output = render(&mut reopened_app, &reopened_ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Не удалось безопасно загрузить настройки"), "{screen}");
+        assert!(screen.contains("незавершён"), "{screen}");
+        assert_no_secret_in_text(&screen, "повторно открытый экран восстановления");
+        assert_eq!(dir_snapshot(dir.path()), files_before);
+        assert_eq!(store.snapshot(), secrets_before);
+    }
+
+    #[test]
+    fn failed_secret_delete_keeps_gui_unresolved_and_reports_error_without_secrets() {
+        let dir = TempDir::new("delete-fail");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+        let files_before = dir_snapshot(dir.path());
+        let secrets_before = store.snapshot();
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+        store.fail_delete("Bratsk/office");
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(!app.resolved);
+        assert_stopped(&app);
+        let notice = app.notice.clone().expect("ошибка удаления должна показываться");
+        assert!(notice.contains("Действие не выполнено"), "{notice}");
+        assert_no_secret_in_text(&notice, "ошибка удаления пароля");
+        assert_eq!(dir_snapshot(dir.path()), files_before, "отказ не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "секрет не должен удаляться при отказе");
+        assert!(store.sets().is_empty());
+        assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+    }
+
+    #[test]
+    fn recovery_secrets_wrapper_refuses_keys_outside_bratsk_namespace() {
+        let store = Arc::new(SpyStore::default());
+        store.put("OtherApp/account", FOREIGN_SECRET);
+        store.put("Bratsk/office", OLD_OFFICE);
+        let inner: Arc<dyn SecretStore> = store.clone();
+        let wrapped = RecoverySecrets { inner };
+
+        let err = wrapped.delete("OtherApp/account").unwrap_err();
+        assert!(err.to_string().contains("вне хранилища Bratsk"), "{err}");
+        assert_eq!(store.value("OtherApp/account").as_deref(), Some(FOREIGN_SECRET));
+        assert!(store.deletes().is_empty(), "запрещённый ключ не должен доходить до хранилища");
+
+        let err = wrapped.delete("BratskX/office").unwrap_err();
+        assert!(err.to_string().contains("вне хранилища Bratsk"), "{err}");
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        assert_eq!(wrapped.get("OtherApp/account").unwrap().as_deref(), Some(FOREIGN_SECRET));
+        wrapped.set("Bratsk/new", NEW_OFFICE).unwrap();
+        assert_eq!(wrapped.get("Bratsk/new").unwrap().as_deref(), Some(NEW_OFFICE));
+
+        wrapped.delete("Bratsk/office").unwrap();
+        assert_eq!(store.value("Bratsk/office"), None);
+        assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+    }
+}

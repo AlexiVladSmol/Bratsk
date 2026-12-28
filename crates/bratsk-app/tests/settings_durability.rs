@@ -2070,10 +2070,17 @@ fn recovery_does_not_delete_secret_unrelated_to_profiles_even_if_marker_names_it
             "restore_backup" => Settings::restore_backup(&path, &store),
             _ => unreachable!(),
         };
-        if let Err(err) = &result {
-            let msg = err.to_string();
-            assert_no_secrets_in_text(&msg, &format!("{api}: ошибка отказа"));
-        }
+        let err = result.expect_err(&format!(
+            "{api}: маркер с посторонними ключами должен приводить к отказу восстановления"
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("маркер"), "{api}: {msg}");
+        assert!(msg.contains("не подтверждён"), "{api}: {msg}");
+        assert_no_secrets_in_text(&msg, &format!("{api}: ошибка отказа"));
+        assert!(
+            !msg.contains("OtherApp/account") && !msg.contains("Bratsk/orphan"),
+            "{api}: имена посторонних ключей не должны попадать в ошибку: {msg}"
+        );
 
         assert_eq!(
             store.value("OtherApp/account").as_deref(),
@@ -2085,35 +2092,30 @@ fn recovery_does_not_delete_secret_unrelated_to_profiles_even_if_marker_names_it
             Some(ORPHAN_SECRET),
             "{api}: секрет профиля, отсутствующего в настройках, удалён маркером"
         );
+        assert_eq!(
+            store.value("Bratsk/office").as_deref(),
+            Some(OLD_OFFICE),
+            "{api}: при отказе нельзя частично удалять даже подтверждённый ключ"
+        );
         assert!(
             store.sets().is_empty(),
             "{api}: восстановление не должно писать секреты: {:?}",
             store.sets()
         );
         assert!(
-            !store.deletes().iter().any(|key| key == "OtherApp/account" || key == "Bratsk/orphan"),
-            "{api}: запрещено удалять секреты вне профилей: {:?}",
+            store.deletes().is_empty(),
+            "{api}: при отказе не должно быть частичных удалений: {:?}",
             store.deletes()
         );
-        match result {
-            Ok(recovered) => {
-                assert!(recovered.file_load_error.is_none(), "{api}: {:?}", recovered.file_load_error);
-                assert!(recovered.secret_load_errors.is_empty(), "{api}: {:?}", recovered.secret_load_errors);
-                assert!(!pending_path(&path).exists(), "{api}");
-            }
-            Err(_) => {
-                assert_eq!(
-                    dir_snapshot(dir.path()),
-                    files_before,
-                    "{api}: отказ должен оставлять файлы без изменений"
-                );
-                assert_eq!(
-                    store.snapshot(),
-                    secrets_before,
-                    "{api}: отказ должен оставлять хранилище без изменений"
-                );
-            }
-        }
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            files_before,
+            "{api}: отказ должен оставлять файлы без изменений"
+        );
+        assert_eq!(store.snapshot(), secrets_before, "{api}: отказ должен оставлять хранилище без изменений");
+        assert!(pending_path(&path).exists(), "{api}: маркер должен остаться до успешного восстановления");
+        let still = Settings::load(&path, &store).unwrap();
+        assert!(still.file_load_error.is_some(), "{api}: повторное открытие должно требовать восстановления");
         assert_no_secrets_in_dir(dir.path(), &format!("{api}: несогласованный маркер"));
     }
 }
