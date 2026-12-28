@@ -309,4 +309,81 @@ mod tests {
         assert_eq!(restart_ops.current(), prior);
         assert_eq!(restart_ops.writes(), vec![prior.clone()], "повторный запуск не пишет прокси снова");
     }
+
+    /// Консольные события завершения: `Other` ничего не делает, а Close,
+    /// Logoff и Shutdown откатывают активный сеанс ровно один раз; повторные
+    /// события после отката прокси не пишут. Установленный shutdown hook
+    /// имеет приоритет над прямым rollback и остаётся повторяемым.
+    #[test]
+    fn console_events_rollback_once_and_hook_takes_precedence() {
+        let _lock = lock();
+        let dir = tempfile::tempdir().unwrap();
+        let prior = prior_proxy();
+        let installed = installed_proxy();
+        let ops = FakeOps::new(prior.clone());
+
+        let (mut changes, recovered) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+        assert!(recovered.is_none());
+        changes.set_system_proxy(&installed).unwrap();
+        guard(changes);
+
+        assert!(!handle_console_event(ConsoleEvent::Other), "Other не является событием завершения");
+        assert_eq!(ops.current(), installed);
+        assert!(journal_exists(dir.path()));
+        let initial_writes = ops.writes();
+        assert_eq!(initial_writes, vec![installed.clone()]);
+
+        assert!(handle_console_event(ConsoleEvent::Close));
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+        let after_close = ops.writes();
+        assert_eq!(after_close, vec![installed.clone(), prior.clone()]);
+
+        assert!(handle_console_event(ConsoleEvent::Logoff));
+        assert!(handle_console_event(ConsoleEvent::Shutdown));
+        assert_eq!(ops.writes(), after_close, "повторные события не запускают второй откат");
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+
+        for event in [ConsoleEvent::Logoff, ConsoleEvent::Shutdown] {
+            let (mut changes, recovered) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+            assert!(recovered.is_none());
+            changes.set_system_proxy(&installed).unwrap();
+            guard(changes);
+            let before = ops.writes();
+            assert!(handle_console_event(event));
+            let after = ops.writes();
+            assert_eq!(after.len(), before.len() + 1, "{event:?} должен выполнить один откат");
+            assert_eq!(after.last(), Some(&prior));
+            assert_eq!(ops.current(), prior);
+            assert!(!journal_exists(dir.path()));
+            assert!(handle_console_event(event));
+            assert_eq!(ops.writes(), after, "повторное {event:?} не запускает второй откат");
+        }
+
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = hook_calls.clone();
+        set_shutdown_hook(move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = rollback();
+        });
+        let (mut changes, recovered) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+        assert!(recovered.is_none());
+        changes.set_system_proxy(&installed).unwrap();
+        guard(changes);
+        let before_hook = ops.writes();
+        assert!(handle_console_event(ConsoleEvent::Close));
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+        let after_hook = ops.writes();
+        assert_eq!(after_hook.len(), before_hook.len() + 1, "hook должен выполнить один откат");
+        assert_eq!(after_hook.last(), Some(&prior));
+
+        assert!(handle_console_event(ConsoleEvent::Shutdown));
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(ops.writes(), after_hook, "повторное событие через hook не откатывает прокси снова");
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+    }
 }

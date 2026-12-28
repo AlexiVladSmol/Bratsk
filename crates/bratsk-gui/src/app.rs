@@ -1604,6 +1604,322 @@ mod tests {
         assert_eq!(ops.writes(), after_recover, "повторное восстановление не пишет прокси снова");
     }
 
+    /// WM_QUERYENDSESSION и отмена WM_ENDSESSION не останавливают сеанс:
+    /// движок остаётся Running, наш прокси и журнал не меняются, а новый
+    /// сеанс выхода после отмены получает полный свежий бюджет.
+    #[test]
+    fn session_end_query_and_cancelled_keep_running_session_intact() {
+        let rt = runtime();
+        let dir = TempDir::new("session-query-cancel");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(journal_exists(dir.path()));
+
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+
+        // WM_QUERYENDSESSION: завершение разрешается сразу, движок и журнал не трогаются.
+        assert!(shutdown.query_end_session());
+        assert_eq!(shutdown.handle_session_event(SessionEndEvent::Query), 1);
+        assert_eq!(shutdown.handle_session_event(SessionEndEvent::Query), 1);
+        assert!(matches!(engine.status(), Status::Running { .. }));
+        assert_eq!(ops.current(), installed);
+        assert!(journal_exists(dir.path()));
+        assert_eq!(ops.writes(), vec![installed.clone()]);
+        assert!(!shutdown.close_requested());
+
+        // WM_ENDSESSION с wParam = FALSE: завершение отменено, сеанс продолжает работу.
+        assert_eq!(shutdown.end_session(false), None);
+        assert_eq!(shutdown.handle_session_event(SessionEndEvent::Cancelled), 0);
+        assert!(matches!(engine.status(), Status::Running { .. }));
+        assert_eq!(ops.current(), installed);
+        assert!(journal_exists(dir.path()));
+        assert_eq!(ops.writes(), vec![installed.clone()]);
+        assert!(!shutdown.close_requested());
+        assert!(
+            shutdown.remaining_budget() > Duration::from_secs(4),
+            "отмена завершения не должна расходовать бюджет следующего выхода"
+        );
+
+        // После отмены подтверждённый выход всё ещё выполняется в пределах свежего бюджета.
+        let restore_gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |s| s == &prior, restore_gate.clone());
+        }
+        let releaser = {
+            let gate = restore_gate.clone();
+            thread::spawn(move || {
+                let reached = gate.wait_reached(Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(50));
+                gate.release();
+                reached
+            })
+        };
+        assert_eq!(shutdown.end_session(true), Some(ShutdownOutcome::Completed));
+        assert!(releaser.join().unwrap(), "откат должен начаться");
+        assert_eq!(engine.status(), Status::Stopped);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+        assert_eq!(ops.writes(), vec![installed, prior]);
+    }
+
+    /// WM_ENDSESSION с wParam = TRUE запускает единый путь выхода: повторные
+    /// подтверждения делят одну задачу и ровно один откат, новый запуск во
+    /// время отката отклоняется, после завершения записи прокси не повторяются.
+    #[test]
+    fn session_end_confirmed_restores_prior_proxy_once_for_all_confirmations() {
+        let rt = runtime();
+        let dir = TempDir::new("session-confirmed");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(journal_exists(dir.path()));
+
+        let restore_gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |s| s == &prior, restore_gate.clone());
+        }
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+
+        let first = {
+            let shutdown = shutdown.clone();
+            thread::spawn(move || shutdown.handle_session_event(SessionEndEvent::Confirmed))
+        };
+        let second = {
+            let shutdown = shutdown.clone();
+            thread::spawn(move || shutdown.handle_session_event(SessionEndEvent::Confirmed))
+        };
+
+        assert!(
+            restore_gate.wait_reached(Duration::from_secs(5)),
+            "подтверждение завершения должно дойти до отката"
+        );
+        assert_eq!(engine.status(), Status::Stopping);
+        assert_eq!(ops.current(), installed, "до записи прокси ещё изменён");
+        assert!(journal_exists(dir.path()), "журнал удаляется только после успешного отката");
+        assert!(
+            engine.start(&test_settings()).is_err(),
+            "во время уже идущего отката новый запуск должен отклоняться"
+        );
+
+        let third = {
+            let shutdown = shutdown.clone();
+            thread::spawn(move || shutdown.handle_session_event(SessionEndEvent::Confirmed))
+        };
+        restore_gate.release();
+
+        assert_eq!(first.join().unwrap(), 0);
+        assert_eq!(second.join().unwrap(), 0);
+        assert_eq!(third.join().unwrap(), 0);
+        assert_eq!(engine.status(), Status::Stopped);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+        let writes = ops.writes();
+        assert_eq!(
+            writes,
+            vec![installed.clone(), prior.clone()],
+            "ровно один откат на все подтверждения завершения"
+        );
+
+        // Повторное подтверждение после завершения выхода не пишет прокси снова.
+        assert_eq!(shutdown.handle_session_event(SessionEndEvent::Confirmed), 0);
+        assert_eq!(shutdown.end_session(true), Some(ShutdownOutcome::Completed));
+        assert_eq!(engine.status(), Status::Stopped);
+        assert_eq!(ops.writes(), writes);
+    }
+
+    /// Ошибка отката при подтверждении завершения сеанса не выглядит как
+    /// Stopped: статус Failed, журнал остаётся, повторное подтверждение не
+    /// повторяет откат, а следующий запуск восстанавливает прокси один раз.
+    #[test]
+    fn session_end_confirmed_failure_reports_status_failed_and_recovers_once() {
+        let rt = runtime();
+        let dir = TempDir::new("session-confirmed-failed");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        ops.fail_next_write(
+            {
+                let prior = prior.clone();
+                move |s| s == &prior
+            },
+            io::ErrorKind::PermissionDenied,
+            "синтетический отказ восстановления",
+        );
+
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        assert_eq!(shutdown.handle_session_event(SessionEndEvent::Confirmed), 0);
+        let failed_status = engine.status();
+        match &failed_status {
+            Status::Failed(message) => assert!(!message.is_empty(), "ошибка отката должна быть описана"),
+            other => panic!("ошибка отката должна быть Status::Failed, а не {other:?}"),
+        }
+        assert_eq!(ops.current(), installed, "неудачная запись не восстановила прокси");
+        assert!(journal_exists(dir.path()), "журнал остаётся для восстановления при следующем запуске");
+        let after_failure = ops.writes();
+        assert_eq!(
+            after_failure.len(),
+            2,
+            "ожидались установка и одна неудачная попытка отката: {after_failure:?}"
+        );
+        assert_eq!(after_failure[0], installed);
+        assert_eq!(after_failure[1], prior);
+
+        assert_eq!(shutdown.handle_session_event(SessionEndEvent::Confirmed), 0);
+        assert_eq!(shutdown.end_session(true), Some(ShutdownOutcome::Completed));
+        assert_eq!(engine.status(), failed_status, "повторное подтверждение не затирает видимую ошибку");
+        assert_eq!(ops.writes(), after_failure, "повторное подтверждение не повторяет откат");
+
+        let restarted = make_engine(&rt, dir.path(), ops.clone());
+        let report = restarted.recover().unwrap().expect("журнал должен быть найден при следующем запуске");
+        assert!(report.is_clean(), "{:?}", report.failed);
+        assert_eq!(report.undone.len(), 1);
+        assert_eq!(ops.current(), prior);
+        assert_eq!(ops.writes().last(), Some(&prior));
+        assert!(!journal_exists(dir.path()));
+        let after_recover = ops.writes();
+        assert!(restarted.recover().unwrap().is_none());
+        assert_eq!(ops.current(), prior);
+        assert_eq!(ops.writes(), after_recover, "повторное восстановление не пишет прокси снова");
+    }
+
+    /// Подтверждение завершения сеанса ограничено общим дедлайном: TimedOut
+    /// не успех, статус остаётся Stopping, журнал сохранён, повторное
+    /// подтверждение возвращается сразу и не запускает второй откат.
+    #[test]
+    fn session_end_confirmed_timeout_shares_deadline_for_repeated_confirmations() {
+        let rt = runtime();
+        let dir = TempDir::new("session-confirmed-timeout");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let restore_gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |s| s == &prior, restore_gate.clone());
+        }
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(journal_exists(dir.path()));
+
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        {
+            let mut deadline = shutdown.deadline.lock().unwrap_or_else(|e| e.into_inner());
+            *deadline = Some(
+                Instant::now()
+                    .checked_sub(SHUTDOWN_BUDGET + Duration::from_secs(1))
+                    .expect("монотонное время должно позволять вычесть бюджет выхода"),
+            );
+        }
+        assert_eq!(
+            shutdown.end_session(true),
+            Some(ShutdownOutcome::TimedOut),
+            "истечение бюджета при подтверждении нельзя выдавать за успех"
+        );
+        assert!(restore_gate.wait_reached(Duration::from_secs(5)), "откат должен быть запущен");
+        assert_eq!(engine.status(), Status::Stopping, "незавершённый выход остаётся видимым");
+        assert_eq!(ops.current(), installed, "откат ещё не применён");
+        assert!(journal_exists(dir.path()), "журнал сохраняется до завершения отката");
+        assert_eq!(
+            ops.writes(),
+            vec![installed.clone(), prior.clone()],
+            "попытка отката должна быть ровно одна"
+        );
+
+        let repeated_started = Instant::now();
+        assert_eq!(shutdown.handle_session_event(SessionEndEvent::Confirmed), 0);
+        assert_eq!(shutdown.end_session(true), Some(ShutdownOutcome::TimedOut));
+        let repeated_elapsed = repeated_started.elapsed();
+        assert!(
+            repeated_elapsed < Duration::from_secs(1),
+            "повторное подтверждение не должно продлевать дедлайн: {repeated_elapsed:?}"
+        );
+        assert_eq!(
+            ops.writes(),
+            vec![installed.clone(), prior.clone()],
+            "повторное подтверждение не запускает второй откат"
+        );
+        assert!(
+            engine.start(&test_settings()).is_err(),
+            "во время незавершённого выхода новый запуск запрещён"
+        );
+
+        restore_gate.release();
+        let final_status = wait_inactive(&engine, Duration::from_secs(5));
+        assert_eq!(final_status, Status::Stopped);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+        assert_eq!(shutdown.end_session(true), Some(ShutdownOutcome::Completed));
+        assert_eq!(ops.writes(), vec![installed, prior]);
+    }
+
+    /// Запуск GUI вызывает recover() до показа окна: журнал прошлого
+    /// аварийного сеанса восстанавливается на подменных SystemOps в том же
+    /// каталоге состояния.
+    #[test]
+    fn startup_recovery_before_window_restores_prior_proxy_once() {
+        let rt = runtime();
+        let dir = TempDir::new("startup-recovery");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(bratsk_platform::SystemProxyState {
+            enabled: true,
+            server: Some("127.0.0.1:18080".into()),
+            bypass: Some("<local>".into()),
+            auto_config_url: None,
+            ..Default::default()
+        });
+
+        // Имитация принудительной остановки прошлого процесса: журнал
+        // остался на диске, а в ОС установлен наш прокси.
+        let journal = r#"{
+  "version": 1,
+  "pid": 4242,
+  "created_unix": 0,
+  "changes": [
+    {
+      "kind": "system_proxy",
+      "previous": {
+        "enabled": true,
+        "server": "corp-proxy.test:8080",
+        "bypass": "<local>;*.corp.invalid",
+        "auto_config_url": "http://wpad.invalid/proxy.pac"
+      }
+    }
+  ]
+}"#;
+        std::fs::write(dir.path().join("journal.json"), journal).unwrap();
+        assert!(journal_exists(dir.path()));
+
+        let (engine, recovered) =
+            engine_with_recovery(rt.handle().clone(), dir.path().to_path_buf(), ops.clone());
+        let report = recovered
+            .expect("чтение журнала при запуске не должно падать")
+            .expect("журнал прошлого сеанса должен быть найден до окна");
+        assert!(report.is_clean(), "{:?}", report.failed);
+        assert_eq!(report.undone.len(), 1);
+        assert_eq!(report.previous_pid, Some(4242));
+        assert_eq!(engine.status(), Status::Stopped, "движок готов к показу окна после восстановления");
+        assert_eq!(ops.current(), prior, "прежний прокси восстановлен полностью до окна");
+        assert_eq!(ops.writes(), vec![prior.clone()], "откат выполнен ровно один раз");
+        assert!(!journal_exists(dir.path()), "журнал закрыт после успешного восстановления");
+    }
+
     /// Регрессия B04: ранее завершённый управляемый выход не должен расходовать
     /// бюджет следующего сеанса. После завершения, паузы дольше 5 с и нового
     /// запуска закрытие обязано получить свежий бюджет и вернуть `Completed`,
