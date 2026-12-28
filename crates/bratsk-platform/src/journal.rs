@@ -415,6 +415,9 @@ mod tests {
         routes: BTreeSet<String>,
         adapters: BTreeSet<String>,
         fail_delete: bool,
+        fail_proxy_write_before: bool,
+        fail_proxy_write_after: bool,
+        proxy_writes: Vec<SystemProxyState>,
     }
 
     #[derive(Default)]
@@ -425,7 +428,18 @@ mod tests {
             Ok(self.0.lock().unwrap().proxy.clone())
         }
         fn write_system_proxy(&self, s: &SystemProxyState) -> io::Result<()> {
-            self.0.lock().unwrap().proxy = s.clone();
+            let mut st = self.0.lock().unwrap();
+            st.proxy_writes.push(s.clone());
+            if st.fail_proxy_write_before {
+                st.fail_proxy_write_before = false;
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "нет прав"));
+            }
+            if st.fail_proxy_write_after {
+                st.fail_proxy_write_after = false;
+                st.proxy = s.clone();
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "нет прав"));
+            }
+            st.proxy = s.clone();
             Ok(())
         }
         fn add_route(&self, r: &RouteSpec) -> io::Result<()> {
@@ -611,5 +625,91 @@ mod tests {
         assert!(text.contains("\"prefix\": \"10.0.0.5/32\""), "{text}");
         assert!(text.contains("corp-proxy:8080"), "{text}");
         s.rollback();
+    }
+
+    fn full_prior_proxy() -> SystemProxyState {
+        SystemProxyState {
+            enabled: true,
+            server: Some("corp-proxy.test:8080".into()),
+            bypass: Some("<local>;*.corp.invalid".into()),
+            auto_config_url: Some("http://wpad.invalid/proxy.pac".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rollback_restores_full_snapshot_with_bypass_and_pac() {
+        let (dir, ops) = setup();
+        let prior = full_prior_proxy();
+        ops.0.lock().unwrap().proxy = prior.clone();
+        let (mut s, rec) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+        assert!(rec.is_none());
+        s.set_system_proxy(&ours()).unwrap();
+        assert_ne!(ops.0.lock().unwrap().proxy, prior);
+        assert!(dir.path().join(JOURNAL_FILE).exists());
+
+        let report = s.rollback();
+        assert!(report.is_clean(), "{:?}", report.failed);
+        let st = ops.0.lock().unwrap();
+        assert_eq!(st.proxy, prior, "восстановлен полный прежний снимок");
+        assert_eq!(st.proxy.bypass.as_deref(), Some("<local>;*.corp.invalid"));
+        assert_eq!(st.proxy.auto_config_url.as_deref(), Some("http://wpad.invalid/proxy.pac"));
+        drop(st);
+        assert!(!dir.path().join(JOURNAL_FILE).exists(), "журнал закрыт после отката");
+    }
+
+    #[test]
+    fn proxy_write_failure_undoes_partial_write_and_removes_journal() {
+        let (dir, ops) = setup();
+        let prior = original_proxy();
+        let (mut s, _) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+        ops.0.lock().unwrap().fail_proxy_write_after = true;
+
+        let err = s.set_system_proxy(&ours()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let st = ops.0.lock().unwrap();
+        assert_eq!(st.proxy, prior, "частично записанные значения возвращаются сразу");
+        assert_eq!(st.proxy_writes, vec![ours(), prior.clone()]);
+        assert!(s.changes().is_empty(), "неудачное изменение не остаётся в журнале");
+        drop(st);
+        assert!(!dir.path().join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn keep_journal_for_recovery_does_not_retry_failed_undo_on_drop() {
+        let (dir, ops) = setup();
+        let prior = original_proxy();
+        let (mut s, _) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+        s.set_system_proxy(&ours()).unwrap();
+        s.simulate_crash();
+        assert!(dir.path().join(JOURNAL_FILE).exists());
+        assert_eq!(ops.0.lock().unwrap().proxy, ours());
+
+        ops.0.lock().unwrap().fail_proxy_write_before = true;
+        let (session, rec) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+        let rec = rec.expect("журнал прошлого сеанса должен быть найден");
+        assert!(!rec.is_clean());
+        assert!(rec.undone.is_empty());
+        assert_eq!(rec.failed.len(), 1);
+        assert_eq!(ops.0.lock().unwrap().proxy, ours());
+        assert!(dir.path().join(JOURNAL_FILE).exists());
+        let writes_after_failure = ops.0.lock().unwrap().proxy_writes.len();
+        assert_eq!(writes_after_failure, 2, "установка и одна неудачная попытка отката");
+
+        session.keep_journal_for_recovery();
+        assert_eq!(
+            ops.0.lock().unwrap().proxy_writes.len(),
+            writes_after_failure,
+            "keep_journal_for_recovery не повторяет откат при уничтожении объекта"
+        );
+        assert!(dir.path().join(JOURNAL_FILE).exists());
+
+        let (_next, rec) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+        let rec = rec.expect("журнал сохраняется до успешного восстановления");
+        assert!(rec.is_clean(), "{:?}", rec.failed);
+        assert_eq!(rec.undone.len(), 1);
+        assert_eq!(ops.0.lock().unwrap().proxy, prior);
+        assert_eq!(ops.0.lock().unwrap().proxy_writes.last(), Some(&prior));
+        assert!(!dir.path().join(JOURNAL_FILE).exists());
     }
 }
