@@ -1,16 +1,24 @@
 //! Регрессии B06 (#14): сохранность `settings.toml` и паролей при сбоях.
 //!
-//! Проверяется только публичный контракт `Settings::load` / `Settings::save`
+//! Проверяется только публичный контракт `Settings::load` / `Settings::save`,
+//! `Settings::load_with` / `Settings::save_with` с подменной файловой системой
 //! и подменного `SecretStore`. Реальные секреты не используются.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use bratsk_app::settings::Settings;
-use bratsk_app::SecretStore;
+use bratsk_app::settings::{backup_path, corrupt_backup_path, Settings, SettingsFs};
+use bratsk_app::{LogBuffer, SecretStore};
 use bratsk_core::{ProxyKind, ProxyProfile};
+
+const OLD_OFFICE: &str = "old-office-secret";
+const OLD_HOME: &str = "old-home-secret";
+const NEW_OFFICE: &str = "new-office-secret";
+const NEW_HOME: &str = "new-home-secret";
 
 fn profile(name: &str, pw: Option<&str>) -> ProxyProfile {
     ProxyProfile {
@@ -30,7 +38,7 @@ fn profile(name: &str, pw: Option<&str>) -> ProxyProfile {
 struct StoreState {
     map: HashMap<String, String>,
     fail_get: HashSet<String>,
-    fail_set: HashSet<String>,
+    fail_set_values: HashSet<(String, String)>,
     fail_delete: HashSet<String>,
     gets: Vec<String>,
     sets: Vec<(String, String)>,
@@ -45,8 +53,11 @@ impl SpyStore {
     fn value(&self, key: &str) -> Option<String> {
         self.0.lock().unwrap().map.get(key).cloned()
     }
-    fn fail_set(&self, key: &str) {
-        self.0.lock().unwrap().fail_set.insert(key.into());
+    fn fail_get(&self, key: &str) {
+        self.0.lock().unwrap().fail_get.insert(key.into());
+    }
+    fn fail_set_value(&self, key: &str, secret: &str) {
+        self.0.lock().unwrap().fail_set_values.insert((key.into(), secret.into()));
     }
     fn fail_delete(&self, key: &str) {
         self.0.lock().unwrap().fail_delete.insert(key.into());
@@ -56,6 +67,9 @@ impl SpyStore {
         s.gets.clear();
         s.sets.clear();
         s.deletes.clear();
+    }
+    fn gets(&self) -> Vec<String> {
+        self.0.lock().unwrap().gets.clone()
     }
     fn sets(&self) -> Vec<(String, String)> {
         self.0.lock().unwrap().sets.clone()
@@ -77,7 +91,7 @@ impl SecretStore for SpyStore {
     fn set(&self, key: &str, secret: &str) -> io::Result<()> {
         let mut s = self.0.lock().unwrap();
         s.sets.push((key.to_string(), secret.to_string()));
-        if s.fail_set.contains(key) {
+        if s.fail_set_values.contains(&(key.to_string(), secret.to_string())) {
             return Err(io::Error::other("secret store write failed"));
         }
         s.map.insert(key.to_string(), secret.to_string());
@@ -97,18 +111,155 @@ impl SecretStore for SpyStore {
     }
 }
 
-fn save_two_profiles(path: &std::path::Path, store: &SpyStore) -> Settings {
+fn save_two_profiles(path: &Path, store: &SpyStore) -> Settings {
     let mut s = Settings::default();
-    s.profiles.push(profile("office", Some("old-office-secret")));
-    s.profiles.push(profile("home", Some("old-home-secret")));
+    s.profiles.push(profile("office", Some(OLD_OFFICE)));
+    s.profiles.push(profile("home", Some(OLD_HOME)));
     s.active_profile = Some("office".into());
     s.save(path, store, &[]).unwrap();
     store.clear_log();
     s
 }
 
+fn file_label(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+}
+
+#[derive(Default)]
+struct FsState {
+    files: HashMap<PathBuf, Vec<u8>>,
+    ops: Vec<String>,
+    fail_write: HashSet<PathBuf>,
+    fail_sync_file: HashSet<PathBuf>,
+    fail_rename_at: Option<usize>,
+    rename_calls: usize,
+    fail_sync_dir_times: usize,
+    panic_on_rename_to: Option<PathBuf>,
+}
+
+/// Подменная файловая система с журналом операций и точечными отказами.
+#[derive(Default)]
+struct MockFs(Mutex<FsState>);
+
+impl MockFs {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn file(&self, path: &Path) -> Option<Vec<u8>> {
+        self.0.lock().unwrap().files.get(path).cloned()
+    }
+    fn has_file(&self, path: &Path) -> bool {
+        self.0.lock().unwrap().files.contains_key(path)
+    }
+    fn all_file_contents(&self) -> Vec<Vec<u8>> {
+        self.0.lock().unwrap().files.values().cloned().collect()
+    }
+    fn ops(&self) -> Vec<String> {
+        self.0.lock().unwrap().ops.clone()
+    }
+    fn clear_ops(&self) {
+        self.0.lock().unwrap().ops.clear();
+    }
+    fn reset_rename_counter(&self) {
+        self.0.lock().unwrap().rename_calls = 0;
+    }
+    fn fail_write(&self, path: &Path) {
+        self.0.lock().unwrap().fail_write.insert(path.to_path_buf());
+    }
+    fn fail_sync_file(&self, path: &Path) {
+        self.0.lock().unwrap().fail_sync_file.insert(path.to_path_buf());
+    }
+    fn fail_rename_at(&self, call: usize) {
+        self.0.lock().unwrap().fail_rename_at = Some(call);
+    }
+    fn fail_sync_dir_times(&self, times: usize) {
+        self.0.lock().unwrap().fail_sync_dir_times = times;
+    }
+    fn panic_on_rename_to(&self, path: &Path) {
+        self.0.lock().unwrap().panic_on_rename_to = Some(path.to_path_buf());
+    }
+}
+
+impl SettingsFs for MockFs {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        self.0.lock().unwrap().ops.push(format!("mkdir {}", file_label(dir)));
+        Ok(())
+    }
+    fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let mut st = self.0.lock().unwrap();
+        st.ops.push(format!("read {}", file_label(path)));
+        st.files.get(path).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "нет файла"))
+    }
+    fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let mut st = self.0.lock().unwrap();
+        st.ops.push(format!("write {}", file_label(path)));
+        if st.fail_write.contains(path) {
+            return Err(io::Error::other("injected write failure"));
+        }
+        st.files.insert(path.to_path_buf(), data.to_vec());
+        Ok(())
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        let mut st = self.0.lock().unwrap();
+        st.ops.push(format!("sync {}", file_label(path)));
+        if st.fail_sync_file.contains(path) {
+            return Err(io::Error::other("injected sync failure"));
+        }
+        Ok(())
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let panic_now = {
+            let mut st = self.0.lock().unwrap();
+            st.ops.push(format!("rename {} -> {}", file_label(from), file_label(to)));
+            st.rename_calls += 1;
+            let call = st.rename_calls;
+            if st.panic_on_rename_to.as_deref() == Some(to) {
+                true
+            } else if st.fail_rename_at == Some(call) {
+                return Err(io::Error::other("injected rename failure"));
+            } else {
+                let data = st.files.remove(from).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "нет исходного файла для замены")
+                })?;
+                st.files.insert(to.to_path_buf(), data);
+                false
+            }
+        };
+        if panic_now {
+            panic!("simulated process stop before file replace");
+        }
+        Ok(())
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        let mut st = self.0.lock().unwrap();
+        st.ops.push(format!("sync_dir {}", file_label(dir)));
+        if st.fail_sync_dir_times > 0 {
+            st.fail_sync_dir_times -= 1;
+            return Err(io::Error::other("injected dir sync failure"));
+        }
+        Ok(())
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let mut st = self.0.lock().unwrap();
+        st.ops.push(format!("remove {}", file_label(path)));
+        st.files.remove(path);
+        Ok(())
+    }
+}
+
+fn seed_mock_two_profiles(path: &Path, store: &SpyStore, fs: &MockFs) -> Settings {
+    let mut s = Settings::default();
+    s.profiles.push(profile("office", Some(OLD_OFFICE)));
+    s.profiles.push(profile("home", Some(OLD_HOME)));
+    s.active_profile = Some("office".into());
+    s.save_with(path, store, &[], fs).unwrap();
+    store.clear_log();
+    fs.reset_rename_counter();
+    s
+}
+
 /// Список всех файлов в каталоге рекурсивно (для проверки утечек секретов).
-fn all_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+fn all_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
@@ -125,20 +276,139 @@ fn corrupted_toml_is_not_overwritten_by_implicit_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.toml");
     let store = SpyStore::default();
-    let corrupt = b"[[profiles]\nname = \"broken\"\nhost = \"10.0.0.1\"\n";
-    fs::write(&path, corrupt).unwrap();
+    let corrupt_marker = "SYNTHETIC-CORRUPT-MARKER-B06";
+    let corrupt =
+        format!("[[profiles]\nname = \"broken\"\nhost = \"10.0.0.1\"\npassword = \"{corrupt_marker}\"\n");
+    fs::write(&path, corrupt.as_bytes()).unwrap();
 
-    assert!(Settings::load(&path, &store).is_err(), "повреждённый TOML должен давать явную ошибку загрузки");
-    assert_eq!(fs::read(&path).unwrap(), corrupt, "загрузка не должна менять файл");
+    // Повреждённый TOML не роняет запуск, но даёт явную ошибку загрузки и не
+    // меняет исходный файл. Текст ошибки не должен цитировать содержимое.
+    let loaded = Settings::load(&path, &store).unwrap();
+    let load_err =
+        loaded.file_load_error.as_deref().expect("повреждённый TOML должен выставлять file_load_error");
+    assert!(load_err.contains("ошибка разбора TOML"), "{load_err}");
+    assert!(!load_err.contains(corrupt_marker), "секрет в ошибке загрузки: {load_err}");
+    assert!(loaded.profiles.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), corrupt.as_bytes(), "загрузка не должна менять файл");
 
     // Запуск с настройками по умолчанию и последующее автосохранение
     // не должны затирать исходные повреждённые данные без явного действия.
-    let default = Settings::default();
+    let loaded_err = loaded
+        .save(&path, &store, &[])
+        .expect_err("сохранение поверх повреждённого TOML должно требовать явного сброса/восстановления");
+    let loaded_err = loaded_err.to_string();
     assert!(
-        default.save(&path, &store, &[]).is_err(),
-        "сохранение поверх повреждённого TOML должно требовать явного сброса/восстановления"
+        loaded_err.contains(&corrupt_backup_path(&path).display().to_string()),
+        "ошибка должна указывать путь явного сброса: {loaded_err}"
     );
-    assert_eq!(fs::read(&path).unwrap(), corrupt, "исходный повреждённый файл должен остаться нетронутым");
+    assert!(!loaded_err.contains(corrupt_marker), "секрет в ошибке сохранения: {loaded_err}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        corrupt.as_bytes(),
+        "исходный повреждённый файл должен остаться нетронутым"
+    );
+
+    // Даже «свежие» настройки по умолчанию не могут перезаписать файл,
+    // который не удаётся разобрать для резервной копии.
+    let default_err = Settings::default()
+        .save(&path, &store, &[])
+        .expect_err("нельзя перезаписывать нечитаемый файл настроек");
+    assert!(!default_err.to_string().contains(corrupt_marker));
+    assert_eq!(fs::read(&path).unwrap(), corrupt.as_bytes());
+    assert!(!path.with_extension("toml.tmp").exists());
+    assert!(!backup_path(&path).exists());
+    assert!(store.sets().is_empty());
+    assert!(store.deletes().is_empty());
+}
+
+#[test]
+fn explicit_reset_preserves_corrupt_original_and_unblocks_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let corrupt = b"[[profiles]\nname = \"broken\"\nhost = \"10.0.0.1\"\n";
+    fs::write(&path, corrupt).unwrap();
+
+    let loaded = Settings::load(&path, &store).unwrap();
+    assert!(loaded.file_load_error.is_some());
+    loaded.save(&path, &store, &[]).unwrap_err();
+
+    // Без явного действия файл на месте; сброс переносит оригинал, а не удаляет.
+    let reset = Settings::reset_corrupt(&path).unwrap();
+    assert_eq!(reset, Settings::default());
+    assert!(!path.exists());
+    assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), corrupt);
+
+    store.clear_log();
+    reset.save(&path, &store, &[]).unwrap();
+    let reloaded = Settings::load(&path, &store).unwrap();
+    assert!(reloaded.file_load_error.is_none());
+    assert!(store.sets().is_empty());
+    assert!(store.deletes().is_empty());
+}
+
+#[test]
+fn explicit_restore_from_backup_recovers_previous_settings_without_leaking_passwords() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let marker = "SYNTHETIC-RESTORE-MARKER-B06";
+
+    let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+    v1.profiles.push(profile("office", Some(marker)));
+    v1.active_profile = Some("office".into());
+    v1.save(&path, &store, &[]).unwrap();
+
+    // Второе сохранение создаёт резервную копию прежнего файла без пароля.
+    let mut v2 = v1.clone();
+    v2.listen = "127.0.0.1:19092".parse().unwrap();
+    v2.profiles[0].host = "10.0.0.6".into();
+    v2.save(&path, &store, &[]).unwrap();
+    let bak_bytes = fs::read(backup_path(&path)).unwrap();
+    assert!(!String::from_utf8_lossy(&bak_bytes).contains(marker), "пароль в резервной копии");
+    assert!(!fs::read_to_string(&path).unwrap().contains(marker), "пароль в новом файле");
+
+    let corrupted = b"this is not valid toml {{{{";
+    fs::write(&path, corrupted).unwrap();
+    assert!(Settings::load(&path, &store).unwrap().file_load_error.is_some());
+
+    let restored = Settings::restore_backup(&path, &store).unwrap();
+    assert_eq!(restored.listen.port(), 19091);
+    assert_eq!(restored.profiles[0].host, "10.0.0.5");
+    assert_eq!(restored.profiles[0].password.as_deref(), Some(marker), "пароль подтянут из хранилища");
+    assert!(restored.file_load_error.is_none());
+    assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), corrupted);
+    assert!(!fs::read_to_string(&path).unwrap().contains(marker));
+    assert!(!String::from_utf8_lossy(&fs::read(backup_path(&path)).unwrap()).contains(marker));
+
+    let reloaded = Settings::load(&path, &store).unwrap();
+    assert_eq!(reloaded.listen.port(), 19091);
+    assert_eq!(reloaded.profiles[0].host, "10.0.0.5");
+}
+
+#[test]
+fn restore_backup_failure_leaves_current_file_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let current = b"current corrupt bytes";
+    let marker = "SYNTHETIC-BAD-BAK-MARKER-B06";
+    fs::write(&path, current).unwrap();
+
+    // Нет резервной копии.
+    assert!(Settings::restore_backup(&path, &store).is_err());
+    assert_eq!(fs::read(&path).unwrap(), current);
+    assert!(!corrupt_backup_path(&path).exists());
+
+    // Повреждённая резервная копия: текущий файл не должен пострадать,
+    // текст ошибки не должен содержать секрет из резервной копии.
+    fs::write(backup_path(&path), format!("[[profiles]\npassword = \"{marker}\"\n")).unwrap();
+    let err = Settings::restore_backup(&path, &store).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("ошибка разбора TOML"), "{msg}");
+    assert!(!msg.contains(marker), "секрет в ошибке восстановления: {msg}");
+    assert_eq!(fs::read(&path).unwrap(), current);
+    assert!(!corrupt_backup_path(&path).exists());
 }
 
 #[test]
@@ -168,8 +438,8 @@ fn unchanged_passwords_do_not_touch_secret_store() {
     );
     let reloaded = Settings::load(&path, &store).unwrap();
     assert_eq!(reloaded.listen.port(), 19090);
-    assert_eq!(reloaded.profiles[0].password.as_deref(), Some("old-office-secret"));
-    assert_eq!(reloaded.profiles[1].password.as_deref(), Some("old-home-secret"));
+    assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OLD_OFFICE));
+    assert_eq!(reloaded.profiles[1].password.as_deref(), Some(OLD_HOME));
 }
 
 #[test]
@@ -181,19 +451,19 @@ fn only_changed_and_cleared_passwords_update_secret_store() {
 
     let mut s = Settings::load(&path, &store).unwrap();
     store.clear_log();
-    s.profiles[0].password = Some("new-office-secret".into());
+    s.profiles[0].password = Some(NEW_OFFICE.into());
     s.profiles[1].password = Some(String::new()); // очистка пароля
     s.save(&path, &store, &[]).unwrap();
 
     let sets = store.sets();
     assert_eq!(sets.len(), 1, "должна быть запись только изменённого пароля: {sets:?}");
     assert_eq!(sets[0].0, "Bratsk/office");
-    assert_eq!(sets[0].1, "new-office-secret");
+    assert_eq!(sets[0].1, NEW_OFFICE);
     assert_eq!(store.deletes(), vec!["Bratsk/home".to_string()]);
 
     // После повторного запуска состояние согласовано.
     let reloaded = Settings::load(&path, &store).unwrap();
-    assert_eq!(reloaded.profiles[0].password.as_deref(), Some("new-office-secret"));
+    assert_eq!(reloaded.profiles[0].password.as_deref(), Some(NEW_OFFICE));
     assert_eq!(reloaded.profiles[1].password, None);
 }
 
@@ -207,25 +477,79 @@ fn failed_secret_write_for_second_profile_keeps_previous_set() {
 
     let mut s = Settings::load(&path, &store).unwrap();
     store.clear_log();
-    s.profiles[0].password = Some("new-office-secret".into());
-    s.profiles[1].password = Some("new-home-secret".into());
-    store.fail_set("Bratsk/home");
+    s.profiles[0].password = Some(NEW_OFFICE.into());
+    s.profiles[1].password = Some(NEW_HOME.into());
+    // Ключи обходятся в лексикографическом порядке: home применяется первым,
+    // office — вторым. Отказ office должен откатить уже записанный home.
+    store.fail_set_value("Bratsk/office", NEW_OFFICE);
 
     assert!(s.save(&path, &store, &[]).is_err(), "отказ второго профиля должен быть ошибкой");
 
     // Первый профиль не должен остаться с новым паролем при провале второго.
     assert_eq!(
-        store.value("Bratsk/office").as_deref(),
-        Some("old-office-secret"),
+        store.value("Bratsk/home").as_deref(),
+        Some(OLD_HOME),
         "частично применённая запись первого профиля должна быть откачена"
     );
-    assert_eq!(store.value("Bratsk/home").as_deref(), Some("old-home-secret"));
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE));
+    assert!(
+        store.sets().iter().any(|(k, v)| k == "Bratsk/home" && v == NEW_HOME),
+        "первый профиль должен был записаться до отказа: {:?}",
+        store.sets()
+    );
+    assert!(
+        store.sets().iter().any(|(k, v)| k == "Bratsk/home" && v == OLD_HOME),
+        "откат должен вернуть прежний пароль первого профиля: {:?}",
+        store.sets()
+    );
     assert_eq!(fs::read(&path).unwrap(), before_file, "файл настроек не должен меняться при отказе");
 
     // После перезапуска — прежний рабочий комплект.
     let reloaded = Settings::load(&path, &store).unwrap();
-    assert_eq!(reloaded.profiles[0].password.as_deref(), Some("old-office-secret"));
-    assert_eq!(reloaded.profiles[1].password.as_deref(), Some("old-home-secret"));
+    assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OLD_OFFICE));
+    assert_eq!(reloaded.profiles[1].password.as_deref(), Some(OLD_HOME));
+}
+
+#[test]
+fn failed_secret_write_with_failed_rollback_reports_backup_path_without_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let mut s = Settings::default();
+    s.profiles.push(profile("office", Some(OLD_OFFICE)));
+    s.profiles.push(profile("home", Some(OLD_HOME)));
+    s.save(&path, &store, &[]).unwrap();
+    let before_file = fs::read(&path).unwrap();
+
+    let mut loaded = Settings::load(&path, &store).unwrap();
+    loaded.profiles[0].password = Some(NEW_OFFICE.into());
+    loaded.profiles[1].password = Some(NEW_HOME.into());
+    store.clear_log();
+    // home записывается первым и успешно; office — вторым и с отказом.
+    // Откат home (возврат OLD_HOME) тоже терпит отказ.
+    store.fail_set_value("Bratsk/office", NEW_OFFICE);
+    store.fail_set_value("Bratsk/home", OLD_HOME);
+
+    let err = loaded.save(&path, &store, &[]).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("неустранимая ошибка сохранения настроек"), "{msg}");
+    assert!(msg.contains("откат выполнен не полностью"), "{msg}");
+    assert!(
+        msg.contains(&backup_path(&path).display().to_string()),
+        "ошибка должна указывать путь резервной копии: {msg}"
+    );
+    assert!(!msg.contains(NEW_OFFICE), "секрет в ошибке: {msg}");
+    assert!(!msg.contains(NEW_HOME), "секрет в ошибке: {msg}");
+    assert!(!msg.contains(OLD_OFFICE), "секрет в ошибке: {msg}");
+    assert!(!msg.contains(OLD_HOME), "секрет в ошибке: {msg}");
+    assert_eq!(
+        store.value("Bratsk/home").as_deref(),
+        Some(NEW_HOME),
+        "неустранимый откат оставляет новый пароль первого профиля"
+    );
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE));
+    assert_eq!(fs::read(&path).unwrap(), before_file);
+    assert!(!path.with_extension("toml.tmp").exists());
 }
 
 #[test]
@@ -242,8 +566,38 @@ fn failed_password_delete_keeps_old_secret_and_file() {
     store.fail_delete("Bratsk/office");
 
     assert!(s.save(&path, &store, &[]).is_err());
-    assert_eq!(store.value("Bratsk/office").as_deref(), Some("old-office-secret"));
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE));
     assert_eq!(fs::read(&path).unwrap(), before_file);
+}
+
+#[test]
+fn failed_second_password_delete_restores_first_deleted_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    save_two_profiles(&path, &store);
+    let before_file = fs::read(&path).unwrap();
+
+    let mut s = Settings::load(&path, &store).unwrap();
+    store.clear_log();
+    s.profiles[0].password = Some(String::new()); // office
+    s.profiles[1].password = Some(String::new()); // home
+                                                  // Удаляются home, затем office; отказ на втором должен восстановить первый.
+    store.fail_delete("Bratsk/office");
+
+    assert!(s.save(&path, &store, &[]).is_err());
+    assert_eq!(store.deletes(), vec!["Bratsk/home".to_string(), "Bratsk/office".to_string()]);
+    assert_eq!(
+        store.value("Bratsk/home").as_deref(),
+        Some(OLD_HOME),
+        "удалённый первым секрет должен быть восстановлен"
+    );
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE));
+    assert_eq!(fs::read(&path).unwrap(), before_file);
+
+    let reloaded = Settings::load(&path, &store).unwrap();
+    assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OLD_OFFICE));
+    assert_eq!(reloaded.profiles[1].password.as_deref(), Some(OLD_HOME));
 }
 
 #[test]
@@ -253,7 +607,7 @@ fn failed_file_replace_restores_changed_and_cleared_secrets() {
     let store = SpyStore::default();
     save_two_profiles(&path, &store);
     let mut s = Settings::load(&path, &store).unwrap();
-    s.profiles[0].password = Some("new-office-secret".into());
+    s.profiles[0].password = Some(NEW_OFFICE.into());
     s.profiles[1].password = Some(String::new());
 
     // Замена файла путается каталогом с тем же именем на всех платформах.
@@ -264,12 +618,12 @@ fn failed_file_replace_restores_changed_and_cleared_secrets() {
     assert!(s.save(&path, &store, &[]).is_err(), "замена файла должна завершиться ошибкой");
     assert_eq!(
         store.value("Bratsk/office").as_deref(),
-        Some("old-office-secret"),
+        Some(OLD_OFFICE),
         "новый пароль должен быть откачен при отказе замены файла"
     );
     assert_eq!(
         store.value("Bratsk/home").as_deref(),
-        Some("old-home-secret"),
+        Some(OLD_HOME),
         "удалённый пароль должен быть восстановлен при отказе замены файла"
     );
 }
@@ -291,10 +645,309 @@ fn failed_file_replace_keeps_removed_profile_secret() {
     assert!(s.save(&blocked, &store, &["home".into()]).is_err());
     assert_eq!(
         store.value("Bratsk/home").as_deref(),
-        Some("old-home-secret"),
+        Some(OLD_HOME),
         "секрет удалённого профиля нельзя стирать до успешного сохранения файла"
     );
-    assert_eq!(store.value("Bratsk/office").as_deref(), Some("old-office-secret"));
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE));
+}
+
+#[test]
+fn save_prepares_and_syncs_before_replace_and_touches_only_changed_secrets() {
+    let path = PathBuf::from("virtual").join("settings.toml");
+    let store = SpyStore::default();
+    let fs = MockFs::new();
+    seed_mock_two_profiles(&path, &store, &fs);
+
+    let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+    s.listen = "127.0.0.1:19098".parse().unwrap();
+    s.profiles[0].password = Some(NEW_OFFICE.into());
+    store.clear_log();
+    fs.clear_ops();
+    s.save_with(&path, &store, &[], &fs).unwrap();
+
+    let ops = fs.ops();
+    let pos = |label: &str| {
+        ops.iter().position(|op| op == label).unwrap_or_else(|| panic!("нет операции {label}: {ops:?}"))
+    };
+    assert!(pos("write settings.toml.tmp") < pos("sync settings.toml.tmp"));
+    assert!(pos("sync settings.toml.tmp") < pos("write settings.toml.bak"));
+    assert!(pos("write settings.toml.bak") < pos("sync settings.toml.bak"));
+    assert!(
+        pos("sync settings.toml.bak") < pos("rename settings.toml.tmp -> settings.toml"),
+        "временный файл и резервная копия должны синхронизироваться до замены: {ops:?}"
+    );
+    assert!(
+        pos("rename settings.toml.tmp -> settings.toml") < pos("sync_dir virtual"),
+        "каталог должен синхронизироваться после замены: {ops:?}"
+    );
+    assert!(!fs.has_file(&path.with_extension("toml.tmp")));
+
+    assert_eq!(store.sets(), vec![("Bratsk/office".to_string(), NEW_OFFICE.to_string())]);
+    assert!(store.deletes().is_empty());
+    assert_eq!(store.gets().len(), 2, "проверяется каждый профиль, но пишется только изменённый");
+
+    let reloaded = Settings::load_with(&path, &store, &fs).unwrap();
+    assert_eq!(reloaded.listen.port(), 19098);
+    assert_eq!(reloaded.profiles[0].password.as_deref(), Some(NEW_OFFICE));
+    assert_eq!(reloaded.profiles[1].password.as_deref(), Some(OLD_HOME));
+
+    let bak = fs.file(&backup_path(&path)).expect("резервная копия должна быть создана");
+    let bak_text = String::from_utf8_lossy(&bak);
+    assert!(!bak_text.contains(NEW_OFFICE));
+    assert!(!bak_text.contains(OLD_OFFICE));
+    assert!(!bak_text.contains(OLD_HOME));
+    for data in fs.all_file_contents() {
+        let text = String::from_utf8_lossy(&data);
+        assert!(!text.contains(NEW_OFFICE), "секрет попал в файл подменной ФС: {text}");
+    }
+}
+
+#[test]
+fn write_and_fsync_failures_keep_previous_file_and_secrets() {
+    let path = PathBuf::from("virtual").join("settings.toml");
+    let tmp = path.with_extension("toml.tmp");
+    let bak = backup_path(&path);
+
+    for case in ["write_tmp", "sync_tmp", "write_bak", "sync_bak"] {
+        let store = SpyStore::default();
+        let fs = MockFs::new();
+        seed_mock_two_profiles(&path, &store, &fs);
+        let before_file = fs.file(&path).unwrap();
+        match case {
+            "write_tmp" => fs.fail_write(&tmp),
+            "sync_tmp" => fs.fail_sync_file(&tmp),
+            "write_bak" => fs.fail_write(&bak),
+            "sync_bak" => fs.fail_sync_file(&bak),
+            _ => unreachable!(),
+        }
+
+        let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+        s.listen = "127.0.0.1:19097".parse().unwrap();
+        s.profiles[0].password = Some(NEW_OFFICE.into());
+        store.clear_log();
+
+        let err = s.save_with(&path, &store, &[], &fs).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("не удалось подготовить"), "{case}: {msg}");
+        assert!(msg.contains("прежние настройки не изменены"), "{case}: {msg}");
+        assert!(!msg.contains(NEW_OFFICE), "{case}: секрет в ошибке: {msg}");
+        assert_eq!(fs.file(&path), Some(before_file), "{case}: файл изменён");
+        assert_eq!(
+            store.value("Bratsk/office").as_deref(),
+            Some(OLD_OFFICE),
+            "{case}: секреты не должны меняться до подготовки"
+        );
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+        assert!(
+            store.sets().is_empty(),
+            "{case}: хранилище не должно трогаться при отказе подготовки: {:?}",
+            store.sets()
+        );
+        assert!(!fs.has_file(&tmp), "{case}: временный файл должен быть удалён");
+        for data in fs.all_file_contents() {
+            let text = String::from_utf8_lossy(&data);
+            assert!(!text.contains(NEW_OFFICE), "{case}: секрет попал в файл: {text}");
+        }
+
+        // После перезапуска — прежний рабочий комплект.
+        let reloaded = Settings::load_with(&path, &store, &fs).unwrap();
+        assert_eq!(reloaded.listen.port(), 18080, "{case}");
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OLD_OFFICE), "{case}");
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(OLD_HOME), "{case}");
+    }
+}
+
+#[test]
+fn failed_file_replace_with_mock_fs_rolls_back_secrets_and_cleans_temp() {
+    let path = PathBuf::from("virtual").join("settings.toml");
+    let tmp = path.with_extension("toml.tmp");
+    let store = SpyStore::default();
+    let fs = MockFs::new();
+    seed_mock_two_profiles(&path, &store, &fs);
+    let before = fs.file(&path).unwrap();
+
+    let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+    s.profiles[0].password = Some(NEW_OFFICE.into());
+    s.profiles[1].password = Some(String::new());
+    store.clear_log();
+    fs.reset_rename_counter();
+    fs.fail_rename_at(1);
+
+    let err = s.save_with(&path, &store, &[], &fs).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("заменить файл"), "{msg}");
+    assert!(msg.contains("восстановлены"), "{msg}");
+    assert!(!msg.contains(NEW_OFFICE), "секрет в ошибке: {msg}");
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE));
+    assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+    assert_eq!(fs.file(&path), Some(before));
+    assert!(!fs.has_file(&tmp));
+    for data in fs.all_file_contents() {
+        assert!(!String::from_utf8_lossy(&data).contains(NEW_OFFICE), "секрет попал в файл подменной ФС");
+    }
+
+    let reloaded = Settings::load_with(&path, &store, &fs).unwrap();
+    assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OLD_OFFICE));
+    assert_eq!(reloaded.profiles[1].password.as_deref(), Some(OLD_HOME));
+}
+
+#[test]
+fn failed_dir_sync_after_replace_rolls_back_file_and_secrets() {
+    let path = PathBuf::from("virtual").join("settings.toml");
+    let tmp = path.with_extension("toml.tmp");
+    let store = SpyStore::default();
+    let fs = MockFs::new();
+    seed_mock_two_profiles(&path, &store, &fs);
+    let before = fs.file(&path).unwrap();
+
+    let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+    s.listen = "127.0.0.1:19096".parse().unwrap();
+    s.profiles[0].password = Some(NEW_OFFICE.into());
+    store.clear_log();
+    fs.reset_rename_counter();
+    fs.fail_sync_dir_times(1);
+
+    let err = s.save_with(&path, &store, &[], &fs).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("синхронизировать каталог"), "{msg}");
+    assert!(msg.contains("восстановлены"), "{msg}");
+    assert!(!msg.contains("неустранимая"), "{msg}");
+    assert!(!msg.contains(NEW_OFFICE), "секрет в ошибке: {msg}");
+    assert_eq!(fs.file(&path), Some(before), "файл должен быть восстановлен");
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE));
+    assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+    assert!(!fs.has_file(&tmp));
+
+    let reloaded = Settings::load_with(&path, &store, &fs).unwrap();
+    assert_eq!(reloaded.listen.port(), 18080);
+    assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OLD_OFFICE));
+}
+
+#[test]
+fn failed_rollback_reports_irrecoverable_error_and_backup_path() {
+    let path = PathBuf::from("virtual").join("settings.toml");
+    let tmp = path.with_extension("toml.tmp");
+    let store = SpyStore::default();
+    let fs = MockFs::new();
+    seed_mock_two_profiles(&path, &store, &fs);
+
+    let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+    s.listen = "127.0.0.1:19095".parse().unwrap();
+    s.profiles[0].password = Some(NEW_OFFICE.into());
+    store.clear_log();
+    fs.reset_rename_counter();
+    // Первая замена проходит, синхронизация каталога падает, откат начинает
+    // вторую замену — и она тоже падает.
+    fs.fail_sync_dir_times(1);
+    fs.fail_rename_at(2);
+
+    let err = s.save_with(&path, &store, &[], &fs).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("неустранимая ошибка сохранения настроек"), "{msg}");
+    assert!(msg.contains("откат выполнен не полностью"), "{msg}");
+    assert!(
+        msg.contains(&backup_path(&path).display().to_string()),
+        "ошибка должна указывать путь резервной копии: {msg}"
+    );
+    assert!(msg.contains("пароли в резервную копию не записываются"), "{msg}");
+    assert!(!msg.contains(NEW_OFFICE), "секрет в ошибке: {msg}");
+    assert!(!msg.contains(OLD_OFFICE), "секрет в ошибке: {msg}");
+    // Пароли откатываются, файл остаётся новым из-за отказа откатной замены.
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE));
+    let current = fs.file(&path).unwrap();
+    assert!(
+        String::from_utf8_lossy(&current).contains("19095"),
+        "после отказа отката на диске остаётся новый файл"
+    );
+    let bak = fs.file(&backup_path(&path)).expect("резервная копия должна существовать");
+    let bak_text = String::from_utf8_lossy(&bak);
+    assert!(bak_text.contains("18080"), "в резервной копии прежние настройки");
+    assert!(!bak_text.contains(NEW_OFFICE));
+    assert!(!fs.has_file(&tmp));
+}
+
+#[test]
+fn stop_between_password_change_and_file_replace_preserves_previous_set_or_exposes_recovery() {
+    let path = PathBuf::from("virtual").join("settings.toml");
+    let tmp = path.with_extension("toml.tmp");
+    let store = SpyStore::default();
+    let fs = MockFs::new();
+    seed_mock_two_profiles(&path, &store, &fs);
+    let old_file = fs.file(&path).unwrap();
+
+    let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+    s.profiles[0].host = "10.0.0.99".into();
+    s.profiles[0].password = Some(NEW_OFFICE.into());
+    s.listen = "127.0.0.1:19094".parse().unwrap();
+    store.clear_log();
+    fs.reset_rename_counter();
+    fs.panic_on_rename_to(&path);
+
+    // Остановка процесса непосредственно перед заменой файла: разворачивание
+    // не выполняется, поэтому откат из save_with не успевает сработать.
+    let stopped = catch_unwind(AssertUnwindSafe(|| s.save_with(&path, &store, &[], &fs)));
+    assert!(stopped.is_err(), "имитация остановки должна прервать сохранение");
+    assert_eq!(fs.file(&path), Some(old_file), "на диске остался прежний файл");
+    assert_eq!(
+        store.value("Bratsk/office").as_deref(),
+        Some(NEW_OFFICE),
+        "новый пароль уже записан в хранилище до замены файла"
+    );
+    let tmp_bytes = fs.file(&tmp).expect("незавершённый временный файл");
+    assert!(!String::from_utf8_lossy(&tmp_bytes).contains(NEW_OFFICE));
+
+    // Повторный запуск приложения.
+    let reloaded = Settings::load_with(&path, &store, &fs).unwrap();
+    let office = reloaded.profiles.iter().find(|p| p.name == "office").expect("профиль office");
+    let previous_preserved = office.host == "10.0.0.5" && office.password.as_deref() == Some(OLD_OFFICE);
+    let explicit_recovery = reloaded.file_load_error.is_some() || !reloaded.secret_load_errors.is_empty();
+    assert!(
+        previous_preserved || explicit_recovery,
+        "после остановки между сменой пароля и заменой файла перезапуск получил старую \
+         конфигурацию с новым паролем (host={}, password={:?}, listen={}); \
+         ни прежний комплект, ни явный путь восстановления не предоставлены \
+         (file_load_error={:?}, secret_load_errors={:?})",
+        office.host,
+        office.password,
+        reloaded.listen,
+        reloaded.file_load_error,
+        reloaded.secret_load_errors
+    );
+}
+
+#[test]
+fn manual_password_is_migrated_and_never_written_to_backup_or_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let marker = "SYNTHETIC-MANUAL-MARKER-B06";
+    fs::write(
+        &path,
+        format!(
+            "[[profiles]]\nname = \"legacy\"\nkind = \"socks5\"\nhost = \"h\"\nport = 1080\npassword = \"{marker}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let mut s = Settings::load(&path, &store).unwrap();
+    assert_eq!(s.profiles[0].password.as_deref(), Some(marker));
+    s.listen = "127.0.0.1:19093".parse().unwrap();
+    s.save(&path, &store, &[]).unwrap();
+
+    assert_eq!(store.value("Bratsk/legacy").as_deref(), Some(marker));
+    let new_text = fs::read_to_string(&path).unwrap();
+    assert!(!new_text.contains(marker), "пароль в новом settings.toml:\n{new_text}");
+    let bak = fs::read(backup_path(&path)).unwrap();
+    assert!(!String::from_utf8_lossy(&bak).contains(marker), "пароль в резервной копии");
+    assert!(!path.with_extension("toml.tmp").exists());
+
+    let mut files = Vec::new();
+    all_files(dir.path(), &mut files);
+    for f in files {
+        let bytes = fs::read(&f).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(marker), "пароль попал в файл {}: {text}", f.display());
+    }
 }
 
 #[test]
@@ -322,5 +975,71 @@ fn secrets_never_appear_in_files_backups_or_errors() {
         let bytes = fs::read(&f).unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains(marker), "пароль попал в файл {}: {text}", f.display());
+    }
+}
+
+#[test]
+fn failed_load_blocks_save_and_errors_do_not_leak_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let marker = "SYNTHETIC-LOAD-FAIL-MARKER-B06";
+    save_two_profiles(&path, &store);
+    let before = fs::read(&path).unwrap();
+
+    store.fail_get("Bratsk/office");
+    let mut loaded = Settings::load(&path, &store).unwrap();
+    assert!(loaded.secret_load_errors.contains_key("office"));
+    loaded.profiles.clear();
+    let err = loaded.save(&path, &store, &["office".into()]).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("Не все пароли удалось загрузить"), "{msg}");
+    assert!(!msg.contains(marker), "секрет в ошибке: {msg}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE));
+    assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+    assert!(store.sets().is_empty());
+    assert!(store.deletes().is_empty());
+}
+
+#[test]
+fn secrets_never_appear_in_log_buffer() {
+    use tracing_subscriber::prelude::*;
+
+    let marker = "SYNTHETIC-LOG-MARKER-B06";
+    let log = LogBuffer::new(100);
+    let subscriber = tracing_subscriber::registry().with(log.layer());
+    tracing::subscriber::with_default(subscriber, || {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let store = SpyStore::default();
+
+        // Предупреждение о непостоянном хранилище не должно содержать пароль.
+        let memory = bratsk_app::secrets::MemoryStore::default();
+        let mut s = Settings::default();
+        s.profiles.push(profile("office", Some(marker)));
+        s.save(&path, &memory, &[]).unwrap();
+
+        // Предупреждение о повреждённом файле не должно цитировать строку.
+        fs::write(&path, format!("[[profiles]\nname = \"office\"\npassword = \"{marker}\"\n")).unwrap();
+        let loaded = Settings::load(&path, &store).unwrap();
+        assert!(loaded.file_load_error.is_some());
+
+        // Ошибка чтения секрета логируется по имени профиля, без секрета.
+        let mut saved = Settings::default();
+        saved.profiles.push(profile("office", Some(marker)));
+        let valid_path = dir.path().join("valid.toml");
+        let memory = bratsk_app::secrets::MemoryStore::default();
+        saved.save(&valid_path, &memory, &[]).unwrap();
+        let failing = SpyStore::default();
+        failing.fail_get("Bratsk/office");
+        let loaded = Settings::load(&valid_path, &failing).unwrap();
+        assert!(loaded.secret_load_errors.contains_key("office"));
+    });
+
+    let lines = log.since(0);
+    assert!(!lines.is_empty(), "ожидались события журнала от Settings");
+    for line in &lines {
+        assert!(!line.message.contains(marker), "секрет попал в журнал: {}", line.message);
     }
 }
