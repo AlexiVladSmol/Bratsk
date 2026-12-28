@@ -495,3 +495,163 @@ fn rollback_warning(report: &RecoveryReport) -> Option<String> {
         Some(format!("не всё удалось откатить (повтор при следующем запуске): {}", report.failed.join("; ")))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::Duration;
+
+    use bratsk_core::ProxyKind;
+    use bratsk_platform::{RouteSpec, SystemProxyState};
+
+    struct FakePublishOps {
+        original: SystemProxyState,
+        state: Mutex<SystemProxyState>,
+        writes: Mutex<Vec<SystemProxyState>>,
+        write_entered: Mutex<Option<Sender<()>>>,
+        write_release: Mutex<Option<Receiver<()>>>,
+        write_done: Mutex<Option<Sender<()>>>,
+    }
+
+    impl FakePublishOps {
+        fn new(
+            original: SystemProxyState,
+            entered: Sender<()>,
+            release: Receiver<()>,
+            done: Sender<()>,
+        ) -> Self {
+            Self {
+                state: Mutex::new(original.clone()),
+                original,
+                writes: Mutex::new(Vec::new()),
+                write_entered: Mutex::new(Some(entered)),
+                write_release: Mutex::new(Some(release)),
+                write_done: Mutex::new(Some(done)),
+            }
+        }
+
+        fn writes(&self) -> Vec<SystemProxyState> {
+            self.writes.lock().unwrap().clone()
+        }
+    }
+
+    impl SystemOps for FakePublishOps {
+        fn read_system_proxy(&self) -> io::Result<SystemProxyState> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        fn write_system_proxy(&self, s: &SystemProxyState) -> io::Result<()> {
+            self.writes.lock().unwrap().push(s.clone());
+            let is_new = s != &self.original;
+            if is_new {
+                if let Some(tx) = self.write_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.write_release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            *self.state.lock().unwrap() = s.clone();
+            if is_new {
+                if let Some(tx) = self.write_done.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            Ok(())
+        }
+
+        fn add_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn delete_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn remove_tun_adapter(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_settings() -> Settings {
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::SystemProxy,
+            active_profile: Some("тест".into()),
+            profiles: vec![ProxyProfile {
+                name: "тест".into(),
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                tls: false,
+                tls_server_name: None,
+                tls_ca_file: None,
+            }],
+            ..Settings::default()
+        }
+    }
+
+    /// Отмена приходит после успешной записи системного прокси, но до
+    /// публикации Running: состояние удерживается тестом, поэтому Running не
+    /// может быть опубликован между записью и отменой.
+    #[test]
+    fn cancel_after_os_write_before_running_publication_rolls_back() {
+        let original = SystemProxyState {
+            enabled: true,
+            server: Some("corp-proxy.test:8080".into()),
+            bypass: Some("<local>".into()),
+            auto_config_url: None,
+            ..Default::default()
+        };
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let ops = Arc::new(FakePublishOps::new(original.clone(), entered_tx, release_rx, done_tx));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops.clone());
+        e.protect = false;
+
+        e.start(&test_settings()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("запись прокси должна начаться");
+        assert_eq!(e.status(), Status::Starting);
+
+        let mut st = e.shared.state.lock().unwrap();
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("запись прокси должна завершиться");
+        {
+            let run = st.active.as_ref().expect("активный запуск сохраняется");
+            assert_eq!(run.id, 0);
+            run.cancel.cancel();
+            st.status = Status::Stopping;
+        }
+        drop(st);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = e.status();
+            if !s.is_active() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "отменённый запуск не завершился: {s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(e.status(), Status::Stopped);
+        let writes = ops.writes();
+        assert!(writes.len() >= 2, "ожидалась запись нового прокси и откат: {writes:?}");
+        assert_ne!(writes[0], original);
+        assert_eq!(
+            writes.last().unwrap(),
+            &original,
+            "после отмены до Running обязан пройти откат: {writes:?}"
+        );
+        assert_eq!(ops.state.lock().unwrap().clone(), original);
+        assert!(e.stats().is_none(), "статистика не должна публиковаться без Running");
+        assert!(!dir.path().join("journal.json").exists());
+    }
+}
