@@ -164,7 +164,7 @@ pub fn run_worker(worker: &str, envs: &[(&str, &str)], limit: Duration) -> Resul
                 kill_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = kill_group(pid);
+                kill_group(pid);
                 if let Some(path) = pidfile {
                     kill_pids(&recorded_pids(path));
                 }
@@ -178,7 +178,7 @@ pub fn run_worker(worker: &str, envs: &[(&str, &str)], limit: Duration) -> Resul
         }
     }
     let output = child.wait_with_output().map_err(|e| format!("{worker}: чтение вывода: {e}"))?;
-    let _ = kill_group(pid);
+    kill_group(pid);
     if let Some(path) = pidfile {
         kill_pids(&recorded_pids(path));
     }
