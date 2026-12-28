@@ -46,26 +46,57 @@ fn read_limited(mut pipe: impl Read) -> ReadOutcome {
 }
 
 #[cfg(unix)]
-fn kill_group(pid: u32) {
-    // Безопасность: отправляем SIGKILL только собственной группе потомка,
-    // созданной через process_group(0); отрицательный pid адресует группу.
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
+fn start_kill_group(pid: u32) -> Option<Child> {
+    // Штатный kill без unsafe-вызовов и новых зависимостей: отрицательный pid
+    // адресует только группу потомка, созданную через process_group(0).
+    Command::new("/bin/sh")
+        .args(["-c", "kill -s KILL -- \"-$1\" >/dev/null 2>&1", "sh", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
 }
 
 #[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
+fn start_kill_group(_pid: u32) -> Option<Child> {
+    None
+}
 
 fn terminate(child: &mut Child, pid: u32, rx: &mpsc::Receiver<ReadOutcome>) {
-    kill_group(pid);
-    let _ = child.kill();
     let until = Instant::now() + CLEANUP;
-    while Instant::now() < until {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => break,
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
+    let _ = child.kill();
+    let mut helper = start_kill_group(pid);
+    let mut child_done = false;
+    loop {
+        if !child_done {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => child_done = true,
+                Ok(None) => {}
+            }
         }
+        let helper_done = match helper.as_mut() {
+            Some(helper) => matches!(helper.try_wait(), Ok(Some(_)) | Err(_)),
+            None => false,
+        };
+        if helper_done {
+            helper = None;
+        }
+        if child_done && helper.is_none() {
+            break;
+        }
+        if Instant::now() >= until {
+            if let Some(mut helper) = helper.take() {
+                let _ = helper.kill();
+                let _ = helper.wait();
+            }
+            if !child_done {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
     // Поток чтения владеет каналом; после завершения группы он получает EOF.
     let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
