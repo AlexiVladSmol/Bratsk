@@ -8,7 +8,9 @@ mod util;
 
 use std::sync::Arc;
 
-use bratsk_app::{default_secret_store, Engine, LogBuffer, Settings};
+#[cfg(unix)]
+use bratsk_app::Engine;
+use bratsk_app::{default_secret_store, LogBuffer, Settings};
 use tracing::{error, info, warn};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
