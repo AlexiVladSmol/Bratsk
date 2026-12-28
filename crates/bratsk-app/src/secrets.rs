@@ -250,9 +250,38 @@ pub mod windows {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::windows::decode_credential_blob;
+    use super::windows::{cred_free_calls, decode_credential_blob, reset_cred_free_calls, CredentialManager};
+    use super::SecretStore;
     use std::io;
     use std::ptr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_KEY: AtomicUsize = AtomicUsize::new(0);
+
+    /// Уникальная синтетическая запись диспетчера учётных данных, удаляемая
+    /// при выходе из теста, в том числе при панике.
+    struct TestCredential(String);
+
+    impl TestCredential {
+        fn new(label: &str) -> Self {
+            let n = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+            let key = format!("Bratsk/__test_{}_{}_{}__", std::process::id(), n, label);
+            let manager = CredentialManager;
+            let _ = manager.delete(&key);
+            Self(key)
+        }
+
+        fn key(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl Drop for TestCredential {
+        fn drop(&mut self) {
+            let manager = CredentialManager;
+            let _ = manager.delete(&self.0);
+        }
+    }
 
     fn utf16le(s: &str) -> Vec<u8> {
         s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
@@ -343,5 +372,82 @@ mod tests {
                 .expect_err("повреждённое UTF-16 должно давать явную ошибку");
             assert_invalid_without_value(label, err, marker);
         }
+    }
+
+    #[test]
+    fn get_success_frees_credential_exactly_once() {
+        let manager = CredentialManager;
+        let key = TestCredential::new("get-success");
+        let secret = "SYNTHETIC_GET_SUCCESS";
+        manager.set(key.key(), secret).unwrap();
+
+        reset_cred_free_calls();
+        let read = manager.get(key.key()).unwrap();
+        let calls = cred_free_calls();
+
+        assert_eq!(read.as_deref(), Some(secret));
+        assert_eq!(calls, 1, "успешное чтение должно освобождать запись ровно один раз");
+    }
+
+    #[test]
+    fn get_empty_record_frees_credential_exactly_once() {
+        let manager = CredentialManager;
+        let key = TestCredential::new("get-empty");
+        manager.set(key.key(), "").unwrap();
+
+        reset_cred_free_calls();
+        let read = manager.get(key.key()).unwrap();
+        let calls = cred_free_calls();
+
+        assert_eq!(read.as_deref(), Some(""));
+        assert_eq!(calls, 1, "чтение пустой записи должно освобождать её ровно один раз");
+    }
+
+    #[test]
+    fn get_missing_record_does_not_free_credential() {
+        let manager = CredentialManager;
+        let key = TestCredential::new("get-missing");
+        manager.delete(key.key()).unwrap();
+
+        reset_cred_free_calls();
+        let read = manager.get(key.key()).unwrap();
+        let calls = cred_free_calls();
+
+        assert_eq!(read, None);
+        assert_eq!(calls, 0, "отсутствие записи не должно вызывать CredFree");
+    }
+
+    #[test]
+    fn cred_free_counter_is_isolated_between_threads() {
+        let manager = CredentialManager;
+        let key = TestCredential::new("get-thread-isolation");
+        let secret = "SYNTHETIC_THREAD_ISOLATION";
+        manager.set(key.key(), secret).unwrap();
+        let target = key.key().to_owned();
+
+        reset_cred_free_calls();
+        let child_calls = std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let manager = CredentialManager;
+                    reset_cred_free_calls();
+                    let read = manager.get(&target).unwrap();
+                    assert_eq!(read.as_deref(), Some(secret));
+                    cred_free_calls()
+                })
+                .join()
+                .expect("поток чтения не должен паниковать")
+        });
+
+        assert_eq!(child_calls, 1, "вызов CredFree в другом потоке учитывается в нём");
+        assert_eq!(
+            cred_free_calls(),
+            0,
+            "чтение в параллельном потоке не должно менять счётчик текущего потока"
+        );
+
+        reset_cred_free_calls();
+        assert_eq!(manager.get(key.key()).unwrap().as_deref(), Some(secret));
+        assert_eq!(cred_free_calls(), 1, "собственное чтение по-прежнему измеряется точно");
     }
 }
