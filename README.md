@@ -21,6 +21,13 @@
 | 7 | Дистрибутив Windows (MSI, служба, подпись) | |
 | 8 | Linux: X11/Wayland, GNOME Keyring/KWallet, системный прокси GNOME/KDE; GUI и виртуальные экраны с разным масштабом проверены, физический GPU — далее | ⏳ |
 
+## Связь с Angara
+
+Bratsk — клиент прокси-серверов Angara: локальный прокси Bratsk принимает трафик
+приложений и передаёт его через выбранный сервер Angara (HTTP CONNECT/SOCKS5).
+Вход по самоподписанному сертификату (TOFU) планируется в задаче H2 по
+[контракту M13](https://github.com/AlexiVladSmol/Angara2/blob/main/docs/tasks/M13_TUI2_TOFU.md).
+
 ## Структура
 
 ```
@@ -40,7 +47,8 @@ scripts/         сквозные тесты на настоящих Squid/Dante
 Экспериментальная сборка GUI и CLI для Linux x86_64: [скачивание и запуск](docs/linux.md).
 Начиная с v0.2.0 пароли GUI на Linux сохраняются через Secret Service
 (проверены GNOME Keyring и KWallet 5/6); в v0.1.0 этой возможности нет.
-Архивы публикуются в [GitHub Releases](https://github.com/AlexeiSmol/bratsk/releases).
+Архивы публикуются в [GitHub Releases](https://github.com/AlexiVladSmol/Bratsk/releases).
+Если готового архива нет, клиент собирается из исходников — см. раздел [«Сборка»](#сборка).
 Основные сценарии GUI проверены в GNOME/KDE под X11 и нативным Wayland:
 [результаты и воспроизведение](docs/gui-validation-linux.md).
 Дробный масштаб KDE Wayland и два виртуальных экрана также проверены;
