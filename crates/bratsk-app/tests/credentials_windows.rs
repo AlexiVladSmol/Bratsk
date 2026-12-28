@@ -123,15 +123,15 @@ impl Drop for TestCredential {
 #[test]
 fn set_get_delete() {
     let s = CredentialManager;
-    let key = format!("Bratsk/тест-{}", std::process::id());
+    let key = TestCredential::new("roundtrip");
     let pw = "пароль с пробелом и 🔑";
-    s.set(&key, pw).unwrap();
-    assert_eq!(s.get(&key).unwrap().as_deref(), Some(pw));
-    s.set(&key, "второй").unwrap();
-    assert_eq!(s.get(&key).unwrap().as_deref(), Some("второй"));
-    s.delete(&key).unwrap();
-    assert_eq!(s.get(&key).unwrap(), None);
-    s.delete(&key).unwrap(); // повторное удаление — не ошибка
+    s.set(key.key(), pw).unwrap();
+    assert_eq!(s.get(key.key()).unwrap().as_deref(), Some(pw));
+    s.set(key.key(), "второй").unwrap();
+    assert_eq!(s.get(key.key()).unwrap().as_deref(), Some("второй"));
+    s.delete(key.key()).unwrap();
+    assert_eq!(s.get(key.key()).unwrap(), None);
+    s.delete(key.key()).unwrap(); // повторное удаление — не ошибка
     assert!(s.persistent());
 }
 

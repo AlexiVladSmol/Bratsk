@@ -212,3 +212,101 @@ pub mod windows {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::windows::decode_credential_blob;
+    use std::io;
+    use std::ptr;
+
+    fn utf16le(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    fn assert_invalid_without_value(context: &str, err: io::Error, marker: &str) {
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{context}");
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(!display.is_empty(), "{context}: ошибка должна быть содержательной");
+        if !marker.is_empty() {
+            assert!(
+                !display.contains(marker) && !debug.contains(marker),
+                "{context}: ошибка не должна раскрывать значение секрета: {display} / {debug}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_accepts_zero_length_with_null_or_dangling_pointer() {
+        // Нулевая длина не должна разыменовывать указатель: ни пустой, ни заведомо
+        // недоступный ненулевой указатель не читаются.
+        let dangling = ptr::NonNull::<u8>::dangling().as_ptr();
+        for blob in [ptr::null(), dangling as *const u8] {
+            let secret = unsafe { decode_credential_blob(blob, 0) }.unwrap();
+            assert_eq!(secret, "");
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_nonzero_length_with_null_pointer() {
+        for size in [1u32, 2, 3, 4] {
+            let err = unsafe { decode_credential_blob(ptr::null(), size) }
+                .expect_err("ненулевая длина без данных должна давать явную ошибку");
+            assert_invalid_without_value("null-blob", err, "");
+        }
+    }
+
+    #[test]
+    fn decoder_reads_unaligned_utf16le_bytes() {
+        for secret in ["SYNTHETIC_ASCII_SECRET", "пароль с пробелом и 🔑 — 𐍈"] {
+            let bytes = utf16le(secret);
+            // Буфер с запасом в один байт позволяет выбрать нечётный адрес
+            // независимо от выравнивания выделенного Vec<u8>.
+            let mut buf = vec![0xA5u8; bytes.len() + 1];
+            let offset = if (buf.as_ptr() as usize) & 1 == 0 { 1 } else { 0 };
+            buf[offset..offset + bytes.len()].copy_from_slice(&bytes);
+            let blob = unsafe { buf.as_ptr().add(offset) };
+            assert_eq!(
+                (blob as usize) % std::mem::align_of::<u16>(),
+                1,
+                "указатель должен быть невыровненным для u16"
+            );
+            let decoded = unsafe { decode_credential_blob(blob, bytes.len() as u32) }.unwrap();
+            assert_eq!(decoded, secret);
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_odd_length_without_leaking_value() {
+        let marker = "SYNTHETIC_ODD_SECRET";
+        let mut bytes = utf16le(marker);
+        bytes.push(0xAA);
+        let err = unsafe { decode_credential_blob(bytes.as_ptr(), bytes.len() as u32) }
+            .expect_err("нечётная длина должна давать явную ошибку");
+        assert_invalid_without_value("odd-length", err, marker);
+
+        let one_byte = [0x41u8];
+        let err = unsafe { decode_credential_blob(one_byte.as_ptr(), 1) }
+            .expect_err("длина 1 байт должна давать явную ошибку");
+        assert_invalid_without_value("one-byte", err, marker);
+    }
+
+    #[test]
+    fn decoder_rejects_broken_utf16_without_leaking_value() {
+        let marker = "SYNTHETIC_BAD_UTF16";
+        let valid = utf16le(marker);
+        let cases: [(&str, &[u8]); 4] = [
+            ("unpaired-high", &[0x00, 0xD8]),
+            ("unpaired-low", &[0x00, 0xDC]),
+            ("reversed-pair", &[0x00, 0xDC, 0x00, 0xD8]),
+            ("high-then-high", &[0x00, 0xD8, 0x00, 0xD8]),
+        ];
+        for (label, suffix) in cases {
+            let mut bytes = valid.clone();
+            bytes.extend_from_slice(suffix);
+            let err = unsafe { decode_credential_blob(bytes.as_ptr(), bytes.len() as u32) }
+                .expect_err("повреждённое UTF-16 должно давать явную ошибку");
+            assert_invalid_without_value(label, err, marker);
+        }
+    }
+}
