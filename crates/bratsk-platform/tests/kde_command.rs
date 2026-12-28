@@ -45,17 +45,26 @@ case "$BRATSK_FAKE_MODE" in
     esac
     exit 0
     ;;
-  hang|hang_child)
+  hang|hang_child|hold_child)
     case "$*" in
       *"$BRATSK_FAKE_MATCH"*)
-        if [ "$BRATSK_FAKE_MODE" = hang ]; then
-          echo "$$" > "$BRATSK_FAKE_PIDFILE"
-          exec sleep 30
-        else
-          sleep 30 &
-          echo "$$ $!" > "$BRATSK_FAKE_PIDFILE"
-          wait
-        fi
+        case "$BRATSK_FAKE_MODE" in
+          hang)
+            echo "$$" > "$BRATSK_FAKE_PIDFILE"
+            exec sleep 30
+            ;;
+          hang_child)
+            sleep 30 &
+            echo "$$ $!" > "$BRATSK_FAKE_PIDFILE"
+            wait
+            ;;
+          hold_child)
+            trap '' HUP
+            sleep 30 &
+            echo "$$ $!" > "$BRATSK_FAKE_PIDFILE"
+            exit 0
+            ;;
+        esac
         ;;
     esac
     printf '\n'
@@ -153,6 +162,7 @@ fn kde_command_contract() {
     harness.run("worker_large_over_limit", "large", "NoProxyFor", OVER_LIMIT_BYTES, WORKER_LIMIT).unwrap();
     harness.run("worker_nonzero_exit", "fail", "", 0, WORKER_LIMIT).unwrap();
     harness.run("worker_hung_command", "hang", "NoProxyFor", 0, WORKER_LIMIT).unwrap();
+    harness.run("worker_descendant_holds_stdout", "hold_child", "NoProxyFor", 0, WORKER_LIMIT).unwrap();
     harness
         .run("worker_series_timeouts_release_resources", "hang_child", "NoProxyFor", 0, SERIES_WORKER_LIMIT)
         .unwrap();
@@ -217,6 +227,25 @@ fn worker_hung_command() {
     assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
     assert!(started.elapsed() < OPERATION_LIMIT, "таймаут и очистка заняли {:?}", started.elapsed());
     check_clean(before, "hung_command");
+}
+
+#[test]
+#[ignore = "worker"]
+fn worker_descendant_holds_stdout() {
+    let before = thread_count();
+    let ops = KdeOps;
+    let started = Instant::now();
+    let err = ops
+        .read_system_proxy()
+        .expect_err("потомок, удерживающий stdout после выхода команды, должен приводить к таймауту");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    assert!(started.elapsed() < OPERATION_LIMIT, "таймаут и очистка заняли {:?}", started.elapsed());
+    let pidfile = fake_env("BRATSK_FAKE_PIDFILE");
+    assert!(
+        support::recorded_pids(&pidfile).len() >= 2,
+        "подменная команда не записала PID родителя и удерживающего канал потомка"
+    );
+    check_clean(before, "descendant_holds_stdout");
 }
 
 #[test]

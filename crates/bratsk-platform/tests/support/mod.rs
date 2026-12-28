@@ -60,7 +60,8 @@ pub fn direct_children() -> Vec<u32> {
         let Some((state, ppid)) = stat_state_and_ppid(pid) else {
             continue;
         };
-        if ppid == me && state != 'Z' && state != 'X' {
+        // Зомби — тоже невозвращённый дочерний процесс: родитель не выполнил wait.
+        if ppid == me && state != 'X' {
             children.push(pid);
         }
     }
