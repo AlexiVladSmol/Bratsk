@@ -94,12 +94,47 @@ pub mod windows {
         )
     }
 
+    // Счётчик фактических вызовов `CredFree` в текущем потоке. Существует
+    // только в модульных тестах (`#[cfg(test)]`), в релизе отсутствует.
+    // Привязка к потоку исключает гонки между параллельными тестами.
+    #[cfg(test)]
+    thread_local! {
+        static CRED_FREE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Сбрасывает счётчик вызовов `CredFree` текущего потока (модульные тесты).
+    ///
+    /// Для `mod tests` в этом файле: импортировать
+    /// `super::windows::{cred_free_calls, reset_cred_free_calls}`, вызвать
+    /// `reset_cred_free_calls()` перед операцией и `cred_free_calls()` после
+    /// неё. Счётчик принадлежит текущему потоку, параллельные тесты не влияют.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn reset_cred_free_calls() {
+        CRED_FREE_CALLS.with(|calls| calls.set(0));
+    }
+
+    /// Число фактических вызовов `CredFree` в текущем потоке (модульные тесты).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn cred_free_calls() -> usize {
+        CRED_FREE_CALLS.with(std::cell::Cell::get)
+    }
+
+    /// Учитывает фактический вызов `CredFree` (модульные тесты).
+    #[cfg(test)]
+    fn record_cred_free() {
+        CRED_FREE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+    }
+
     /// Освобождает запись, полученную через `CredReadW`, ровно один раз.
     struct CredentialGuard(*mut CREDENTIALW);
 
     impl Drop for CredentialGuard {
         fn drop(&mut self) {
             unsafe { CredFree(self.0 as *const _) };
+            #[cfg(test)]
+            record_cred_free();
         }
     }
 
