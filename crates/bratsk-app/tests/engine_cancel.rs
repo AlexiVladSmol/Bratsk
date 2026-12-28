@@ -10,14 +10,89 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bratsk_app::engine::ShutdownOutcome;
 use bratsk_app::{Mode, Status};
 use support::{
-    engine, journal_exists, original_proxy, runtime, settings, settings_with_profile, wait_for,
-    wait_inactive, FakeOps, Gate,
+    current_thread_runtime, engine, journal_exists, original_proxy, runtime, settings, settings_with_profile,
+    wait_for, wait_inactive, write_recovery_journal, FakeOps, Gate,
 };
 
 #[test]
-fn stop_before_os_change_aborts_without_proxy_install() {
+fn stop_while_starting_queued_before_job_steps_never_loses_cancel() {
+    let rt = current_thread_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let original = original_proxy();
+    let ops = FakeOps::new(original.clone());
+    let e = engine(&rt, dir.path(), ops.clone());
+
+    // Рантайм ещё не опрашивает задачи: start() публикует Starting и токен
+    // отмены одним действием под блокировкой состояния, а задача ждёт запуска.
+    e.start(&settings(Mode::SystemProxy)).unwrap();
+    assert_eq!(e.status(), Status::Starting);
+    e.stop();
+    assert_eq!(e.status(), Status::Stopping);
+    assert!(
+        e.start(&settings(Mode::SystemProxy)).is_err(),
+        "пока отменённый запуск не завершён, новый запуск запрещён"
+    );
+
+    // Запускаем рантайм: задача обязана увидеть отменённый токен до первого
+    // шага и не обращаться к ОС.
+    rt.block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while e.status().is_active() {
+            assert!(Instant::now() < deadline, "отменённый запуск не завершился, статус {:?}", e.status());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    assert_eq!(e.status(), Status::Stopped, "отмена после Starting и до шагов задачи не должна теряться");
+    assert!(
+        ops.calls().is_empty(),
+        "отменённый до первого шага запуск не должен обращаться к ОС: {:?}",
+        ops.calls()
+    );
+    assert_eq!(ops.current(), original);
+    assert!(!journal_exists(dir.path()));
+}
+
+#[test]
+fn stop_during_recovery_before_os_change_skips_proxy_install() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let original = original_proxy();
+    let ops = FakeOps::new(original.clone());
+    let recovery_gate = Gate::new();
+    ops.block_next_delete_route(recovery_gate.clone());
+    write_recovery_journal(dir.path());
+    let e = engine(&rt, dir.path(), ops.clone());
+
+    e.start(&settings(Mode::SystemProxy)).unwrap();
+    assert!(
+        recovery_gate.wait_reached(Duration::from_secs(5)),
+        "запуск должен дойти до восстановления журнала прошлого сеанса"
+    );
+    assert_eq!(e.status(), Status::Starting);
+    assert!(ops.writes().is_empty(), "до изменения ОС запись прокси ещё не выполнялась");
+
+    e.stop();
+    assert_eq!(e.status(), Status::Stopping);
+    recovery_gate.release();
+    let final_status = wait_inactive(&e, Duration::from_secs(5));
+
+    assert_eq!(e.status(), final_status);
+    assert_eq!(final_status, Status::Stopped);
+    assert!(
+        ops.writes().is_empty(),
+        "отмена до записи системного прокси не должна устанавливать прокси: {:?}",
+        ops.writes()
+    );
+    assert_eq!(ops.current(), original);
+    assert!(!journal_exists(dir.path()), "восстановленный журнал должен быть удалён");
+}
+
+#[test]
+fn stop_during_system_proxy_read_never_publishes_running_and_rolls_back() {
     let rt = runtime(2);
     let dir = tempfile::tempdir().unwrap();
     let original = original_proxy();
@@ -40,6 +115,7 @@ fn stop_before_os_change_aborts_without_proxy_install() {
     assert!(ops.writes().is_empty(), "до изменения ОС запись прокси ещё не выполнялась");
 
     e.stop();
+    assert_eq!(e.status(), Status::Stopping);
     read_gate.release();
 
     // Даём отменённому запуску дойти до исхода либо до блокировки отката.
@@ -48,20 +124,23 @@ fn stop_before_os_change_aborts_without_proxy_install() {
         thread::sleep(Duration::from_millis(5));
     }
     let observed = e.status();
-    let restore_touched = restore_gate.is_reached();
     restore_gate.release();
     let final_status = wait_inactive(&e, Duration::from_secs(5));
 
     assert!(
         !matches!(observed, Status::Running { .. }),
-        "после отмены до изменения ОС нельзя публиковать Running: {observed:?}"
+        "после отмены нельзя публиковать Running: {observed:?}"
     );
-    assert!(
-        ops.writes().is_empty(),
-        "отмена до изменения ОС не должна устанавливать прокси (даже с последующим откатом): {:?}",
-        ops.writes()
-    );
-    assert!(!restore_touched || ops.current() == original);
+    // Запись системного прокси выполняется внутри SystemChanges::set_system_proxy
+    // после чтения; отмена во время этого чтения может привести к поздней
+    // установке только вместе с откатом (см. критерий приёмки).
+    let writes = ops.writes();
+    if let Some(pos) = writes.iter().position(|w| w != &original) {
+        assert!(
+            writes[pos + 1..].iter().any(|w| w == &original),
+            "поздняя установка прокси обязана сопровождаться откатом: {writes:?}"
+        );
+    }
     assert_eq!(final_status, Status::Stopped, "отменённый запуск должен завершиться Stopped");
     assert_eq!(ops.current(), original);
     assert!(!journal_exists(dir.path()), "после отмены журнал изменений не должен оставаться");
@@ -132,40 +211,50 @@ fn shutdown_timeout_keeps_unfinished_run_visible_and_rolls_back_after_release() 
     assert!(write_gate.wait_reached(Duration::from_secs(5)));
 
     let started = Instant::now();
-    e.shutdown(Duration::from_millis(150));
+    let first = e.shutdown(Duration::from_millis(150));
     let elapsed = started.elapsed();
     let after_timeout = e.status();
     let stats_after_timeout = e.stats();
     let state_after_timeout = ops.current();
 
+    assert_eq!(first, ShutdownOutcome::TimedOut, "shutdown по истечении бюджета обязан вернуть TimedOut");
+    assert!(elapsed >= Duration::from_millis(100), "shutdown завершился раньше бюджета: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "shutdown завис сверх бюджета: {elapsed:?}");
+    assert_eq!(
+        after_timeout,
+        Status::Stopping,
+        "незавершённая работа должна оставаться Stopping: {after_timeout:?}"
+    );
+    assert!(stats_after_timeout.is_none(), "статистика не должна публиковаться до Running");
+    assert_eq!(state_after_timeout, original, "заблокированная запись ещё не изменила систему");
+
+    // Повторный shutdown ждёт ту же задачу и снова упирается в бюджет.
+    let second = e.shutdown(Duration::from_millis(80));
+    assert_eq!(second, ShutdownOutcome::TimedOut, "повторный shutdown до освобождения не завершён");
+    assert_eq!(e.status(), Status::Stopping);
+
     write_gate.release();
     let restore_started = restore_gate.wait_reached(Duration::from_secs(5));
     let observed = e.status();
     restore_gate.release();
-    let final_status = wait_inactive(&e, Duration::from_secs(5));
+    let final_outcome = e.shutdown(Duration::from_secs(5));
+    let final_status = e.status();
 
-    assert!(elapsed >= Duration::from_millis(100), "shutdown завершился раньше бюджета: {elapsed:?}");
-    assert!(elapsed < Duration::from_secs(3), "shutdown завис сверх бюджета: {elapsed:?}");
-    assert!(
-        !matches!(after_timeout, Status::Running { .. }),
-        "до завершения записи прокси не должно быть Running: {after_timeout:?}"
-    );
-    assert!(
-        !matches!(after_timeout, Status::Stopped),
-        "незавершённая работа не должна выглядеть остановленной: {after_timeout:?}"
-    );
-    assert!(stats_after_timeout.is_none(), "статистика не должна публиковаться до Running");
-    assert_eq!(state_after_timeout, original, "заблокированная запись ещё не изменила систему");
     assert!(restore_started, "отмена после таймаута должна всё ещё приводить к откату");
+    assert_eq!(final_outcome, ShutdownOutcome::Completed, "после освобождения shutdown обязан завершиться");
     assert!(
         !matches!(observed, Status::Running { .. }),
         "после отмены не должно быть нового Running: {observed:?}"
     );
     assert!(
-        matches!(final_status, Status::Stopped | Status::Failed(_)),
-        "итоговый статус должен быть видимым результатом, получено {final_status:?}"
+        !matches!(final_status, Status::Running { .. }),
+        "итоговый статус не должен быть Running: {final_status:?}"
     );
-    assert!(!matches!(final_status, Status::Running { .. }));
+    assert_eq!(
+        final_status,
+        Status::Stopped,
+        "после успешного отката итоговый статус должен быть Stopped: {final_status:?}"
+    );
     assert_eq!(ops.current(), original);
     assert!(!journal_exists(dir.path()));
 }
@@ -206,10 +295,15 @@ fn parallel_stop_and_shutdown_do_not_lose_cancel_or_rollback() {
     restore_gate.release();
 
     t1.join().unwrap();
-    t2.join().unwrap();
+    let shutdown_outcome = t2.join().unwrap();
     t3.join().unwrap();
     let final_status = wait_inactive(&e, Duration::from_secs(5));
 
+    assert_eq!(
+        shutdown_outcome,
+        ShutdownOutcome::Completed,
+        "shutdown, дождавшийся отката, обязан вернуть Completed"
+    );
     assert!(restore_started, "параллельные stop/shutdown должны привести к откату");
     assert!(
         !matches!(observed, Status::Running { .. }),
@@ -326,6 +420,29 @@ fn repeated_start_after_stop_gets_fresh_state() {
 }
 
 #[test]
+fn shutdown_on_idle_and_after_running_reports_completed() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let original = original_proxy();
+    let ops = FakeOps::new(original.clone());
+    let e = engine(&rt, dir.path(), ops.clone());
+
+    assert_eq!(e.shutdown(Duration::from_secs(1)), ShutdownOutcome::Completed);
+    assert_eq!(e.status(), Status::Stopped);
+    assert!(ops.calls().is_empty(), "ожидание на остановленном движке не трогает ОС");
+
+    e.start(&settings_with_profile("тест", Mode::LocalOnly)).unwrap();
+    wait_for(&e, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+    assert_eq!(e.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+    assert_eq!(e.status(), Status::Stopped);
+    // Повторный вызов после завершения тоже успешен.
+    assert_eq!(e.shutdown(Duration::from_secs(1)), ShutdownOutcome::Completed);
+    assert_eq!(e.status(), Status::Stopped);
+    assert_eq!(ops.current(), original);
+    assert!(ops.writes().is_empty());
+}
+
+#[test]
 fn ca_read_error_is_reported_and_system_stays_untouched() {
     let rt = runtime(2);
     let dir = tempfile::tempdir().unwrap();
@@ -349,6 +466,16 @@ fn ca_read_error_is_reported_and_system_stays_untouched() {
     assert!(ops.writes().is_empty(), "при ошибке CA системный прокси не меняется");
     assert!(!journal_exists(dir.path()));
     assert!(e.stats().is_none());
+    assert_eq!(
+        e.shutdown(Duration::from_secs(1)),
+        ShutdownOutcome::Completed,
+        "shutdown после ошибки CA не должен ждать завершённого запуска"
+    );
+    assert!(
+        matches!(e.status(), Status::Failed(_)),
+        "результат ошибки CA не должен теряться при shutdown: {:?}",
+        e.status()
+    );
 
     // Пустой файл — тоже ошибка чтения CA, без изменения системы.
     let empty = dir.path().join("synthetic-empty-ca.pem");
@@ -403,6 +530,12 @@ fn failed_rollback_is_visible_and_retried_by_recover() {
     wait_for(&e, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
     e.stop();
     let status = wait_inactive(&e, Duration::from_secs(5));
+    assert_eq!(
+        e.shutdown(Duration::from_secs(1)),
+        ShutdownOutcome::Completed,
+        "shutdown после неудачного отката должен видеть завершённую задачу"
+    );
+    assert_eq!(e.status(), status, "shutdown не должен затирать видимый Failed");
     let before_recover = ops.current();
     let journal_before = journal_exists(dir.path());
     let report = e.recover().expect("recover не должен падать").expect("журнал должен остаться для повтора");

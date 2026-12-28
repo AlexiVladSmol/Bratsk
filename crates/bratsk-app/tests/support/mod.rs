@@ -22,6 +22,13 @@ pub fn runtime(worker_threads: usize) -> Runtime {
         .unwrap()
 }
 
+/// Рантайм, который не исполняет задачи, пока его явно не запустят через
+/// `block_on`. Позволяет детерминированно отменить запуск до первого шага
+/// задачи (статус уже `Starting`, токен отмены уже опубликован).
+pub fn current_thread_runtime() -> Runtime {
+    Builder::new_current_thread().enable_all().thread_name("bratsk-test-rt-current").build().unwrap()
+}
+
 pub fn socks_profile(name: &str, host: &str, port: u16) -> ProxyProfile {
     ProxyProfile {
         name: name.into(),
@@ -153,6 +160,7 @@ pub struct FakeOps {
     write_blocks: Mutex<Vec<WriteBlock>>,
     fail_writes: Mutex<Vec<FailWrite>>,
     fail_reads: Mutex<Vec<(io::ErrorKind, String)>>,
+    delete_route_gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl FakeOps {
@@ -164,6 +172,7 @@ impl FakeOps {
             write_blocks: Mutex::new(Vec::new()),
             fail_writes: Mutex::new(Vec::new()),
             fail_reads: Mutex::new(Vec::new()),
+            delete_route_gate: Mutex::new(None),
         })
     }
 
@@ -216,6 +225,12 @@ impl FakeOps {
     pub fn fail_next_read(&self, kind: io::ErrorKind, message: &str) {
         self.fail_reads.lock().unwrap().push((kind, message.into()));
     }
+
+    /// Задержать следующее удаление маршрута (например, при восстановлении
+    /// журнала прошлого сеанса).
+    pub fn block_next_delete_route(&self, gate: Arc<Gate>) {
+        *self.delete_route_gate.lock().unwrap() = Some(gate);
+    }
 }
 
 impl SystemOps for FakeOps {
@@ -256,6 +271,10 @@ impl SystemOps for FakeOps {
     }
 
     fn delete_route(&self, _: &RouteSpec) -> io::Result<()> {
+        let gate = self.delete_route_gate.lock().unwrap().take();
+        if let Some(g) = gate {
+            g.enter();
+        }
         Ok(())
     }
 
@@ -284,4 +303,26 @@ pub fn wait_inactive(e: &Engine, timeout: Duration) -> Status {
 
 pub fn journal_exists(dir: &Path) -> bool {
     dir.join("journal.json").exists()
+}
+
+/// Синтетический журнал прошлого сеанса с одним маршрутом: восстановление
+/// вызывает только `delete_route`, не меняя системный прокси.
+pub fn write_recovery_journal(dir: &Path) {
+    let json = r#"{
+  "version": 1,
+  "pid": 1,
+  "created_unix": 0,
+  "changes": [
+    {
+      "kind": "route",
+      "route": {
+        "prefix": "198.51.100.7/32",
+        "if_index": 7,
+        "next_hop": "198.51.100.1",
+        "metric": 0
+      }
+    }
+  ]
+}"#;
+    std::fs::write(dir.join("journal.json"), json).unwrap();
 }
