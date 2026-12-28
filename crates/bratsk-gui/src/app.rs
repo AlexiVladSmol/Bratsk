@@ -6,14 +6,16 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bratsk_app::engine::ShutdownOutcome;
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
 use bratsk_core::ProxyKind;
 use eframe::egui::{self, Color32, RichText};
 use tokio::sync::oneshot;
-use tracing::{error, info, Level};
+use tracing::{error, info, warn, Level};
 
 use crate::form::ProfileForm;
 use crate::util;
@@ -22,6 +24,78 @@ const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
 const YELLOW: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
 const RED: Color32 = Color32::from_rgb(0xd1, 0x3b, 0x3b);
 const GRAY: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
+
+/// Общий бюджет управляемого выхода: отмена сеанса, закрытие задач и откат.
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+
+/// Единый путь остановки GUI: закрытие окна, сигналы Linux и завершение
+/// сеанса Windows отменяют текущую задачу и ждут отката в пределах одного
+/// общего бюджета. Повторные вызовы не запускают второй откат.
+pub(crate) struct ShutdownController {
+    engine: Arc<Engine>,
+    deadline: Mutex<Option<Instant>>,
+    reported: AtomicBool,
+    close_requested: AtomicBool,
+    context: Mutex<Option<egui::Context>>,
+}
+
+impl ShutdownController {
+    pub(crate) fn new(engine: Arc<Engine>) -> Self {
+        Self {
+            engine,
+            deadline: Mutex::new(None),
+            reported: AtomicBool::new(false),
+            close_requested: AtomicBool::new(false),
+            context: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn attach(&self, ctx: &egui::Context) {
+        *self.context.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
+    }
+
+    /// Просит окно закрыться из фонового обработчика сигналов.
+    pub(crate) fn request_close(&self) {
+        self.close_requested.store(true, Ordering::SeqCst);
+        let ctx = self.context.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(ctx) = ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn close_requested(&self) -> bool {
+        self.close_requested.load(Ordering::SeqCst)
+    }
+
+    fn remaining(&self) -> Duration {
+        let mut deadline = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        let start = *deadline.get_or_insert_with(Instant::now);
+        SHUTDOWN_BUDGET.saturating_sub(start.elapsed())
+    }
+
+    pub(crate) fn remaining_budget(&self) -> Duration {
+        self.remaining()
+    }
+
+    pub(crate) fn stop_and_wait(&self) -> ShutdownOutcome {
+        let outcome = self.engine.shutdown(self.remaining());
+        if !self.reported.swap(true, Ordering::SeqCst) {
+            match outcome {
+                ShutdownOutcome::TimedOut => warn!(
+                    "остановка не завершилась за {:?}; незавершённые изменения (если были) остаются в журнале для восстановления при следующем запуске",
+                    SHUTDOWN_BUDGET
+                ),
+                ShutdownOutcome::Completed => match self.engine.status() {
+                    Status::Stopped => info!("Bratsk остановлен"),
+                    Status::Failed(e) => error!("Bratsk остановлен с ошибкой: {e}"),
+                    other => warn!("остановка Bratsk завершилась в состоянии {other:?}"),
+                },
+            }
+        }
+        outcome
+    }
+}
 
 enum Check {
     Running(oneshot::Receiver<Result<Duration, String>>),
@@ -57,7 +131,9 @@ impl LogFilter {
 }
 
 pub struct BratskApp {
-    engine: Engine,
+    engine: Arc<Engine>,
+    shutdown: Arc<ShutdownController>,
+    close_sent: bool,
     settings: Settings,
     settings_path: PathBuf,
     secrets: Arc<dyn SecretStore>,
@@ -81,12 +157,14 @@ pub struct BratskApp {
 impl BratskApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        engine: Engine,
+        engine: Arc<Engine>,
+        shutdown: Arc<ShutdownController>,
         settings: Settings,
         settings_path: PathBuf,
         secrets: Arc<dyn SecretStore>,
         log: LogBuffer,
     ) -> Self {
+        shutdown.attach(&cc.egui_ctx);
         cc.egui_ctx.set_pixels_per_point(cc.egui_ctx.pixels_per_point().max(1.0));
         let mut style = (*cc.egui_ctx.global_style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -101,6 +179,8 @@ impl BratskApp {
         let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
         Self {
             engine,
+            shutdown,
+            close_sent: false,
             settings,
             settings_path,
             secrets,
@@ -733,6 +813,11 @@ impl BratskApp {
 
 impl eframe::App for BratskApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.shutdown.close_requested() && !self.close_sent {
+            self.close_sent = true;
+            self.engine.stop();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.poll();
         // Статус и статистика обновляются из сетевого потока — перерисовываем периодически.
         ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -761,7 +846,7 @@ impl eframe::App for BratskApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Закрытие окна: остановить и дождаться восстановления системного прокси.
-        self.engine.shutdown(Duration::from_secs(5));
+        // Закрытие окна: единый путь остановки с ограниченным ожиданием отката.
+        let _ = self.shutdown.stop_and_wait();
     }
 }

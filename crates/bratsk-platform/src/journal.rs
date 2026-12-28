@@ -288,6 +288,15 @@ impl SystemChanges {
         self.undo_all()
     }
 
+    /// Закрывает сеанс без повторной попытки отката.
+    ///
+    /// Используется после [`Self::begin`], который уже восстановил прошлый
+    /// журнал: неудачные пункты должны остаться на диске до следующего
+    /// запуска, а не откатываться повторно при уничтожении объекта.
+    pub fn keep_journal_for_recovery(mut self) {
+        self.finished = true;
+    }
+
     fn push(&mut self, c: Change) -> io::Result<()> {
         self.changes.push(c);
         if let Err(e) = self.save() {

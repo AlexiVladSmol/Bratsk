@@ -117,7 +117,7 @@ impl Engine {
     /// Откат изменений, оставшихся после аварийного завершения (вызывать при старте приложения).
     pub fn recover(&self) -> Result<Option<RecoveryReport>, JournalError> {
         let (changes, report) = SystemChanges::begin(&self.state_dir, self.ops.clone())?;
-        drop(changes);
+        changes.keep_journal_for_recovery();
         Ok(report)
     }
 

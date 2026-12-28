@@ -12,6 +12,24 @@ use crate::journal::{RecoveryReport, SystemChanges};
 
 static ACTIVE: Mutex<Option<SystemChanges>> = Mutex::new(None);
 
+/// Обработчик управляемой остановки, если приложение само владеет сеансом
+/// (GUI: движок отменяет задачу и выполняет штатный откат). Вызов повторяемый:
+/// движок не допускает второго отката, а бюджет ожидания общий.
+#[cfg(windows)]
+type ShutdownHook = std::sync::Arc<dyn Fn() + Send + Sync + 'static>;
+
+#[cfg(windows)]
+static SHUTDOWN_HOOK: Mutex<Option<ShutdownHook>> = Mutex::new(None);
+
+/// Устанавливает обработчик завершения сеанса Windows.
+#[cfg(windows)]
+pub fn set_shutdown_hook<F>(hook: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    *SHUTDOWN_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(hook));
+}
+
 /// Передаёт сеанс под охрану аварийного обработчика.
 pub fn guard(changes: SystemChanges) {
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(changes);
@@ -36,9 +54,23 @@ pub fn install_console_handler() {
 }
 
 #[cfg(windows)]
+fn run_shutdown_hook() -> bool {
+    let hook = SHUTDOWN_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(hook) = hook else { return false };
+    // Паника не должна пересекать границу обработчика ОС.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook())) {
+        Ok(()) => true,
+        Err(_) => {
+            tracing::error!("обработчик аварийной остановки завершился паникой");
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn handler(ctrl: u32) -> windows_sys::core::BOOL {
     use windows_sys::Win32::System::Console::{CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT};
-    if matches!(ctrl, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) {
+    if matches!(ctrl, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) && !run_shutdown_hook() {
         if let Some(c) = take() {
             let r = c.rollback();
             tracing::warn!(
