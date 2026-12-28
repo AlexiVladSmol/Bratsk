@@ -43,12 +43,12 @@ fn main() -> eframe::Result {
     });
     info!("Bratsk {} — настройки: {}", env!("CARGO_PKG_VERSION"), settings_path.display());
 
-    let engine = Arc::new(Engine::new(
+    let (engine, recovered) = app::engine_with_recovery(
         rt.handle().clone(),
         bratsk_platform::default_state_dir(),
         bratsk_platform::system_ops(),
-    ));
-    match engine.recover() {
+    );
+    match recovered {
         Ok(Some(r)) if r.is_clean() => {
             warn!(
                 "прошлый сеанс завершился аварийно — системные настройки восстановлены: {}",
@@ -98,10 +98,32 @@ fn main() -> eframe::Result {
     };
     let app_engine = engine.clone();
     let app_shutdown = shutdown.clone();
+    // Оконный обработчик завершения сеанса Windows живёт столько же, сколько
+    // окно/приложение; слот в main удерживает RAII-объект и после возврата
+    // цикла событий, пока окно гарантированно уже уничтожено.
+    #[cfg(windows)]
+    let window_hook_slot: Arc<
+        std::sync::Mutex<Option<bratsk_platform::emergency::window::SessionShutdownHook>>,
+    > = Arc::new(std::sync::Mutex::new(None));
+    #[cfg(windows)]
+    let window_hook_install = window_hook_slot.clone();
     let result = eframe::run_native(
         "Bratsk",
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            {
+                let hook_shutdown = app_shutdown.clone();
+                let hook = bratsk_platform::emergency::window::SessionShutdownHook::install(cc, move || {
+                    let _ = hook_shutdown.handle_session_event(app::SessionEndEvent::Confirmed);
+                });
+                match hook {
+                    Ok(hook) => {
+                        *window_hook_install.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+                    }
+                    Err(e) => error!("не удалось установить обработчик завершения сеанса Windows: {e}"),
+                }
+            }
             Ok(Box::new(app::BratskApp::new(
                 cc,
                 app_engine,
@@ -117,6 +139,10 @@ fn main() -> eframe::Result {
     // контроллер с общим дедлайном, без второго отката и без бесконечного
     // ожидания блокирующих операций при завершении процесса.
     let _ = shutdown.stop_and_wait();
+    #[cfg(windows)]
+    {
+        let _ = window_hook_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
     rt.shutdown_timeout(shutdown.remaining_budget());
     result
 }

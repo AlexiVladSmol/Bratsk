@@ -5,6 +5,16 @@
 //! Асинхронная остановка может не успеть, поэтому активный сеанс изменений
 //! хранится здесь, и обработчик консоли откатывает его синхронно.
 //! (Если не успеет и это — сработает восстановление по журналу при запуске.)
+//!
+//! GUI дополнительно ставит [`window::SessionShutdownHook`] на своё окно:
+//! запрос завершения (`WM_QUERYENDSESSION`) сразу разрешается без остановки,
+//! отмена (`WM_ENDSESSION` с `wParam = FALSE`) ничего не меняет, а
+//! подтверждение выполняет единый ограниченный общим бюджетом путь остановки
+//! (`ShutdownController::stop_and_wait`). Обработчик консоли остаётся для CLI
+//! и отладочной сборки с консолью; окно работает и без консоли.
+
+#[cfg(windows)]
+pub mod window;
 
 use std::sync::Mutex;
 
@@ -15,14 +25,11 @@ static ACTIVE: Mutex<Option<SystemChanges>> = Mutex::new(None);
 /// Обработчик управляемой остановки, если приложение само владеет сеансом
 /// (GUI: движок отменяет задачу и выполняет штатный откат). Вызов повторяемый:
 /// движок не допускает второго отката, а бюджет ожидания общий.
-#[cfg(windows)]
 type ShutdownHook = std::sync::Arc<dyn Fn() + Send + Sync + 'static>;
 
-#[cfg(windows)]
 static SHUTDOWN_HOOK: Mutex<Option<ShutdownHook>> = Mutex::new(None);
 
 /// Устанавливает обработчик завершения сеанса Windows.
-#[cfg(windows)]
 pub fn set_shutdown_hook<F>(hook: F)
 where
     F: Fn() + Send + Sync + 'static,
@@ -44,6 +51,16 @@ fn take() -> Option<SystemChanges> {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// Вид консольного события завершения Windows (для обработчика и
+/// синтетических проверок без регистрации настоящего обработчика ОС).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleEvent {
+    Close,
+    Logoff,
+    Shutdown,
+    Other,
+}
+
 /// Устанавливает обработчик закрытия консоли / выхода из системы (Windows).
 pub fn install_console_handler() {
     #[cfg(windows)]
@@ -53,7 +70,6 @@ pub fn install_console_handler() {
     }
 }
 
-#[cfg(windows)]
 fn run_shutdown_hook() -> bool {
     let hook = SHUTDOWN_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(hook) = hook else { return false };
@@ -67,19 +83,45 @@ fn run_shutdown_hook() -> bool {
     }
 }
 
+/// Общая безопасная часть обработчика консольных событий завершения.
+/// Возвращает `true`, если событие относится к завершению консоли/сеанса.
+/// Паника или ошибка отката не считаются успехом; журнал остаётся для
+/// следующего запуска. Не заменяет `WM_QUERYENDSESSION`/`WM_ENDSESSION` окна.
+pub fn handle_console_event(event: ConsoleEvent) -> bool {
+    if matches!(event, ConsoleEvent::Other) {
+        return false;
+    }
+    let hooked = run_shutdown_hook();
+    if !hooked {
+        if let Some(c) = take() {
+            let r = c.rollback();
+            if r.is_clean() {
+                tracing::warn!("аварийный откат при завершении: откатано {}", r.undone.len());
+            } else {
+                tracing::warn!(
+                    "аварийный откат при завершении: откатано {}, ошибок {}",
+                    r.undone.len(),
+                    r.failed.len()
+                );
+            }
+        }
+    }
+    true
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn handler(ctrl: u32) -> windows_sys::core::BOOL {
     use windows_sys::Win32::System::Console::{CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT};
-    if matches!(ctrl, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) && !run_shutdown_hook() {
-        if let Some(c) = take() {
-            let r = c.rollback();
-            tracing::warn!(
-                "аварийный откат при завершении: откатано {}, ошибок {}",
-                r.undone.len(),
-                r.failed.len()
-            );
-        }
-    }
+    let event = match ctrl {
+        CTRL_CLOSE_EVENT => ConsoleEvent::Close,
+        CTRL_LOGOFF_EVENT => ConsoleEvent::Logoff,
+        CTRL_SHUTDOWN_EVENT => ConsoleEvent::Shutdown,
+        _ => ConsoleEvent::Other,
+    };
+    // Паника не должна пересекать границу обработчика ОС.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_console_event(event);
+    }));
     // FALSE: передать событие следующему обработчику (tokio / стандартный).
     0
 }

@@ -110,6 +110,13 @@ impl Engine {
         self.shared.state.lock().unwrap().status.clone()
     }
 
+    /// Номер последнего запрошенного запуска. Увеличивается при каждом новом
+    /// `start()`, позволяя GUI отличить новый сеанс выхода от повторных
+    /// событий завершения того же сеанса.
+    pub fn run_generation(&self) -> u64 {
+        self.shared.state.lock().unwrap().next_id
+    }
+
     pub fn stats(&self) -> Option<StatsSnapshot> {
         self.shared.state.lock().unwrap().stats.as_ref().map(|s| s.snapshot())
     }

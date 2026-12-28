@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use bratsk_app::engine::ShutdownOutcome;
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
 use bratsk_core::ProxyKind;
+use bratsk_platform::journal::JournalError;
+use bratsk_platform::{RecoveryReport, SystemOps};
 use eframe::egui::{self, Color32, RichText};
 use tokio::sync::oneshot;
 use tracing::{error, info, warn, Level};
@@ -28,12 +30,41 @@ const GRAY: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
 /// Общий бюджет управляемого выхода: отмена сеанса, закрытие задач и откат.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
+/// Создаёт движок и до показа окна откатывает изменения аварийного сеанса.
+/// Каталог состояния и `SystemOps` передаются параметрами, чтобы запуск можно
+/// было проверить с подменными каталогом и операциями, не запуская окно.
+pub(crate) fn engine_with_recovery(
+    rt: tokio::runtime::Handle,
+    state_dir: PathBuf,
+    ops: Arc<dyn SystemOps>,
+) -> (Arc<Engine>, Result<Option<RecoveryReport>, JournalError>) {
+    let engine = Arc::new(Engine::new(rt, state_dir, ops));
+    let recovered = engine.recover();
+    (engine, recovered)
+}
+
+/// Событие завершения сеанса Windows для синтетической точки входа без
+/// регистрации настоящего оконного обработчика.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum SessionEndEvent {
+    /// `WM_QUERYENDSESSION`: быстро разрешить завершение, ничего не останавливая.
+    Query,
+    /// `WM_ENDSESSION` с `wParam = FALSE`: завершение отменено, ничего не меняем.
+    Cancelled,
+    /// `WM_ENDSESSION` с `wParam = TRUE`: подтверждение, единый ограниченный выход.
+    Confirmed,
+}
+
 /// Единый путь остановки GUI: закрытие окна, сигналы Linux и завершение
 /// сеанса Windows отменяют текущую задачу и ждут отката в пределах одного
-/// общего бюджета. Повторные вызовы не запускают второй откат.
+/// общего бюджета. Повторные события одного сеанса не запускают второй откат
+/// и не продлевают бюджет; после нового запуска движка бюджет свежий.
 pub(crate) struct ShutdownController {
     engine: Arc<Engine>,
     deadline: Mutex<Option<Instant>>,
+    /// Генерация движка, к которой относится текущий `deadline`.
+    session_generation: Mutex<Option<u64>>,
     reported: AtomicBool,
     close_requested: AtomicBool,
     context: Mutex<Option<egui::Context>>,
@@ -44,6 +75,7 @@ impl ShutdownController {
         Self {
             engine,
             deadline: Mutex::new(None),
+            session_generation: Mutex::new(None),
             reported: AtomicBool::new(false),
             close_requested: AtomicBool::new(false),
             context: Mutex::new(None),
@@ -74,12 +106,35 @@ impl ShutdownController {
         SHUTDOWN_BUDGET.saturating_sub(start.elapsed())
     }
 
-    pub(crate) fn remaining_budget(&self) -> Duration {
+    /// Начинает новый бюджет, если движок перешёл к следующему запуску.
+    /// Повторные события одного выхода видят ту же генерацию и бюджет не
+    /// продлевают; новый сеанс после отмены или завершения получает свежий.
+    fn exit_budget(&self) -> Duration {
+        let generation = self.engine.run_generation();
+        let mut session = self.session_generation.lock().unwrap_or_else(|e| e.into_inner());
+        match *session {
+            Some(previous) if previous != generation => {
+                *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.reported.store(false, Ordering::SeqCst);
+                *session = Some(generation);
+            }
+            None => {
+                // Первый вызов не сбрасывает deadline, если он уже был задан
+                // (например, внешним ограничением или тестом).
+                *session = Some(generation);
+            }
+            _ => {}
+        }
+        drop(session);
         self.remaining()
     }
 
+    pub(crate) fn remaining_budget(&self) -> Duration {
+        self.exit_budget()
+    }
+
     pub(crate) fn stop_and_wait(&self) -> ShutdownOutcome {
-        let outcome = self.engine.shutdown(self.remaining());
+        let outcome = self.engine.shutdown(self.exit_budget());
         if !self.reported.swap(true, Ordering::SeqCst) {
             match outcome {
                 ShutdownOutcome::TimedOut => warn!(
@@ -94,6 +149,48 @@ impl ShutdownController {
             }
         }
         outcome
+    }
+
+    /// Синтетическая точка входа для `WM_QUERYENDSESSION`: завершение всегда
+    /// разрешается сразу, движок и журнал не трогаются.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn query_end_session(&self) -> bool {
+        true
+    }
+
+    /// Синтетическая точка входа для `WM_ENDSESSION`: при отмене (`false`)
+    /// ничего не происходит; при подтверждении (`true`) выполняется единый
+    /// путь `stop_and_wait` с общим бюджетом.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn end_session(&self, confirmed: bool) -> Option<ShutdownOutcome> {
+        if confirmed {
+            Some(self.stop_and_wait())
+        } else {
+            None
+        }
+    }
+
+    /// Синтетическая точка входа для сообщений завершения сеанса Windows.
+    /// Возвращает ответ оконной процедуры: TRUE (1) только на запрос.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn handle_session_event(&self, event: SessionEndEvent) -> isize {
+        match event {
+            SessionEndEvent::Query => {
+                if self.query_end_session() {
+                    1
+                } else {
+                    0
+                }
+            }
+            SessionEndEvent::Cancelled => {
+                let _ = self.end_session(false);
+                0
+            }
+            SessionEndEvent::Confirmed => {
+                let _ = self.end_session(true);
+                0
+            }
+        }
     }
 }
 
