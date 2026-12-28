@@ -1432,6 +1432,52 @@ mod tests {
         assert!(!journal_exists(dir.path()), "журнал прошлого сеанса должен быть закрыт");
     }
 
+    /// Отмена из Starting во время чтения текущего прокси не публикует
+    /// Running и обязательно откатывает позднюю запись системного прокси.
+    #[test]
+    fn closing_from_starting_during_proxy_read_rolls_back_without_running() {
+        let rt = runtime();
+        let dir = TempDir::new("start-cancel-read");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let read_gate = Gate::new();
+        ops.block_next_read(read_gate.clone());
+        let restore_gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |s| s == &prior, restore_gate.clone());
+        }
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+
+        engine.start(&test_settings()).unwrap();
+        assert!(read_gate.wait_reached(Duration::from_secs(5)), "запуск должен дойти до чтения прокси");
+        assert_eq!(engine.status(), Status::Starting);
+        assert!(ops.writes().is_empty(), "до чтения прокси ещё не записывался");
+
+        let closer = {
+            let shutdown = shutdown.clone();
+            thread::spawn(move || shutdown.stop_and_wait())
+        };
+        wait_for(&engine, |s| *s == Status::Stopping, Duration::from_secs(5));
+        read_gate.release();
+
+        assert!(restore_gate.wait_reached(Duration::from_secs(5)), "поздняя запись обязана откатиться");
+        let observed = engine.status();
+        assert!(!matches!(observed, Status::Running { .. }), "после отмены Running недопустим: {observed:?}");
+        restore_gate.release();
+
+        assert_eq!(closer.join().unwrap(), ShutdownOutcome::Completed);
+        let final_status = wait_inactive(&engine, Duration::from_secs(5));
+        assert_eq!(final_status, Status::Stopped);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+        let writes = ops.writes();
+        assert!(writes.len() >= 2, "ожидались запись прокси и откат: {writes:?}");
+        assert_ne!(writes[0], prior);
+        assert_eq!(writes.last(), Some(&prior));
+    }
+
     /// Отмена из Starting после/во время записи системного прокси обязательно
     /// сопровождается откатом и не публикует Running.
     #[test]
