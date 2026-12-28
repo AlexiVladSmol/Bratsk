@@ -1,14 +1,7 @@
 //! KDE Plasma 5/6: KConfig owns parsing, escaping, locking and atomic file writes.
 use crate::journal::KdeProxyState;
 use crate::{RouteSpec, SystemOps, SystemProxyState};
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    net::SocketAddr,
-    path::PathBuf,
-    process::{Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, fs, io, net::SocketAddr, path::PathBuf, process::Command};
 
 const KEYS: &[&str] =
     &["ProxyType", "httpProxy", "httpsProxy", "ftpProxy", "socksProxy", "NoProxyFor", "ReversedException"];
@@ -25,43 +18,21 @@ fn unsupported() -> io::Error {
 
 fn command(program: &str, args: &[&str], config_home: Option<&std::path::Path>) -> io::Result<String> {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.args(args);
     if let Some(home) = config_home {
         cmd.env("XDG_CONFIG_HOME", home);
     }
-    // Drain stdout concurrently: a large previous value must not fill the pipe and deadlock.
-    let mut child = cmd.spawn().map_err(|_| {
-        io::Error::other(format!("Не удалось запустить {program}; нужны утилиты KConfig и dbus-send"))
-    })?;
-    let stdout = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
-        use io::Read;
-        let mut text = String::new();
-        stdout.take(1024 * 1024).read_to_string(&mut text)?;
-        if text.len() == 1024 * 1024 {
-            return Err(invalid("Слишком большой ответ утилиты KDE"));
-        }
-        Ok(text)
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{program}: превышено время ожидания"),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let text = reader.join().map_err(|_| io::Error::other("Не удалось прочитать ответ KDE"))??;
-    if !status.success() {
+    let output = crate::process::run(
+        program,
+        &mut cmd,
+        || io::Error::other(format!("Не удалось запустить {program}; нужны утилиты KConfig и dbus-send")),
+        "Слишком большой ответ утилиты KDE",
+    )?;
+    if !output.status.success() {
         return Err(io::Error::other(format!("{program}: настройки KDE недоступны для записи/чтения; проверьте D-Bus и ограничения администратора")));
     }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Некорректный ответ утилиты KDE"))?;
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_string())
 }
 fn session() -> io::Result<()> {
