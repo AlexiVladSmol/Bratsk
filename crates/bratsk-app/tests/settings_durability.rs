@@ -43,6 +43,8 @@ struct StoreState {
     gets: Vec<String>,
     sets: Vec<(String, String)>,
     deletes: Vec<String>,
+    stop_set_at: Option<usize>,
+    stop_delete_at: Option<usize>,
 }
 
 /// Подменное хранилище секретов с журналом операций и точечными отказами.
@@ -61,6 +63,17 @@ impl SpyStore {
     }
     fn fail_delete(&self, key: &str) {
         self.0.lock().unwrap().fail_delete.insert(key.into());
+    }
+    /// Остановка процесса на N-й записи пароля (до изменения хранилища).
+    fn stop_set_at(&self, call: usize) {
+        self.0.lock().unwrap().stop_set_at = Some(call);
+    }
+    /// Остановка процесса на N-м удалении пароля (до изменения хранилища).
+    fn stop_delete_at(&self, call: usize) {
+        self.0.lock().unwrap().stop_delete_at = Some(call);
+    }
+    fn snapshot(&self) -> HashMap<String, String> {
+        self.0.lock().unwrap().map.clone()
     }
     fn clear_log(&self) {
         let mut s = self.0.lock().unwrap();
@@ -89,21 +102,41 @@ impl SecretStore for SpyStore {
         Ok(s.map.get(key).cloned())
     }
     fn set(&self, key: &str, secret: &str) -> io::Result<()> {
-        let mut s = self.0.lock().unwrap();
-        s.sets.push((key.to_string(), secret.to_string()));
-        if s.fail_set_values.contains(&(key.to_string(), secret.to_string())) {
-            return Err(io::Error::other("secret store write failed"));
+        let stop = {
+            let mut s = self.0.lock().unwrap();
+            s.sets.push((key.to_string(), secret.to_string()));
+            if s.fail_set_values.contains(&(key.to_string(), secret.to_string())) {
+                return Err(io::Error::other("secret store write failed"));
+            }
+            if s.stop_set_at == Some(s.sets.len()) {
+                true
+            } else {
+                s.map.insert(key.to_string(), secret.to_string());
+                false
+            }
+        };
+        if stop {
+            panic!("simulated process stop during secret write");
         }
-        s.map.insert(key.to_string(), secret.to_string());
         Ok(())
     }
     fn delete(&self, key: &str) -> io::Result<()> {
-        let mut s = self.0.lock().unwrap();
-        s.deletes.push(key.to_string());
-        if s.fail_delete.contains(key) {
-            return Err(io::Error::other("secret store delete failed"));
+        let stop = {
+            let mut s = self.0.lock().unwrap();
+            s.deletes.push(key.to_string());
+            if s.fail_delete.contains(key) {
+                return Err(io::Error::other("secret store delete failed"));
+            }
+            if s.stop_delete_at == Some(s.deletes.len()) {
+                true
+            } else {
+                s.map.remove(key);
+                false
+            }
+        };
+        if stop {
+            panic!("simulated process stop during secret delete");
         }
-        s.map.remove(key);
         Ok(())
     }
     fn persistent(&self) -> bool {
@@ -153,6 +186,12 @@ impl MockFs {
     }
     fn all_file_contents(&self) -> Vec<Vec<u8>> {
         self.0.lock().unwrap().files.values().cloned().collect()
+    }
+    fn snapshot(&self) -> HashMap<PathBuf, Vec<u8>> {
+        self.0.lock().unwrap().files.clone()
+    }
+    fn paths(&self) -> Vec<PathBuf> {
+        self.0.lock().unwrap().files.keys().cloned().collect()
     }
     fn ops(&self) -> Vec<String> {
         self.0.lock().unwrap().ops.clone()
@@ -269,6 +308,164 @@ fn all_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+const ALL_SECRETS: [&str; 4] = [OLD_OFFICE, OLD_HOME, NEW_OFFICE, NEW_HOME];
+
+fn assert_no_secrets_in_text(text: &str, place: &str) {
+    for secret in ALL_SECRETS {
+        assert!(!text.contains(secret), "секрет попал в {place}: {text}");
+    }
+}
+
+fn assert_no_secrets_in_mock_files(fs: &MockFs, context: &str) {
+    for (path, data) in fs.snapshot() {
+        let text = String::from_utf8_lossy(&data);
+        assert_no_secrets_in_text(&text, &format!("{context}: файл {}", path.display()));
+    }
+}
+
+/// Ошибка загрузки либо ошибки чтения секретов должны быть видны пользователю.
+fn recovery_error(settings: &Settings) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(err) = &settings.file_load_error {
+        parts.push(err.clone());
+    }
+    for (profile, err) in &settings.secret_load_errors {
+        parts.push(format!("профиль «{profile}»: {err}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+fn assert_recovery_path_reported(msg: &str, path: &Path, fs: &MockFs) {
+    let mut candidates = vec![
+        path.to_path_buf(),
+        backup_path(path),
+        corrupt_backup_path(path),
+        path.with_extension("toml.tmp"),
+    ];
+    candidates.extend(fs.paths());
+    let found = candidates.iter().any(|candidate| {
+        let full = candidate.display().to_string();
+        let name = file_label(candidate);
+        !name.is_empty() && (msg.contains(&full) || msg.contains(&name))
+    });
+    assert!(found, "ошибка должна содержать явный путь восстановления: {msg}");
+}
+
+fn is_previous_two_profile_set(settings: &Settings) -> bool {
+    if settings.active_profile.as_deref() != Some("office") || settings.profiles.len() != 2 {
+        return false;
+    }
+    let office = settings.profiles.iter().find(|p| p.name == "office");
+    let home = settings.profiles.iter().find(|p| p.name == "home");
+    matches!(
+        (office, home),
+        (Some(office), Some(home))
+            if office.host == "10.0.0.5"
+                && office.port == 3128
+                && office.username.as_deref() == Some("ivan")
+                && office.password.as_deref() == Some(OLD_OFFICE)
+                && home.host == "10.0.0.5"
+                && home.port == 3128
+                && home.username.as_deref() == Some("ivan")
+                && home.password.as_deref() == Some(OLD_HOME)
+    )
+}
+
+/// После остановки процесса загрузка обязана вернуть прежний согласованный
+/// комплект либо видимую ошибку с путём восстановления. Автосохранение после
+/// сбоя не должно молча закреплять смешанное состояние или затирать следы
+/// восстановления.
+fn check_crash_reload_and_autosave(
+    path: &Path,
+    store: &SpyStore,
+    fs: &MockFs,
+    previous_listen_port: u16,
+    context: &str,
+) -> Settings {
+    assert_no_secrets_in_mock_files(fs, context);
+    let reloaded = Settings::load_with(path, store, fs).unwrap();
+    let reload_err = recovery_error(&reloaded);
+    if let Some(err) = reload_err {
+        assert_no_secrets_in_text(&err, &format!("{context}: сообщение о сбое"));
+        assert_recovery_path_reported(&err, path, fs);
+
+        let files_before = fs.snapshot();
+        let secrets_before = store.snapshot();
+        let mut autosave = reloaded.clone();
+        autosave.listen = "127.0.0.1:19099".parse().unwrap();
+        let save_err = autosave
+            .save_with(path, store, &[], fs)
+            .expect_err("после сбоя с видимой ошибкой автосохранение должно быть заблокировано");
+        let save_msg = save_err.to_string();
+        assert_no_secrets_in_text(&save_msg, &format!("{context}: ошибка автосохранения"));
+        assert_eq!(
+            fs.snapshot(),
+            files_before,
+            "{context}: автосохранение не должно менять файлы до явного восстановления"
+        );
+        assert_eq!(
+            store.snapshot(),
+            secrets_before,
+            "{context}: автосохранение не должно менять секреты до явного восстановления"
+        );
+    } else {
+        assert_eq!(
+            reloaded.listen.port(),
+            previous_listen_port,
+            "{context}: перезапуск получил новую конфигурацию без явной ошибки; \
+             profile_set_ok={}, error={:?}",
+            is_previous_two_profile_set(&reloaded),
+            reload_err
+        );
+        assert!(
+            is_previous_two_profile_set(&reloaded),
+            "{context}: после сбоя загружен смешанный комплект без предупреждения \
+             (file_load_error={:?}, secret_load_errors={:?})",
+            reloaded.file_load_error,
+            reloaded.secret_load_errors
+        );
+
+        // Повторная загрузка должна быть стабильной и не зависеть от порядка вызовов.
+        let second = Settings::load_with(path, store, fs).unwrap();
+        assert!(recovery_error(&second).is_none(), "{context}: повторная загрузка дала ошибку");
+        assert_eq!(second.listen, reloaded.listen, "{context}");
+        assert!(is_previous_two_profile_set(&second), "{context}: повторная загрузка нестабильна");
+
+        let mut autosave = reloaded.clone();
+        autosave.listen = "127.0.0.1:19099".parse().unwrap();
+        match autosave.save_with(path, store, &[], fs) {
+            Ok(()) => {
+                let after = Settings::load_with(path, store, fs).unwrap();
+                assert!(recovery_error(&after).is_none(), "{context}: ошибка после автосохранения");
+                assert_eq!(after.listen.port(), 19099, "{context}");
+                assert!(
+                    is_previous_two_profile_set(&after),
+                    "{context}: автосохранение после сбоя смешало настройки и пароли"
+                );
+                assert_no_secrets_in_mock_files(fs, &format!("{context}: после автосохранения"));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                assert_no_secrets_in_text(&msg, &format!("{context}: отказ автосохранения"));
+                let after = Settings::load_with(path, store, fs).unwrap();
+                if let Some(err) = recovery_error(&after) {
+                    assert_no_secrets_in_text(&err, &format!("{context}: ошибка после отказа"));
+                    assert_recovery_path_reported(&err, path, fs);
+                } else {
+                    assert_eq!(after.listen.port(), previous_listen_port, "{context}");
+                    assert!(is_previous_two_profile_set(&after), "{context}");
+                }
+                assert_no_secrets_in_mock_files(fs, &format!("{context}: после отказа автосохранения"));
+            }
+        }
+    }
+    reloaded
 }
 
 #[test]
@@ -913,6 +1110,75 @@ fn stop_between_password_change_and_file_replace_preserves_previous_set_or_expos
         reloaded.file_load_error,
         reloaded.secret_load_errors
     );
+}
+
+#[test]
+fn stop_between_multiple_password_updates_preserves_previous_set_or_exposes_recovery() {
+    let path = PathBuf::from("virtual").join("settings.toml");
+    let store = SpyStore::default();
+    let fs = MockFs::new();
+    seed_mock_two_profiles(&path, &store, &fs);
+
+    let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+    s.listen = "127.0.0.1:19094".parse().unwrap();
+    s.profiles[0].host = "10.0.0.99".into();
+    s.profiles[1].host = "10.0.0.98".into();
+    s.profiles[0].password = Some(NEW_OFFICE.into());
+    s.profiles[1].password = Some(NEW_HOME.into());
+    store.clear_log();
+    fs.reset_rename_counter();
+    // Первый пароль успевает записаться, второй процесс уже не записывает.
+    store.stop_set_at(2);
+
+    let stopped = catch_unwind(AssertUnwindSafe(|| s.save_with(&path, &store, &[], &fs)));
+    assert!(stopped.is_err(), "имитация остановки должна прервать сохранение");
+    let office_new = store.value("Bratsk/office").as_deref() == Some(NEW_OFFICE);
+    let home_new = store.value("Bratsk/home").as_deref() == Some(NEW_HOME);
+    assert!(
+        office_new ^ home_new,
+        "остановка должна застать частичное обновление двух паролей: office_new={office_new}, home_new={home_new}"
+    );
+
+    check_crash_reload_and_autosave(&path, &store, &fs, 18080, "частичное обновление нескольких паролей");
+}
+
+#[test]
+fn stop_between_multiple_password_deletes_preserves_previous_set_or_exposes_recovery() {
+    for stop_at in [1usize, 2] {
+        let path = PathBuf::from("virtual").join("settings.toml");
+        let store = SpyStore::default();
+        let fs = MockFs::new();
+        seed_mock_two_profiles(&path, &store, &fs);
+
+        let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+        s.listen = "127.0.0.1:19094".parse().unwrap();
+        s.profiles[0].host = "10.0.0.99".into();
+        s.profiles[1].host = "10.0.0.98".into();
+        s.profiles[0].password = Some(String::new());
+        s.profiles[1].password = Some(String::new());
+        store.clear_log();
+        fs.reset_rename_counter();
+        // Остановка до первого либо между первым и вторым удалением паролей.
+        store.stop_delete_at(stop_at);
+
+        let stopped = catch_unwind(AssertUnwindSafe(|| s.save_with(&path, &store, &[], &fs)));
+        assert!(stopped.is_err(), "остановка на удалении {stop_at} должна прервать сохранение");
+        let deleted =
+            ["Bratsk/office", "Bratsk/home"].iter().filter(|key| store.value(key).is_none()).count();
+        assert_eq!(
+            deleted,
+            stop_at - 1,
+            "остановка на удалении {stop_at} должна застать частичное удаление паролей"
+        );
+
+        check_crash_reload_and_autosave(
+            &path,
+            &store,
+            &fs,
+            18080,
+            &format!("частичное удаление нескольких паролей, остановка {stop_at}"),
+        );
+    }
 }
 
 #[test]
