@@ -45,12 +45,14 @@ pub(crate) fn engine_with_recovery(
 
 /// Событие завершения сеанса Windows для синтетической точки входа без
 /// регистрации настоящего оконного обработчика.
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum SessionEndEvent {
     /// `WM_QUERYENDSESSION`: быстро разрешить завершение, ничего не останавливая.
+    #[cfg(test)]
     Query,
     /// `WM_ENDSESSION` с `wParam = FALSE`: завершение отменено, ничего не меняем.
+    #[cfg(test)]
     Cancelled,
     /// `WM_ENDSESSION` с `wParam = TRUE`: подтверждение, единый ограниченный выход.
     Confirmed,
@@ -87,6 +89,7 @@ impl ShutdownController {
     }
 
     /// Просит окно закрыться из фонового обработчика сигналов.
+    #[cfg(any(unix, test))]
     pub(crate) fn request_close(&self) {
         self.close_requested.store(true, Ordering::SeqCst);
         let ctx = self.context.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -153,7 +156,7 @@ impl ShutdownController {
 
     /// Синтетическая точка входа для `WM_QUERYENDSESSION`: завершение всегда
     /// разрешается сразу, движок и журнал не трогаются.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn query_end_session(&self) -> bool {
         true
     }
@@ -161,7 +164,7 @@ impl ShutdownController {
     /// Синтетическая точка входа для `WM_ENDSESSION`: при отмене (`false`)
     /// ничего не происходит; при подтверждении (`true`) выполняется единый
     /// путь `stop_and_wait` с общим бюджетом.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub(crate) fn end_session(&self, confirmed: bool) -> Option<ShutdownOutcome> {
         if confirmed {
             Some(self.stop_and_wait())
@@ -172,9 +175,10 @@ impl ShutdownController {
 
     /// Синтетическая точка входа для сообщений завершения сеанса Windows.
     /// Возвращает ответ оконной процедуры: TRUE (1) только на запрос.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub(crate) fn handle_session_event(&self, event: SessionEndEvent) -> isize {
         match event {
+            #[cfg(test)]
             SessionEndEvent::Query => {
                 if self.query_end_session() {
                     1
@@ -182,6 +186,7 @@ impl ShutdownController {
                     0
                 }
             }
+            #[cfg(test)]
             SessionEndEvent::Cancelled => {
                 let _ = self.end_session(false);
                 0
