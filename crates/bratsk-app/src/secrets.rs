@@ -249,39 +249,16 @@ pub mod windows {
 }
 
 #[cfg(all(test, windows))]
+#[path = "../tests/support/credentials_windows.rs"]
+mod credentials_windows_test_support;
+
+#[cfg(all(test, windows))]
 mod tests {
+    use super::credentials_windows_test_support::{raw_read, raw_write, TestCredential};
     use super::windows::{cred_free_calls, decode_credential_blob, reset_cred_free_calls, CredentialManager};
     use super::SecretStore;
     use std::io;
     use std::ptr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT_KEY: AtomicUsize = AtomicUsize::new(0);
-
-    /// Уникальная синтетическая запись диспетчера учётных данных, удаляемая
-    /// при выходе из теста, в том числе при панике.
-    struct TestCredential(String);
-
-    impl TestCredential {
-        fn new(label: &str) -> Self {
-            let n = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-            let key = format!("Bratsk/__test_{}_{}_{}__", std::process::id(), n, label);
-            let manager = CredentialManager;
-            let _ = manager.delete(&key);
-            Self(key)
-        }
-
-        fn key(&self) -> &str {
-            &self.0
-        }
-    }
-
-    impl Drop for TestCredential {
-        fn drop(&mut self) {
-            let manager = CredentialManager;
-            let _ = manager.delete(&self.0);
-        }
-    }
 
     fn utf16le(s: &str) -> Vec<u8> {
         s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
@@ -415,6 +392,43 @@ mod tests {
 
         assert_eq!(read, None);
         assert_eq!(calls, 0, "отсутствие записи не должно вызывать CredFree");
+    }
+
+    #[test]
+    fn get_corrupted_record_reports_error_and_frees_exactly_once() {
+        let manager = CredentialManager;
+        let marker = "SYNTHETIC_CORRUPTED_GET";
+        let mut odd = utf16le(marker);
+        odd.push(0xAA); // нечётная длина: последний байт не образует UTF-16 unit
+        let mut broken_utf16 = utf16le(marker);
+        broken_utf16.extend_from_slice(&[0x00, 0xD8]); // одиночный старший суррогат
+
+        for (label, mut blob) in [("get-corrupt-odd", odd), ("get-corrupt-utf16", broken_utf16)] {
+            let key = TestCredential::new(label);
+            raw_write(key.key(), Some(&mut blob))
+                .expect("синтетическая повреждённая запись должна записаться");
+            let stored = raw_read(key.key()).unwrap().expect("синтетическая запись должна читаться");
+            assert_eq!(stored, blob);
+
+            // Счётчик и чтение выполняются на одном потоке: thread_local
+            // изолирует измерение от остальных тестов.
+            reset_cred_free_calls();
+            let before = cred_free_calls();
+            let err = manager.get(key.key()).expect_err("повреждённая запись должна давать ошибку");
+            let delta = cred_free_calls() - before;
+
+            assert_invalid_without_value(label, err, marker);
+            assert_eq!(
+                delta, 1,
+                "ошибочное чтение должно освобождать запись ровно один раз на том же потоке"
+            );
+            // Ошибка чтения не удаляет и не перезаписывает запись.
+            assert_eq!(raw_read(key.key()).unwrap().as_deref(), Some(stored.as_slice()));
+
+            // Явное удаление после ошибки; TestCredential удалит запись и при панике.
+            manager.delete(key.key()).unwrap();
+            assert_eq!(raw_read(key.key()).unwrap(), None);
+        }
     }
 
     #[test]
