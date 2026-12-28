@@ -1,9 +1,12 @@
 //! B05 (#13): CLI-точка правила доступа к адресу прослушивания.
 //!
-//! Проверяем только изолированные запуски без `--system-proxy`: реальные
-//! системные настройки не читаются и не меняются. Для отказа от запуска
-//! внешнего/wildcard-адреса без явного разрешения процесс должен завершиться
-//! с ошибкой, не открыв порт. Loopback без разрешения работает как раньше.
+//! Здесь запускаются только loopback-слушатели без `--system-proxy`:
+//! реальные системные настройки не читаются и не меняются, внешние и
+//! wildcard-адреса не открываются даже кратковременно. Правило для внешних
+//! адресов, wildcard и обеих версий IP проверяется чистыми функциями
+//! `check_listen_policy` и `system_proxy_addr` в
+//! `crates/bratsk-core/tests/inbound_limits.rs`. В CLI дополнительно
+//! проверяются loopback IPv4/IPv6 и разбор флага `--allow-external`.
 
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -79,63 +82,19 @@ fn write_config(dir: &TempDir, listen: &str) -> PathBuf {
     path
 }
 
-fn command(config: &Path, state_dir: &Path) -> Command {
+fn command_with(config: &Path, state_dir: &Path, extra_args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_bratsk-cli"));
     cmd.args(["run", "--config"])
         .arg(config)
         .arg("--no-protect")
         .arg("--state-dir")
         .arg(state_dir)
+        .args(extra_args)
         .env("RUST_LOG", "info")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
-}
-
-fn wait_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
-    let started = Instant::now();
-    loop {
-        match child.try_wait().unwrap() {
-            Some(st) => return Some(st),
-            None if started.elapsed() >= timeout => return None,
-            None => sleep(Duration::from_millis(20)),
-        }
-    }
-}
-
-fn assert_refused(listen_addr: &str, port: u16, label: &str) {
-    let dir = TempDir::new("refuse");
-    let config = write_config(&dir, listen_addr);
-    let mut child =
-        ChildGuard::new(command(&config, dir.path()).spawn().expect("не удалось запустить bratsk-cli"));
-    let status = wait_exit(child.0.as_mut().unwrap(), Duration::from_secs(5));
-    match status {
-        None => {
-            let out = child.kill_and_wait();
-            panic!(
-                "{label}: CLI не отказал за 5 с (запуск не должен открывать {listen_addr}); вывод: {}",
-                combined(&out)
-            );
-        }
-        Some(st) => {
-            let out = child.kill_and_wait();
-            assert!(
-                !st.success(),
-                "{label}: CLI завершился успешно при запрещённом адресе: {}",
-                combined(&out)
-            );
-            let text = combined(&out);
-            assert!(!text.trim().is_empty(), "{label}: отказ без объяснения");
-            assert!(
-                !text.contains("не удалось занять"),
-                "{label}: ошибка похожа на занятость порта, а не на отказ правила доступа: {text}"
-            );
-        }
-    }
-    let bind = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .unwrap_or_else(|e| panic!("{label}: порт {port} остался занят после отказа: {e}"));
-    drop(bind);
 }
 
 fn combined(out: &std::process::Output) -> String {
@@ -154,10 +113,15 @@ fn wait_listening(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStr
 }
 
 fn assert_loopback_runs(listen: SocketAddr, label: &str) {
+    assert_loopback_runs_with(listen, label, &[]);
+}
+
+fn assert_loopback_runs_with(listen: SocketAddr, label: &str, extra_args: &[&str]) {
     let dir = TempDir::new("loopback");
     let config = write_config(&dir, &listen.to_string());
-    let mut child =
-        ChildGuard::new(command(&config, dir.path()).spawn().expect("не удалось запустить bratsk-cli"));
+    let mut child = ChildGuard::new(
+        command_with(&config, dir.path(), extra_args).spawn().expect("не удалось запустить bratsk-cli"),
+    );
     let stream = match wait_listening(listen, Duration::from_secs(5)) {
         Ok(s) => s,
         Err(e) => {
@@ -178,17 +142,19 @@ fn assert_loopback_runs(listen: SocketAddr, label: &str) {
 }
 
 #[test]
-fn old_config_with_wildcards_is_refused_without_binding() {
-    let port = free_port();
-    assert_refused(&format!("0.0.0.0:{port}"), port, "CLI 0.0.0.0 без разрешения");
-    assert_refused(&format!("[::]:{port}"), port, "CLI :: без разрешения");
-}
+fn allow_external_flag_is_accepted_by_cli() {
+    let out = Command::new(env!("CARGO_BIN_EXE_bratsk-cli"))
+        .args(["run", "--help"])
+        .output()
+        .expect("не удалось запустить bratsk-cli run --help");
+    assert!(out.status.success(), "run --help завершился ошибкой: {}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("--allow-external"), "в справке run нет флага --allow-external: {text}");
 
-#[test]
-fn external_address_is_refused_without_binding() {
-    let port = free_port();
-    assert_refused(&format!("192.0.2.1:{port}"), port, "CLI внешний IPv4 без разрешения");
-    assert_refused(&format!("[2001:db8::1]:{port}"), port, "CLI внешний IPv6 без разрешения");
+    // Флаг не должен мешать обычному loopback-запуску; внешний и wildcard
+    // слушатель в этом тесте не открываются.
+    let addr: SocketAddr = (Ipv4Addr::LOCALHOST, free_port()).into();
+    assert_loopback_runs_with(addr, "CLI loopback с --allow-external", &["--allow-external"]);
 }
 
 #[test]

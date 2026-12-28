@@ -8,12 +8,12 @@
 mod common;
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bratsk_core::dialer::DirectDialer;
-use bratsk_core::inbound::LocalProxy;
+use bratsk_core::inbound::{check_listen_policy, system_proxy_addr, LocalProxy, MAX_CONCURRENT_CONNECTIONS};
 use bratsk_core::relay::Stats;
 use bratsk_core::{ProxyKind, ProxyProfile, Upstream};
 use common::*;
@@ -118,6 +118,85 @@ async fn shutdown_local(stats: &Stats, token: CancellationToken, task: tokio::ta
         .expect("локальный прокси не остановился за 10 с")
         .expect("задача локального прокси завершилась паникой");
     wait_active(stats, 0, Duration::from_secs(5)).await;
+}
+
+#[test]
+fn max_concurrent_connections_constant_is_256() {
+    assert_eq!(MAX_CONCURRENT_CONNECTIONS, LIMIT);
+}
+
+#[test]
+fn listen_policy_allows_only_loopback_without_explicit_permission() {
+    let loopback = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3128),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3128),
+    ];
+    for addr in loopback {
+        for allow in [false, true] {
+            assert!(
+                check_listen_policy(addr, allow).is_ok(),
+                "loopback {addr} должен быть разрешён при allow_external={allow}"
+            );
+        }
+    }
+
+    let restricted: [(&str, SocketAddr); 4] = [
+        ("IPv4 wildcard 0.0.0.0", SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3128)),
+        ("IPv6 wildcard ::", SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 3128)),
+        ("внешний IPv4 192.0.2.1", SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 3128)),
+        ("внешний IPv6 2001:db8::1", SocketAddr::new(IpAddr::V6("2001:db8::1".parse().unwrap()), 3128)),
+    ];
+    for (label, addr) in restricted {
+        let denied = check_listen_policy(addr, false);
+        assert!(denied.is_err(), "{label}: {addr} должно быть запрещено без разрешения");
+        let message = denied.unwrap_err().to_string();
+        assert!(!message.trim().is_empty(), "{label}: отказ без объяснения");
+        assert!(
+            check_listen_policy(addr, true).is_ok(),
+            "{label}: {addr} должно быть разрешено явным флагом allow_external"
+        );
+    }
+}
+
+#[test]
+fn system_proxy_address_maps_wildcards_to_same_family_loopback_and_keeps_port() {
+    let v6_external: IpAddr = "2001:db8::1".parse().unwrap();
+    let cases: [(SocketAddr, SocketAddr); 8] = [
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3128),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3128),
+        ),
+        (
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 3128),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3128),
+        ),
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+        ),
+        (
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 65535),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 65535),
+        ),
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+        ),
+        (
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080),
+        ),
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 8080),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 8080),
+        ),
+        (SocketAddr::new(v6_external, 8080), SocketAddr::new(v6_external, 8080)),
+    ];
+    for (listen, expected) in cases {
+        let got = system_proxy_addr(listen);
+        assert_eq!(got, expected, "system_proxy_addr({listen})");
+        assert_eq!(got.port(), listen.port(), "порт должен сохраняться для {listen}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
