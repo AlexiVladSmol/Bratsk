@@ -19,6 +19,9 @@ const OLD_OFFICE: &str = "old-office-secret";
 const OLD_HOME: &str = "old-home-secret";
 const NEW_OFFICE: &str = "new-office-secret";
 const NEW_HOME: &str = "new-home-secret";
+const NEW_GUEST: &str = "new-guest-secret";
+const FOREIGN_SECRET: &str = "synthetic-foreign-secret-b06";
+const ORPHAN_SECRET: &str = "synthetic-orphan-secret-b06";
 
 fn profile(name: &str, pw: Option<&str>) -> ProxyProfile {
     ProxyProfile {
@@ -391,6 +394,50 @@ fn seed_real_two_profiles_with_backup(path: &Path, store: &SpyStore) -> Settings
     v2
 }
 
+fn write_pending_marker(path: &Path, keys: &[&str]) {
+    let list = keys.iter().map(|key| format!("\"{key}\"")).collect::<Vec<_>>().join(", ");
+    fs::write(pending_path(path), format!("version = 1\nsecret_keys = [{list}]\n")).unwrap();
+}
+
+/// Содержимое всех файлов каталога (для проверки отсутствия любых записей).
+fn dir_snapshot(dir: &Path) -> HashMap<PathBuf, Vec<u8>> {
+    let mut files = Vec::new();
+    all_files(dir, &mut files);
+    files
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect()
+}
+
+/// Имитирует сбой сохранения после добавления профиля `guest`: маркер
+/// называет ключ нового профиля, которого ещё нет в резервной копии.
+/// В хранилище дополнительно лежат секреты, не относящиеся к профилям.
+fn seed_crash_with_new_profile_and_unrelated_secrets(path: &Path, store: &SpyStore) -> Settings {
+    let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+    v1.profiles.push(profile("office", Some(OLD_OFFICE)));
+    v1.profiles.push(profile("home", Some(OLD_HOME)));
+    v1.active_profile = Some("office".into());
+    v1.save(path, store, &[]).unwrap();
+
+    let mut v2 = v1.clone();
+    v2.listen = "127.0.0.1:19092".parse().unwrap();
+    v2.save(path, store, &[]).unwrap();
+
+    store.set("OtherApp/account", FOREIGN_SECRET).unwrap();
+    store.set("Bratsk/orphan", ORPHAN_SECRET).unwrap();
+
+    let mut changed = v2.clone();
+    changed.profiles.push(profile("guest", Some(NEW_GUEST)));
+    store.clear_log();
+    crash_save(path, store, &changed, &StopFs::before_replace(path));
+    assert_eq!(store.value("Bratsk/guest").as_deref(), Some(NEW_GUEST));
+    store.clear_log();
+    v2
+}
+
 /// Список всех файлов в каталоге рекурсивно (для проверки утечек секретов).
 fn all_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -404,7 +451,8 @@ fn all_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-const ALL_SECRETS: [&str; 4] = [OLD_OFFICE, OLD_HOME, NEW_OFFICE, NEW_HOME];
+const ALL_SECRETS: [&str; 7] =
+    [OLD_OFFICE, OLD_HOME, NEW_OFFICE, NEW_HOME, NEW_GUEST, FOREIGN_SECRET, ORPHAN_SECRET];
 
 fn assert_no_secrets_in_text(text: &str, place: &str) {
     for secret in ALL_SECRETS {
@@ -1930,4 +1978,196 @@ fn recover_pending_with_corrupted_backup_refuses_then_retries_after_repair() {
     assert!(!pending_path(&path).exists());
     assert_eq!(fs::read(&path).unwrap(), good_backup);
     assert_no_secrets_in_dir(dir.path(), "после повторного восстановления с исправленной копией");
+}
+
+#[test]
+fn recovery_with_marker_profile_missing_from_backup_preserves_unchanged_and_unrelated_secrets() {
+    for api in ["recover_pending", "restore_backup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let store = SpyStore::default();
+        let v2 = seed_crash_with_new_profile_and_unrelated_secrets(&path, &store);
+
+        let marker_text = fs::read_to_string(pending_path(&path)).unwrap();
+        assert!(marker_text.contains("Bratsk/guest"), "{api}: {marker_text}");
+        assert!(!marker_text.contains("Bratsk/office"), "{api}: {marker_text}");
+        assert!(!marker_text.contains("Bratsk/home"), "{api}: {marker_text}");
+        assert_no_secrets_in_text(&marker_text, &format!("{api}: маркер нового профиля"));
+
+        let recovered = match api {
+            "recover_pending" => Settings::recover_pending(&path, &store).unwrap(),
+            "restore_backup" => Settings::restore_backup(&path, &store).unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(recovered.file_load_error.is_none(), "{api}: {:?}", recovered.file_load_error);
+        assert!(recovered.secret_load_errors.is_empty(), "{api}: {:?}", recovered.secret_load_errors);
+        assert_eq!(recovered.listen, v2.listen, "{api}");
+        assert_eq!(recovered.profiles.len(), 2, "{api}");
+        assert!(recovered.profiles.iter().all(|p| p.name != "guest"), "{api}");
+        let office = recovered.profiles.iter().find(|p| p.name == "office").unwrap();
+        let home = recovered.profiles.iter().find(|p| p.name == "home").unwrap();
+        assert_eq!(office.password.as_deref(), Some(OLD_OFFICE), "{api}");
+        assert_eq!(home.password.as_deref(), Some(OLD_HOME), "{api}");
+
+        assert_eq!(
+            store.deletes(),
+            vec!["Bratsk/guest".to_string()],
+            "{api}: удаляется только новый профиль"
+        );
+        assert!(store.sets().is_empty(), "{api}: восстановление не должно писать пароли: {:?}", store.sets());
+        assert_eq!(store.value("Bratsk/guest"), None, "{api}");
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE), "{api}");
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME), "{api}");
+        assert_eq!(
+            store.value("OtherApp/account").as_deref(),
+            Some(FOREIGN_SECRET),
+            "{api}: чужой секрет не относится к профилям и должен остаться"
+        );
+        assert_eq!(
+            store.value("Bratsk/orphan").as_deref(),
+            Some(ORPHAN_SECRET),
+            "{api}: секрет профиля вне настроек не должен удаляться"
+        );
+        assert!(!pending_path(&path).exists(), "{api}: маркер должен быть снят");
+        assert!(!path.with_extension("toml.tmp").exists(), "{api}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            fs::read(backup_path(&path)).unwrap(),
+            "{api}: должен быть восстановлен прежний файл"
+        );
+        assert_no_secrets_in_dir(dir.path(), &format!("{api}: восстановление с новым профилем"));
+    }
+}
+
+#[test]
+fn recovery_does_not_delete_secret_unrelated_to_profiles_even_if_marker_names_it() {
+    for api in ["recover_pending", "restore_backup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let store = SpyStore::default();
+
+        let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+        v1.profiles.push(profile("office", Some(OLD_OFFICE)));
+        v1.profiles.push(profile("home", Some(OLD_HOME)));
+        v1.active_profile = Some("office".into());
+        v1.save(&path, &store, &[]).unwrap();
+        let mut v2 = v1.clone();
+        v2.listen = "127.0.0.1:19092".parse().unwrap();
+        v2.save(&path, &store, &[]).unwrap();
+
+        store.set("OtherApp/account", FOREIGN_SECRET).unwrap();
+        store.set("Bratsk/orphan", ORPHAN_SECRET).unwrap();
+        // Несогласованный маркер перечисляет секреты, не относящиеся ни к
+        // одному профилю ни в текущем файле, ни в резервной копии.
+        write_pending_marker(&path, &["Bratsk/office", "OtherApp/account", "Bratsk/orphan"]);
+
+        let files_before = dir_snapshot(dir.path());
+        let secrets_before = store.snapshot();
+        store.clear_log();
+
+        let result = match api {
+            "recover_pending" => Settings::recover_pending(&path, &store),
+            "restore_backup" => Settings::restore_backup(&path, &store),
+            _ => unreachable!(),
+        };
+        if let Err(err) = &result {
+            let msg = err.to_string();
+            assert_no_secrets_in_text(&msg, &format!("{api}: ошибка отказа"));
+        }
+
+        assert_eq!(
+            store.value("OtherApp/account").as_deref(),
+            Some(FOREIGN_SECRET),
+            "{api}: секрет другого приложения удалён маркером"
+        );
+        assert_eq!(
+            store.value("Bratsk/orphan").as_deref(),
+            Some(ORPHAN_SECRET),
+            "{api}: секрет профиля, отсутствующего в настройках, удалён маркером"
+        );
+        assert!(
+            store.sets().is_empty(),
+            "{api}: восстановление не должно писать секреты: {:?}",
+            store.sets()
+        );
+        assert!(
+            !store.deletes().iter().any(|key| key == "OtherApp/account" || key == "Bratsk/orphan"),
+            "{api}: запрещено удалять секреты вне профилей: {:?}",
+            store.deletes()
+        );
+        match result {
+            Ok(recovered) => {
+                assert!(recovered.file_load_error.is_none(), "{api}: {:?}", recovered.file_load_error);
+                assert!(recovered.secret_load_errors.is_empty(), "{api}: {:?}", recovered.secret_load_errors);
+                assert!(!pending_path(&path).exists(), "{api}");
+            }
+            Err(_) => {
+                assert_eq!(
+                    dir_snapshot(dir.path()),
+                    files_before,
+                    "{api}: отказ должен оставлять файлы без изменений"
+                );
+                assert_eq!(
+                    store.snapshot(),
+                    secrets_before,
+                    "{api}: отказ должен оставлять хранилище без изменений"
+                );
+            }
+        }
+        assert_no_secrets_in_dir(dir.path(), &format!("{api}: несогласованный маркер"));
+    }
+}
+
+#[test]
+fn opening_inconsistent_pending_state_and_declining_recovery_perform_no_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let v2 = seed_crash_with_new_profile_and_unrelated_secrets(&path, &store);
+
+    let files_before = dir_snapshot(dir.path());
+    let secrets_before = store.snapshot();
+    store.clear_log();
+
+    // Простое открытие: пользователь ещё не подтвердил восстановление.
+    let first = Settings::load(&path, &store).unwrap();
+    assert_failed_pending_open(&first, &path, &v2);
+    assert_eq!(dir_snapshot(dir.path()), files_before, "открытие не должно менять файлы");
+    assert_eq!(store.snapshot(), secrets_before, "открытие не должно менять секреты");
+    assert!(store.sets().is_empty(), "открытие не должно писать секреты: {:?}", store.sets());
+    assert!(store.deletes().is_empty(), "открытие не должно удалять секреты: {:?}", store.deletes());
+
+    // Отмена/отказ от восстановления: состояние остаётся нетронутым и
+    // повторное открытие снова показывает ту же ошибку восстановления.
+    let second = Settings::load(&path, &store).unwrap();
+    assert_failed_pending_open(&second, &path, &v2);
+    assert_eq!(dir_snapshot(dir.path()), files_before, "отказ не должен менять файлы");
+    assert_eq!(store.snapshot(), secrets_before, "отказ не должен менять секреты");
+    assert!(store.sets().is_empty(), "отказ не должен писать секреты: {:?}", store.sets());
+    assert!(store.deletes().is_empty(), "отказ не должен удалять секреты: {:?}", store.deletes());
+    assert_eq!(
+        store.value("OtherApp/account").as_deref(),
+        Some(FOREIGN_SECRET),
+        "чужой секрет должен остаться"
+    );
+    assert_eq!(store.value("Bratsk/orphan").as_deref(), Some(ORPHAN_SECRET));
+    assert_eq!(store.value("Bratsk/guest").as_deref(), Some(NEW_GUEST));
+    assert_no_secrets_in_dir(dir.path(), "после открытия и отказа от восстановления");
+}
+
+fn assert_failed_pending_open(settings: &Settings, path: &Path, previous: &Settings) {
+    let err = settings
+        .file_load_error
+        .as_deref()
+        .expect("несогласованное незавершённое сохранение должно требовать явного восстановления");
+    assert!(err.contains("незавершён"), "{err}");
+    assert_pending_paths_reported(err, path);
+    assert_no_secrets_in_text(err, "ошибка открытия с несогласованным маркером");
+    assert_eq!(settings.listen, previous.listen);
+    assert_eq!(settings.profiles.len(), 2);
+    assert!(settings.profiles.iter().all(|p| p.name != "guest"));
+    let office = settings.profiles.iter().find(|p| p.name == "office").unwrap();
+    let home = settings.profiles.iter().find(|p| p.name == "home").unwrap();
+    assert_eq!(office.password.as_deref(), Some(OLD_OFFICE));
+    assert_eq!(home.password.as_deref(), Some(OLD_HOME));
 }
