@@ -22,6 +22,7 @@ const NEW_HOME: &str = "new-home-secret";
 const NEW_GUEST: &str = "new-guest-secret";
 const FOREIGN_SECRET: &str = "synthetic-foreign-secret-b06";
 const ORPHAN_SECRET: &str = "synthetic-orphan-secret-b06";
+const STALE_CORRUPT_SECRET: &str = "synthetic-stale-corrupt-secret-b06";
 
 fn profile(name: &str, pw: Option<&str>) -> ProxyProfile {
     ProxyProfile {
@@ -169,10 +170,13 @@ struct FsState {
     files: HashMap<PathBuf, Vec<u8>>,
     ops: Vec<String>,
     fail_write: HashSet<PathBuf>,
+    fail_write_contains: Vec<String>,
     fail_sync_file: HashSet<PathBuf>,
-    fail_rename_at: Option<usize>,
-    rename_calls: usize,
-    fail_sync_dir_times: usize,
+    fail_sync_file_contains: Vec<String>,
+    fail_rename_to_nth: HashMap<PathBuf, usize>,
+    rename_to_counts: HashMap<PathBuf, usize>,
+    fail_sync_dir_after_rename_to: Option<PathBuf>,
+    fail_next_sync_dir: bool,
     panic_on_rename_to: Option<PathBuf>,
 }
 
@@ -205,20 +209,29 @@ impl MockFs {
     fn clear_ops(&self) {
         self.0.lock().unwrap().ops.clear();
     }
-    fn reset_rename_counter(&self) {
-        self.0.lock().unwrap().rename_calls = 0;
+    fn reset_rename_counts(&self) {
+        let mut st = self.0.lock().unwrap();
+        st.rename_to_counts.clear();
     }
     fn fail_write(&self, path: &Path) {
         self.0.lock().unwrap().fail_write.insert(path.to_path_buf());
     }
+    fn fail_write_containing(&self, fragment: &str) {
+        self.0.lock().unwrap().fail_write_contains.push(fragment.to_string());
+    }
     fn fail_sync_file(&self, path: &Path) {
         self.0.lock().unwrap().fail_sync_file.insert(path.to_path_buf());
     }
-    fn fail_rename_at(&self, call: usize) {
-        self.0.lock().unwrap().fail_rename_at = Some(call);
+    fn fail_sync_file_containing(&self, fragment: &str) {
+        self.0.lock().unwrap().fail_sync_file_contains.push(fragment.to_string());
     }
-    fn fail_sync_dir_times(&self, times: usize) {
-        self.0.lock().unwrap().fail_sync_dir_times = times;
+    /// Отказ на N-й (с 1) попытке `rename` в указанный путь.
+    fn fail_rename_to_nth(&self, path: &Path, nth: usize) {
+        self.0.lock().unwrap().fail_rename_to_nth.insert(path.to_path_buf(), nth);
+    }
+    /// Отказ первого `sync_dir` после успешной замены указанного пути.
+    fn fail_sync_dir_after_rename_to(&self, path: &Path) {
+        self.0.lock().unwrap().fail_sync_dir_after_rename_to = Some(path.to_path_buf());
     }
     fn panic_on_rename_to(&self, path: &Path) {
         self.0.lock().unwrap().panic_on_rename_to = Some(path.to_path_buf());
@@ -237,8 +250,13 @@ impl SettingsFs for MockFs {
     }
     fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()> {
         let mut st = self.0.lock().unwrap();
-        st.ops.push(format!("write {}", file_label(path)));
-        if st.fail_write.contains(path) {
+        let label = file_label(path);
+        st.ops.push(format!("write {label}"));
+        let matching = |fragments: &[String]| fragments.iter().any(|f| label.contains(f.as_str()));
+        if st.fail_write.contains(path) || matching(&st.fail_write_contains) {
+            // Как `File::create` в RealFs: целевой файл уже создан/обрезан
+            // до ошибки записи.
+            st.files.insert(path.to_path_buf(), Vec::new());
             return Err(io::Error::other("injected write failure"));
         }
         st.files.insert(path.to_path_buf(), data.to_vec());
@@ -246,8 +264,11 @@ impl SettingsFs for MockFs {
     }
     fn sync_file(&self, path: &Path) -> io::Result<()> {
         let mut st = self.0.lock().unwrap();
-        st.ops.push(format!("sync {}", file_label(path)));
-        if st.fail_sync_file.contains(path) {
+        let label = file_label(path);
+        st.ops.push(format!("sync {label}"));
+        if st.fail_sync_file.contains(path)
+            || st.fail_sync_file_contains.iter().any(|f| label.contains(f.as_str()))
+        {
             return Err(io::Error::other("injected sync failure"));
         }
         Ok(())
@@ -256,17 +277,24 @@ impl SettingsFs for MockFs {
         let panic_now = {
             let mut st = self.0.lock().unwrap();
             st.ops.push(format!("rename {} -> {}", file_label(from), file_label(to)));
-            st.rename_calls += 1;
-            let call = st.rename_calls;
+            let count = {
+                let entry = st.rename_to_counts.entry(to.to_path_buf()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
             if st.panic_on_rename_to.as_deref() == Some(to) {
                 true
-            } else if st.fail_rename_at == Some(call) {
+            } else if st.fail_rename_to_nth.get(to).copied() == Some(count) {
                 return Err(io::Error::other("injected rename failure"));
             } else {
                 let data = st.files.remove(from).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "нет исходного файла для замены")
                 })?;
                 st.files.insert(to.to_path_buf(), data);
+                if st.fail_sync_dir_after_rename_to.as_deref() == Some(to) {
+                    st.fail_next_sync_dir = true;
+                    st.fail_sync_dir_after_rename_to = None;
+                }
                 false
             }
         };
@@ -278,8 +306,8 @@ impl SettingsFs for MockFs {
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         let mut st = self.0.lock().unwrap();
         st.ops.push(format!("sync_dir {}", file_label(dir)));
-        if st.fail_sync_dir_times > 0 {
-            st.fail_sync_dir_times -= 1;
+        if st.fail_next_sync_dir {
+            st.fail_next_sync_dir = false;
             return Err(io::Error::other("injected dir sync failure"));
         }
         Ok(())
@@ -299,8 +327,24 @@ fn seed_mock_two_profiles(path: &Path, store: &SpyStore, fs: &MockFs) -> Setting
     s.active_profile = Some("office".into());
     s.save_with(path, store, &[], fs).unwrap();
     store.clear_log();
-    fs.reset_rename_counter();
+    fs.reset_rename_counts();
     s
+}
+
+/// Два успешных сохранения в подменной ФС: у текущего файла и прежней
+/// валидной резервной копии заведомо разное содержимое.
+fn seed_mock_with_distinct_backup(path: &Path, store: &SpyStore, fs: &MockFs) -> Settings {
+    let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+    v1.profiles.push(profile("office", Some(OLD_OFFICE)));
+    v1.profiles.push(profile("home", Some(OLD_HOME)));
+    v1.active_profile = Some("office".into());
+    v1.save_with(path, store, &[], fs).unwrap();
+    let mut v2 = v1.clone();
+    v2.listen = "127.0.0.1:19092".parse().unwrap();
+    v2.save_with(path, store, &[], fs).unwrap();
+    store.clear_log();
+    fs.reset_rename_counts();
+    v2
 }
 
 /// Реальная файловая система, имитирующая остановку процесса в выбранной
@@ -451,8 +495,16 @@ fn all_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-const ALL_SECRETS: [&str; 7] =
-    [OLD_OFFICE, OLD_HOME, NEW_OFFICE, NEW_HOME, NEW_GUEST, FOREIGN_SECRET, ORPHAN_SECRET];
+const ALL_SECRETS: [&str; 8] = [
+    OLD_OFFICE,
+    OLD_HOME,
+    NEW_OFFICE,
+    NEW_HOME,
+    NEW_GUEST,
+    FOREIGN_SECRET,
+    ORPHAN_SECRET,
+    STALE_CORRUPT_SECRET,
+];
 
 fn assert_no_secrets_in_text(text: &str, place: &str) {
     for secret in ALL_SECRETS {
@@ -1009,17 +1061,50 @@ fn save_prepares_and_syncs_before_replace_and_touches_only_changed_secrets() {
         ops.iter().position(|op| op == label).unwrap_or_else(|| panic!("нет операции {label}: {ops:?}"))
     };
     assert!(pos("write settings.toml.tmp") < pos("sync settings.toml.tmp"));
-    assert!(pos("sync settings.toml.tmp") < pos("write settings.toml.bak"));
-    assert!(pos("write settings.toml.bak") < pos("sync settings.toml.bak"));
+
+    // Резервная копия готовится через отдельный временный файл, который
+    // синхронизируется и заменяет `.bak` атомарным `rename`.
+    let bak_label = file_label(&backup_path(&path));
+    let (bak_rename_idx, bak_tmp_label) = ops
+        .iter()
+        .enumerate()
+        .find_map(|(idx, op)| {
+            let (from, to) = op.strip_prefix("rename ")?.split_once(" -> ")?;
+            (to == bak_label).then(|| (idx, from.to_string()))
+        })
+        .unwrap_or_else(|| panic!("резервная копия должна заменяться через rename: {ops:?}"));
+    assert_ne!(bak_tmp_label, bak_label, "нельзя заменять .bak файлом с тем же именем");
     assert!(
-        pos("sync settings.toml.bak") < pos("rename settings.toml.tmp -> settings.toml"),
-        "временный файл и резервная копия должны синхронизироваться до замены: {ops:?}"
+        !ops.contains(&format!("write {bak_label}")),
+        "нельзя перезаписывать .bak напрямую: {ops:?}"
+    );
+    let bak_tmp_write = pos(&format!("write {bak_tmp_label}"));
+    let bak_tmp_sync = pos(&format!("sync {bak_tmp_label}"));
+    assert!(bak_tmp_write < bak_tmp_sync, "временная копия должна синхронизироваться: {ops:?}");
+    assert!(bak_tmp_sync < bak_rename_idx, "rename .bak должен идти после sync: {ops:?}");
+    assert!(
+        pos("sync settings.toml.tmp") < pos("rename settings.toml.tmp -> settings.toml"),
+        "временный файл настроек должен синхронизироваться до замены: {ops:?}"
     );
     assert!(
-        pos("rename settings.toml.tmp -> settings.toml") < pos("sync_dir virtual"),
+        bak_rename_idx < pos("rename settings.toml.tmp -> settings.toml"),
+        "резервная копия должна быть готова до замены настроек: {ops:?}"
+    );
+    let last_sync_dir =
+        ops.iter().rposition(|op| op == "sync_dir virtual").expect("sync_dir после замены настроек");
+    assert!(
+        pos("rename settings.toml.tmp -> settings.toml") < last_sync_dir,
         "каталог должен синхронизироваться после замены: {ops:?}"
     );
     assert!(!fs.has_file(&path.with_extension("toml.tmp")));
+    let mut paths = fs.paths();
+    paths.sort();
+    let mut expected_paths = vec![path.clone(), backup_path(&path)];
+    expected_paths.sort();
+    assert_eq!(
+        paths, expected_paths,
+        "после успешного сохранения не должно оставаться временных файлов"
+    );
 
     assert_eq!(store.sets(), vec![("Bratsk/office".to_string(), NEW_OFFICE.to_string())]);
     assert!(store.deletes().is_empty());
@@ -1045,7 +1130,6 @@ fn save_prepares_and_syncs_before_replace_and_touches_only_changed_secrets() {
 fn write_and_fsync_failures_keep_previous_file_and_secrets() {
     let path = PathBuf::from("virtual").join("settings.toml");
     let tmp = path.with_extension("toml.tmp");
-    let bak = backup_path(&path);
 
     for case in ["write_tmp", "sync_tmp", "write_bak", "sync_bak"] {
         let store = SpyStore::default();
@@ -1055,8 +1139,8 @@ fn write_and_fsync_failures_keep_previous_file_and_secrets() {
         match case {
             "write_tmp" => fs.fail_write(&tmp),
             "sync_tmp" => fs.fail_sync_file(&tmp),
-            "write_bak" => fs.fail_write(&bak),
-            "sync_bak" => fs.fail_sync_file(&bak),
+            "write_bak" => fs.fail_write_containing("bak"),
+            "sync_bak" => fs.fail_sync_file_containing("bak"),
             _ => unreachable!(),
         }
 
@@ -1097,6 +1181,351 @@ fn write_and_fsync_failures_keep_previous_file_and_secrets() {
 }
 
 #[test]
+fn backup_is_replaced_through_synced_temp_file() {
+    let path = PathBuf::from("virtual").join("settings.toml");
+    let store = SpyStore::default();
+    let fs = MockFs::new();
+    seed_mock_with_distinct_backup(&path, &store, &fs);
+
+    let old_file = fs.file(&path).unwrap();
+    let old_bak = fs.file(&backup_path(&path)).unwrap();
+    assert!(String::from_utf8_lossy(&old_bak).contains("19091"));
+
+    let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+    s.listen = "127.0.0.1:19093".parse().unwrap();
+    s.profiles[0].password = Some(NEW_OFFICE.into());
+    store.clear_log();
+    fs.clear_ops();
+    s.save_with(&path, &store, &[], &fs).unwrap();
+
+    let ops = fs.ops();
+    let bak_label = file_label(&backup_path(&path));
+    let (rename_idx, temp_label) = ops
+        .iter()
+        .enumerate()
+        .find_map(|(idx, op)| {
+            let (from, to) = op.strip_prefix("rename ")?.split_once(" -> ")?;
+            (to == bak_label).then(|| (idx, from.to_string()))
+        })
+        .unwrap_or_else(|| panic!("замена .bak должна выполняться через rename: {ops:?}"));
+    assert_ne!(temp_label, bak_label);
+    assert!(
+        !ops.iter().any(|op| op == &format!("write {bak_label}")),
+        "нельзя писать напрямую в .bak: {ops:?}"
+    );
+    let write_idx = ops
+        .iter()
+        .position(|op| op == &format!("write {temp_label}"))
+        .unwrap_or_else(|| panic!("нет записи временной резервной копии {temp_label}: {ops:?}"));
+    let sync_idx = ops
+        .iter()
+        .position(|op| op == &format!("sync {temp_label}"))
+        .unwrap_or_else(|| panic!("нет sync временной резервной копии {temp_label}: {ops:?}"));
+    assert!(write_idx < sync_idx, "{ops:?}");
+    assert!(sync_idx < rename_idx, "rename .bak должен идти после sync: {ops:?}");
+    assert!(
+        ops.iter().skip(rename_idx + 1).any(|op| op == "sync_dir virtual"),
+        "после замены .bak каталог должен синхронизироваться: {ops:?}"
+    );
+    assert_ne!(
+        fs.file(&backup_path(&path)).unwrap(),
+        old_bak,
+        "резервная копия должна содержать уже прежние настройки v2"
+    );
+    assert_ne!(fs.file(&path).unwrap(), old_file);
+}
+
+#[test]
+fn backup_prepare_failure_preserves_previous_backup_and_settings() {
+    let path = PathBuf::from("virtual").join("settings.toml");
+    let tmp = path.with_extension("toml.tmp");
+    let bak = backup_path(&path);
+
+    for case in ["write_bak", "sync_bak", "rename_bak"] {
+        let store = SpyStore::default();
+        let fs = MockFs::new();
+        seed_mock_with_distinct_backup(&path, &store, &fs);
+        let old_file = fs.file(&path).unwrap();
+        let old_bak = fs.file(&bak).expect("прежняя резервная копия должна существовать");
+        assert!(String::from_utf8_lossy(&old_bak).contains("19091"));
+
+        let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+        s.listen = "127.0.0.1:19093".parse().unwrap();
+        s.profiles[0].password = Some(NEW_OFFICE.into());
+        store.clear_log();
+        fs.clear_ops();
+        match case {
+            "write_bak" => fs.fail_write_containing("bak"),
+            "sync_bak" => fs.fail_sync_file_containing("bak"),
+            "rename_bak" => fs.fail_rename_to_nth(&bak, 1),
+            _ => unreachable!(),
+        }
+
+        let err = s
+            .save_with(&path, &store, &[], &fs)
+            .expect_err(&format!("{case}: отказ подготовки .bak должен быть ошибкой"));
+        let msg = err.to_string();
+        assert!(msg.contains("не удалось подготовить"), "{case}: {msg}");
+        assert!(msg.contains("прежние настройки не изменены"), "{case}: {msg}");
+        assert_no_secrets_in_text(&msg, &format!("{case}: ошибка подготовки"));
+
+        assert_eq!(
+            fs.file(&path),
+            Some(old_file),
+            "{case}: текущий файл настроек не должен меняться"
+        );
+        assert_eq!(
+            fs.file(&bak),
+            Some(old_bak),
+            "{case}: прежняя валидная резервная копия не должна уничтожаться"
+        );
+        assert!(
+            store.sets().is_empty(),
+            "{case}: хранилище не должно трогаться до подготовки: {:?}",
+            store.sets()
+        );
+        assert!(store.deletes().is_empty(), "{case}: удалений секретов быть не должно");
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE), "{case}");
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME), "{case}");
+        assert!(!fs.has_file(&tmp), "{case}: временный файл настроек должен быть удалён");
+        assert!(
+            !fs.has_file(&pending_path(&path)),
+            "{case}: маркер не должен остаться после отказа подготовки"
+        );
+
+        let mut paths = fs.paths();
+        paths.sort();
+        let mut expected = vec![path.clone(), bak.clone()];
+        expected.sort();
+        assert_eq!(paths, expected, "{case}: не должно оставаться временных файлов");
+        assert_no_secrets_in_mock_files(&fs, case);
+
+        let reloaded = Settings::load_with(&path, &store, &fs).unwrap();
+        assert_eq!(reloaded.listen.port(), 19092, "{case}");
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OLD_OFFICE), "{case}");
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(OLD_HOME), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_replacement_failure_on_unix_preserves_previous_corrupt() {
+    for api in ["reset_corrupt", "restore_backup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let store = SpyStore::default();
+        seed_real_two_profiles_with_backup(&path, &store);
+        let bak_before = fs::read(backup_path(&path)).unwrap();
+
+        // На Unix rename каталога поверх существующего обычного файла `.corrupt`
+        // завершается ошибкой. Старый код сначала удалял `.corrupt`, теряя его.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"x").unwrap();
+        let previous_corrupt = b"SYNTHETIC-PREVIOUS-CORRUPT-B06";
+        fs::write(corrupt_backup_path(&path), previous_corrupt).unwrap();
+        let secrets_before = store.snapshot();
+        store.clear_log();
+
+        let result = match api {
+            "reset_corrupt" => Settings::reset_corrupt(&path),
+            "restore_backup" => Settings::restore_backup(&path, &store),
+            _ => unreachable!(),
+        };
+        let err = result.expect_err(&format!("{api}: замена .corrupt должна завершиться ошибкой"));
+        assert_no_secrets_in_text(&err.to_string(), &format!("{api}: ошибка замены .corrupt"));
+
+        assert_eq!(
+            fs::read(corrupt_backup_path(&path)).unwrap(),
+            previous_corrupt,
+            "{api}: прежний .corrupt должен сохраниться при отказе rename"
+        );
+        assert!(path.is_dir(), "{api}: исходный путь не должен исчезать");
+        assert!(path.join("keep").is_file(), "{api}");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), bak_before, "{api}");
+        assert_eq!(store.snapshot(), secrets_before, "{api}");
+        assert!(store.sets().is_empty(), "{api}");
+        assert!(store.deletes().is_empty(), "{api}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn corrupt_replacement_failure_on_windows_preserves_previous_corrupt() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for api in ["reset_corrupt", "restore_backup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let store = SpyStore::default();
+        seed_real_two_profiles_with_backup(&path, &store);
+        let bak_before = fs::read(backup_path(&path)).unwrap();
+        let file_before = fs::read(&path).unwrap();
+        let previous_corrupt = b"SYNTHETIC-PREVIOUS-CORRUPT-B06";
+        fs::write(corrupt_backup_path(&path), previous_corrupt).unwrap();
+
+        // Открываем settings.toml без FILE_SHARE_DELETE: удалить старый
+        // `.corrupt` можно, а rename заблокированного исходного файла — нет.
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .expect("открыть settings.toml для имитации блокировки");
+        let secrets_before = store.snapshot();
+        store.clear_log();
+
+        let result = match api {
+            "reset_corrupt" => Settings::reset_corrupt(&path),
+            "restore_backup" => Settings::restore_backup(&path, &store),
+            _ => unreachable!(),
+        };
+        let err = result.expect_err(&format!("{api}: заблокированный файл не должен заменяться"));
+        assert_no_secrets_in_text(&err.to_string(), &format!("{api}: ошибка замены .corrupt"));
+
+        assert_eq!(
+            fs::read(corrupt_backup_path(&path)).unwrap(),
+            previous_corrupt,
+            "{api}: прежний .corrupt должен сохраниться при отказе rename"
+        );
+        assert_eq!(fs::read(&path).unwrap(), file_before, "{api}: файл настроек не должен меняться");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), bak_before, "{api}");
+        assert_eq!(store.snapshot(), secrets_before, "{api}");
+        assert!(store.sets().is_empty(), "{api}");
+        assert!(store.deletes().is_empty(), "{api}");
+    }
+}
+
+#[test]
+fn stale_corrupt_does_not_confirm_pending_secret_keys() {
+    for api in ["recover_pending", "restore_backup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let store = SpyStore::default();
+        seed_real_two_profiles_with_backup(&path, &store);
+
+        let stale = "[[profiles]]\nname = \"legacy\"\nkind = \"socks5\"\nhost = \"10.0.0.7\"\nport = 1080\n";
+        fs::write(corrupt_backup_path(&path), stale.as_bytes()).unwrap();
+        store.set("Bratsk/legacy", STALE_CORRUPT_SECRET).unwrap();
+        write_pending_marker(&path, &["Bratsk/legacy"]);
+        assert!(!fs::read_to_string(&path).unwrap().contains("legacy"));
+        assert!(!fs::read_to_string(backup_path(&path)).unwrap().contains("legacy"));
+
+        let files_before = dir_snapshot(dir.path());
+        let secrets_before = store.snapshot();
+        store.clear_log();
+
+        let result = match api {
+            "recover_pending" => Settings::recover_pending(&path, &store),
+            "restore_backup" => Settings::restore_backup(&path, &store),
+            _ => unreachable!(),
+        };
+        let err = result.expect_err(&format!(
+            "{api}: устаревший .corrupt не должен подтверждать ключ маркера"
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("маркер"), "{api}: {msg}");
+        assert!(msg.contains("не подтверждён"), "{api}: {msg}");
+        assert_no_secrets_in_text(&msg, &format!("{api}: отказ по устаревшему .corrupt"));
+
+        assert_eq!(
+            store.value("Bratsk/legacy"),
+            Some(STALE_CORRUPT_SECRET.to_string()),
+            "{api}: пароль профиля из устаревшего .corrupt не должен удаляться"
+        );
+        assert_eq!(
+            store.snapshot(),
+            secrets_before,
+            "{api}: при отказе хранилище не должно меняться"
+        );
+        assert!(store.sets().is_empty(), "{api}");
+        assert!(store.deletes().is_empty(), "{api}");
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            files_before,
+            "{api}: при отказе файлы и маркер не должны меняться"
+        );
+        assert!(pending_path(&path).exists(), "{api}: маркер должен остаться");
+        assert_no_secrets_in_dir(dir.path(), &format!("{api}: отказ по устаревшему .corrupt"));
+    }
+}
+
+#[test]
+fn recovery_fs_failure_before_secret_delete_preserves_secrets_and_marker() {
+    for api in ["recover_pending", "restore_backup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let store = SpyStore::default();
+        let base = seed_real_two_profiles_with_backup(&path, &store);
+
+        let mut changed = base.clone();
+        changed.listen = "127.0.0.1:19094".parse().unwrap();
+        changed.profiles[0].host = "10.0.0.99".into();
+        changed.profiles[0].password = Some(NEW_OFFICE.into());
+        store.clear_log();
+        crash_save(&path, &store, &changed, &StopFs::before_replace(&path));
+        assert!(pending_path(&path).exists());
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+
+        // Каталог на месте временного файла заставляет запись восстановления
+        // завершиться ошибкой до удаления маркера. Незавершённый временный
+        // файл после остановки сохранения удаляем перед подменой на каталог.
+        let tmp = path.with_extension("toml.tmp");
+        let _ = fs::remove_file(&tmp);
+        fs::create_dir(&tmp).unwrap();
+        fs::write(tmp.join("blocker"), b"x").unwrap();
+        let bak_before = fs::read(backup_path(&path)).unwrap();
+        let secrets_before = store.snapshot();
+        store.clear_log();
+
+        let result = match api {
+            "recover_pending" => Settings::recover_pending(&path, &store),
+            "restore_backup" => Settings::restore_backup(&path, &store),
+            _ => unreachable!(),
+        };
+        let err = result.expect_err(&format!("{api}: сбой записи временного файла должен быть ошибкой"));
+        assert_no_secrets_in_text(&err.to_string(), &format!("{api}: ошибка восстановления"));
+        assert!(
+            store.deletes().is_empty(),
+            "{api}: пароли нельзя удалять до успешной записи файла: {:?}",
+            store.deletes()
+        );
+        assert!(store.sets().is_empty(), "{api}: восстановление не должно писать секреты");
+        assert_eq!(
+            store.snapshot(),
+            secrets_before,
+            "{api}: секреты должны сохраниться при сбое ФС"
+        );
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE), "{api}");
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME), "{api}");
+        assert!(pending_path(&path).exists(), "{api}: маркер должен остаться для повторной попытки");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), bak_before, "{api}");
+        assert_no_secrets_in_dir(dir.path(), &format!("{api}: сбой ФС до удаления секретов"));
+
+        // После устранения сбоя ФС повторное восстановление проходит штатно.
+        fs::remove_dir_all(&tmp).unwrap();
+        store.clear_log();
+        let recovered = match api {
+            "recover_pending" => Settings::recover_pending(&path, &store).unwrap(),
+            "restore_backup" => Settings::restore_backup(&path, &store).unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(recovered.file_load_error.is_none(), "{api}: {:?}", recovered.file_load_error);
+        assert!(recovered.secret_load_errors.is_empty(), "{api}: {:?}", recovered.secret_load_errors);
+        assert_eq!(recovered.listen.port(), 19092, "{api}");
+        let office = recovered.profiles.iter().find(|p| p.name == "office").unwrap();
+        let home = recovered.profiles.iter().find(|p| p.name == "home").unwrap();
+        assert_eq!(office.password, None, "{api}");
+        assert_eq!(home.password.as_deref(), Some(OLD_HOME), "{api}");
+        assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()], "{api}");
+        assert!(store.sets().is_empty(), "{api}");
+        assert!(!pending_path(&path).exists(), "{api}");
+        assert_no_secrets_in_dir(dir.path(), &format!("{api}: после повторного восстановления"));
+    }
+}
+
+#[test]
 fn failed_file_replace_with_mock_fs_rolls_back_secrets_and_cleans_temp() {
     let path = PathBuf::from("virtual").join("settings.toml");
     let tmp = path.with_extension("toml.tmp");
@@ -1109,8 +1538,8 @@ fn failed_file_replace_with_mock_fs_rolls_back_secrets_and_cleans_temp() {
     s.profiles[0].password = Some(NEW_OFFICE.into());
     s.profiles[1].password = Some(String::new());
     store.clear_log();
-    fs.reset_rename_counter();
-    fs.fail_rename_at(1);
+    fs.reset_rename_counts();
+    fs.fail_rename_to_nth(&path, 1);
 
     let err = s.save_with(&path, &store, &[], &fs).unwrap_err();
     let msg = err.to_string();
@@ -1143,8 +1572,8 @@ fn failed_dir_sync_after_replace_rolls_back_file_and_secrets() {
     s.listen = "127.0.0.1:19096".parse().unwrap();
     s.profiles[0].password = Some(NEW_OFFICE.into());
     store.clear_log();
-    fs.reset_rename_counter();
-    fs.fail_sync_dir_times(1);
+    fs.reset_rename_counts();
+    fs.fail_sync_dir_after_rename_to(&path);
 
     let err = s.save_with(&path, &store, &[], &fs).unwrap_err();
     let msg = err.to_string();
@@ -1174,11 +1603,11 @@ fn failed_rollback_reports_irrecoverable_error_and_backup_path() {
     s.listen = "127.0.0.1:19095".parse().unwrap();
     s.profiles[0].password = Some(NEW_OFFICE.into());
     store.clear_log();
-    fs.reset_rename_counter();
+    fs.reset_rename_counts();
     // Первая замена проходит, синхронизация каталога падает, откат начинает
     // вторую замену — и она тоже падает.
-    fs.fail_sync_dir_times(1);
-    fs.fail_rename_at(2);
+    fs.fail_sync_dir_after_rename_to(&path);
+    fs.fail_rename_to_nth(&path, 2);
 
     let err = s.save_with(&path, &store, &[], &fs).unwrap_err();
     let msg = err.to_string();
@@ -1219,7 +1648,7 @@ fn stop_between_password_change_and_file_replace_preserves_previous_set_or_expos
     s.profiles[0].password = Some(NEW_OFFICE.into());
     s.listen = "127.0.0.1:19094".parse().unwrap();
     store.clear_log();
-    fs.reset_rename_counter();
+    fs.reset_rename_counts();
     fs.panic_on_rename_to(&path);
 
     // Остановка процесса непосредственно перед заменой файла: разворачивание
@@ -1268,7 +1697,7 @@ fn stop_between_multiple_password_updates_preserves_previous_set_or_exposes_reco
     s.profiles[0].password = Some(NEW_OFFICE.into());
     s.profiles[1].password = Some(NEW_HOME.into());
     store.clear_log();
-    fs.reset_rename_counter();
+    fs.reset_rename_counts();
     // Первый пароль успевает записаться, второй процесс уже не записывает.
     store.stop_set_at(2);
 
@@ -1299,7 +1728,7 @@ fn stop_between_multiple_password_deletes_preserves_previous_set_or_exposes_reco
         s.profiles[0].password = Some(String::new());
         s.profiles[1].password = Some(String::new());
         store.clear_log();
-        fs.reset_rename_counter();
+        fs.reset_rename_counts();
         // Остановка до первого либо между первым и вторым удалением паролей.
         store.stop_delete_at(stop_at);
 
@@ -1693,11 +2122,24 @@ fn repeated_recover_pending_after_partial_secret_delete_failure_succeeds() {
     assert!(msg.contains("office"), "ошибка должна называть профиль без пароля: {msg}");
     assert_no_secrets_in_text(&msg, "частичный отказ восстановления");
     assert!(pending_path(&path).exists(), "маркер должен остаться для повторной попытки");
-    assert_eq!(fs::read(&path).unwrap(), old_file, "файл не меняется до завершения восстановления");
-    assert!(
-        !corrupt_backup_path(&path).exists(),
-        ".corrupt не создаётся до успешного удаления затронутых паролей"
-    );
+    let current = fs::read(&path).unwrap();
+    if current == old_file {
+        assert!(
+            !corrupt_backup_path(&path).exists(),
+            ".corrupt не должен создаваться, пока файл не заменён"
+        );
+    } else {
+        assert_eq!(
+            current,
+            fs::read(backup_path(&path)).unwrap(),
+            "если файл настроек уже восстановлен, он должен совпадать с резервной копией"
+        );
+        assert_eq!(
+            fs::read(corrupt_backup_path(&path)).unwrap(),
+            old_file,
+            "прежний текущий файл должен быть сохранён в .corrupt"
+        );
+    }
     assert_eq!(store.deletes(), vec!["Bratsk/home".to_string(), "Bratsk/office".to_string()]);
     assert_eq!(store.value("Bratsk/home"), None, "первый пароль уже удалён частично");
     assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
