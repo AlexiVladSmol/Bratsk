@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use bratsk_app::settings::{backup_path, corrupt_backup_path, Settings, SettingsFs};
+use bratsk_app::settings::{backup_path, corrupt_backup_path, pending_path, RealFs, Settings, SettingsFs};
 use bratsk_app::{LogBuffer, SecretStore};
 use bratsk_core::{ProxyKind, ProxyProfile};
 
@@ -63,6 +63,9 @@ impl SpyStore {
     }
     fn fail_delete(&self, key: &str) {
         self.0.lock().unwrap().fail_delete.insert(key.into());
+    }
+    fn allow_delete(&self, key: &str) {
+        self.0.lock().unwrap().fail_delete.remove(key);
     }
     /// Остановка процесса на N-й записи пароля (до изменения хранилища).
     fn stop_set_at(&self, call: usize) {
@@ -295,6 +298,97 @@ fn seed_mock_two_profiles(path: &Path, store: &SpyStore, fs: &MockFs) -> Setting
     store.clear_log();
     fs.reset_rename_counter();
     s
+}
+
+/// Реальная файловая система, имитирующая остановку процесса в выбранной
+/// точке сохранения без выполнения оставшихся шагов и отката.
+struct StopFs {
+    path: PathBuf,
+    stop_before_replace: bool,
+    stop_before_marker_clear: bool,
+}
+
+impl StopFs {
+    fn before_replace(path: &Path) -> Self {
+        Self { path: path.to_path_buf(), stop_before_replace: true, stop_before_marker_clear: false }
+    }
+
+    fn before_marker_clear(path: &Path) -> Self {
+        Self { path: path.to_path_buf(), stop_before_replace: false, stop_before_marker_clear: true }
+    }
+}
+
+impl SettingsFs for StopFs {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(dir)
+    }
+    fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        RealFs.read_file(path)
+    }
+    fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write_file(path, data)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.sync_file(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.stop_before_replace && to == self.path {
+            panic!("simulated process stop before settings replace");
+        }
+        RealFs.rename(from, to)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        RealFs.sync_dir(dir)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        if self.stop_before_marker_clear && path == pending_path(&self.path) {
+            panic!("simulated process stop before pending marker clear");
+        }
+        RealFs.remove_file(path)
+    }
+}
+
+fn crash_save(path: &Path, store: &SpyStore, settings: &Settings, fs: &StopFs) {
+    let stopped = catch_unwind(AssertUnwindSafe(|| settings.save_with(path, store, &[], fs)));
+    assert!(stopped.is_err(), "имитация остановки должна прервать сохранение");
+}
+
+fn assert_pending_paths_reported(msg: &str, path: &Path) {
+    let render = |p: PathBuf| p.display().to_string();
+    for (label, candidate) in [
+        ("маркер", pending_path(path)),
+        ("резервная копия", backup_path(path)),
+        ("копия повреждённого файла", corrupt_backup_path(path)),
+    ] {
+        let shown = render(candidate);
+        assert!(msg.contains(&shown), "в сообщении нет пути ({label} {shown}): {msg}");
+    }
+}
+
+fn assert_no_secrets_in_dir(dir: &Path, context: &str) {
+    let mut files = Vec::new();
+    all_files(dir, &mut files);
+    for f in files {
+        let bytes = fs::read(&f).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_no_secrets_in_text(&text, &format!("{context}: файл {}", f.display()));
+    }
+}
+
+fn seed_real_two_profiles_with_backup(path: &Path, store: &SpyStore) -> Settings {
+    let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+    v1.profiles.push(profile("office", Some(OLD_OFFICE)));
+    v1.profiles.push(profile("home", Some(OLD_HOME)));
+    v1.active_profile = Some("office".into());
+    v1.save(path, store, &[]).unwrap();
+    assert!(!pending_path(path).exists(), "успешное сохранение должно снять маркер");
+
+    let mut v2 = v1.clone();
+    v2.listen = "127.0.0.1:19092".parse().unwrap();
+    v2.save(path, store, &[]).unwrap();
+    assert!(!pending_path(path).exists(), "сохранение без смены секретов не оставляет маркер");
+    store.clear_log();
+    v2
 }
 
 /// Список всех файлов в каталоге рекурсивно (для проверки утечек секретов).
@@ -1308,4 +1402,532 @@ fn secrets_never_appear_in_log_buffer() {
     for line in &lines {
         assert!(!line.message.contains(marker), "секрет попал в журнал: {}", line.message);
     }
+}
+
+#[test]
+fn pending_marker_failure_during_prepare_leaves_secrets_and_files_untouched() {
+    for case in ["write_marker", "sync_marker"] {
+        let path = PathBuf::from("virtual").join("settings.toml");
+        let tmp = path.with_extension("toml.tmp");
+        let store = SpyStore::default();
+        let fs = MockFs::new();
+        seed_mock_two_profiles(&path, &store, &fs);
+        let before_file = fs.file(&path).unwrap();
+        let before_bak = fs.file(&backup_path(&path));
+
+        let mut s = Settings::load_with(&path, &store, &fs).unwrap();
+        s.listen = "127.0.0.1:19094".parse().unwrap();
+        s.profiles[0].password = Some(NEW_OFFICE.into());
+        store.clear_log();
+        match case {
+            "write_marker" => fs.fail_write(&pending_path(&path)),
+            "sync_marker" => fs.fail_sync_file(&pending_path(&path)),
+            _ => unreachable!(),
+        }
+
+        let err = s.save_with(&path, &store, &[], &fs).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("не удалось подготовить"), "{case}: {msg}");
+        assert!(msg.contains("прежние настройки не изменены"), "{case}: {msg}");
+        assert_no_secrets_in_text(&msg, &format!("{case}: ошибка подготовки"));
+        assert_eq!(fs.file(&path), Some(before_file.clone()), "{case}: текущий файл изменён");
+        if let Some(bak) = &before_bak {
+            assert_eq!(
+                fs.file(&backup_path(&path)),
+                Some(bak.clone()),
+                "{case}: прежняя резервная копия не должна повреждаться"
+            );
+        } else if let Some(bak) = fs.file(&backup_path(&path)) {
+            assert_eq!(bak, before_file, "{case}: новая копия должна соответствовать прежнему файлу");
+            assert!(!String::from_utf8_lossy(&bak).contains(NEW_OFFICE), "{case}: секрет в резервной копии");
+        }
+        assert!(!fs.has_file(&tmp), "{case}: временный файл должен быть удалён");
+        assert!(!fs.has_file(&pending_path(&path)), "{case}: недописанный маркер должен быть удалён");
+        assert!(
+            store.sets().is_empty(),
+            "{case}: секреты нельзя менять до долговечного маркера: {:?}",
+            store.sets()
+        );
+        assert!(store.deletes().is_empty(), "{case}: удалений секретов быть не должно");
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(OLD_OFFICE), "{case}");
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME), "{case}");
+        assert_no_secrets_in_mock_files(&fs, case);
+    }
+}
+
+#[test]
+fn pending_marker_blocks_load_and_autosave_and_keeps_secrets_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let tmp = path.with_extension("toml.tmp");
+    let store = SpyStore::default();
+
+    let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+    v1.profiles.push(profile("office", Some(OLD_OFFICE)));
+    v1.profiles.push(profile("home", Some(OLD_HOME)));
+    v1.active_profile = Some("office".into());
+    v1.save(&path, &store, &[]).unwrap();
+    assert!(!pending_path(&path).exists(), "успешное сохранение должно снять маркер");
+    let old_file = fs::read(&path).unwrap();
+
+    let mut changed = v1.clone();
+    changed.listen = "127.0.0.1:19092".parse().unwrap();
+    changed.profiles[0].host = "10.0.0.99".into();
+    changed.profiles[0].password = Some(NEW_OFFICE.into());
+    store.clear_log();
+    crash_save(&path, &store, &changed, &StopFs::before_replace(&path));
+
+    assert_eq!(fs::read(&path).unwrap(), old_file, "до замены файла на диске прежние настройки");
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+    assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+
+    let marker_text = fs::read_to_string(pending_path(&path)).unwrap();
+    assert!(marker_text.contains("version = 1"), "{marker_text}");
+    assert!(marker_text.contains("Bratsk/office"), "маркер должен назвать затронутый ключ: {marker_text}");
+    assert!(
+        !marker_text.contains("Bratsk/home"),
+        "неизменённый профиль не должен попадать в маркер: {marker_text}"
+    );
+    assert_no_secrets_in_text(&marker_text, "маркер незавершённого сохранения");
+    assert_no_secrets_in_dir(dir.path(), "после остановки перед заменой файла");
+
+    store.clear_log();
+    let loaded = Settings::load(&path, &store).unwrap();
+    assert!(
+        store.deletes().is_empty(),
+        "обычная загрузка с маркером не должна удалять пароли: {:?}",
+        store.deletes()
+    );
+    assert!(store.sets().is_empty(), "загрузка не должна менять пароли: {:?}", store.sets());
+    let secrets_before = store.snapshot();
+    assert_eq!(secrets_before.get("Bratsk/office").map(String::as_str), Some(NEW_OFFICE));
+    assert_eq!(secrets_before.get("Bratsk/home").map(String::as_str), Some(OLD_HOME));
+
+    let load_err = loaded
+        .file_load_error
+        .as_deref()
+        .expect("маркер незавершённого сохранения должен выставлять ошибку загрузки");
+    assert!(load_err.contains("незавершён"), "{load_err}");
+    assert_pending_paths_reported(load_err, &path);
+    assert_no_secrets_in_text(load_err, "ошибка загрузки с маркером");
+    assert_eq!(loaded.profiles.len(), 2);
+    let office = loaded.profiles.iter().find(|p| p.name == "office").unwrap();
+    let home = loaded.profiles.iter().find(|p| p.name == "home").unwrap();
+    assert_eq!(office.password, None, "затронутый пароль не подставляется до явного восстановления");
+    assert_eq!(home.password.as_deref(), Some(OLD_HOME), "неизменённый пароль загружается как прежде");
+    for name in ["office", "home"] {
+        assert!(
+            loaded.secret_load_errors.contains_key(name),
+            "запуск и сохранение должны быть заблокированы для профиля {name}: {:?}",
+            loaded.secret_load_errors
+        );
+    }
+    let error_text = recovery_error(&loaded).unwrap();
+    assert_pending_paths_reported(&error_text, &path);
+    assert_no_secrets_in_text(&error_text, "ошибки загрузки с маркером");
+
+    let snapshot_file = fs::read(&path).unwrap();
+    let snapshot_bak = fs::read(backup_path(&path)).unwrap();
+    let snapshot_marker = fs::read(pending_path(&path)).unwrap();
+    let snapshot_tmp = fs::read(&tmp).unwrap();
+
+    for (label, mut candidate) in [("loaded", loaded.clone()), ("fresh", Settings::default())] {
+        candidate.listen = "127.0.0.1:19093".parse().unwrap();
+        store.clear_log();
+        let err = candidate.save(&path, &store, &[]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("незавершён"), "{label}: {msg}");
+        assert_pending_paths_reported(&msg, &path);
+        assert_no_secrets_in_text(&msg, &format!("{label}: отказ автосохранения"));
+        assert_eq!(fs::read(&path).unwrap(), snapshot_file, "{label}: файл настроек изменён");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), snapshot_bak, "{label}: копия изменена");
+        assert_eq!(fs::read(pending_path(&path)).unwrap(), snapshot_marker, "{label}: маркер изменён");
+        assert_eq!(fs::read(&tmp).unwrap(), snapshot_tmp, "{label}: временный файл изменён");
+        assert_eq!(store.snapshot(), secrets_before, "{label}: хранилище секретов изменено");
+        assert!(store.sets().is_empty(), "{label}: не должно быть записи секретов");
+        assert!(
+            store.deletes().is_empty(),
+            "{label}: недопустимо неявное удаление паролей при автосохранении"
+        );
+    }
+    assert_no_secrets_in_dir(dir.path(), "после заблокированного автосохранения");
+}
+
+#[test]
+fn recover_pending_restores_backup_and_deletes_only_affected_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let base = seed_real_two_profiles_with_backup(&path, &store);
+
+    let mut changed = base.clone();
+    changed.listen = "127.0.0.1:19094".parse().unwrap();
+    changed.profiles[0].host = "10.0.0.99".into();
+    changed.profiles[0].password = Some(NEW_OFFICE.into());
+    store.clear_log();
+    crash_save(&path, &store, &changed, &StopFs::before_marker_clear(&path));
+
+    assert!(pending_path(&path).exists(), "маркер должен остаться после остановки");
+    let current_before = fs::read(&path).unwrap();
+    let backup_before = fs::read(backup_path(&path)).unwrap();
+    assert!(String::from_utf8_lossy(&current_before).contains("19094"));
+    assert!(String::from_utf8_lossy(&backup_before).contains("19092"));
+    assert_no_secrets_in_dir(dir.path(), "после остановки перед снятием маркера");
+
+    store.clear_log();
+    let recovered = Settings::recover_pending(&path, &store).unwrap();
+    assert!(recovered.file_load_error.is_none(), "{:?}", recovered.file_load_error);
+    assert!(recovered.secret_load_errors.is_empty(), "{:?}", recovered.secret_load_errors);
+    assert_eq!(recovered.listen.port(), 19092);
+    let office = recovered.profiles.iter().find(|p| p.name == "office").unwrap();
+    let home = recovered.profiles.iter().find(|p| p.name == "home").unwrap();
+    assert_eq!(office.host, "10.0.0.5");
+    assert_eq!(office.password, None, "затронутый пароль удалён при явном восстановлении");
+    assert_eq!(home.password.as_deref(), Some(OLD_HOME), "неизменённый пароль сохранён");
+
+    assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+    assert!(store.sets().is_empty(), "восстановление не должно записывать пароли: {:?}", store.sets());
+    assert_eq!(store.value("Bratsk/office"), None);
+    assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+    assert!(!pending_path(&path).exists(), "маркер должен быть снят после восстановления");
+    assert!(!path.with_extension("toml.tmp").exists());
+    assert_eq!(fs::read(&path).unwrap(), backup_before);
+    assert_eq!(
+        fs::read(corrupt_backup_path(&path)).unwrap(),
+        current_before,
+        "прежний текущий файл должен быть сохранён в .corrupt"
+    );
+    assert_no_secrets_in_dir(dir.path(), "после явного восстановления");
+
+    let mut after = recovered.clone();
+    after.listen = "127.0.0.1:19095".parse().unwrap();
+    after.save(&path, &store, &[]).unwrap();
+    let reloaded = Settings::load(&path, &store).unwrap();
+    assert!(reloaded.file_load_error.is_none());
+    assert_eq!(reloaded.listen.port(), 19095);
+    assert_eq!(reloaded.profiles[0].password, None);
+    assert_eq!(reloaded.profiles[1].password.as_deref(), Some(OLD_HOME));
+}
+
+#[test]
+fn repeated_recover_pending_after_partial_secret_delete_failure_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+
+    let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+    v1.profiles.push(profile("office", Some(OLD_OFFICE)));
+    v1.profiles.push(profile("home", Some(OLD_HOME)));
+    v1.active_profile = Some("office".into());
+    v1.save(&path, &store, &[]).unwrap();
+    let old_file = fs::read(&path).unwrap();
+
+    let mut changed = v1.clone();
+    changed.listen = "127.0.0.1:19092".parse().unwrap();
+    changed.profiles[0].password = Some(NEW_OFFICE.into());
+    changed.profiles[1].password = Some(NEW_HOME.into());
+    store.clear_log();
+    crash_save(&path, &store, &changed, &StopFs::before_replace(&path));
+
+    let marker_text = fs::read_to_string(pending_path(&path)).unwrap();
+    assert!(marker_text.contains("Bratsk/home"), "{marker_text}");
+    assert!(marker_text.contains("Bratsk/office"), "{marker_text}");
+    assert_no_secrets_in_text(&marker_text, "маркер с двумя ключами");
+    assert_eq!(store.value("Bratsk/home").as_deref(), Some(NEW_HOME));
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+
+    // Ключи в маркере отсортированы: home удаляется первым, office — вторым.
+    store.fail_delete("Bratsk/office");
+    store.clear_log();
+    let err = Settings::recover_pending(&path, &store).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("не удалось удалить пароль"), "{msg}");
+    assert!(msg.contains("office"), "ошибка должна называть профиль без пароля: {msg}");
+    assert_no_secrets_in_text(&msg, "частичный отказ восстановления");
+    assert!(pending_path(&path).exists(), "маркер должен остаться для повторной попытки");
+    assert_eq!(fs::read(&path).unwrap(), old_file, "файл не меняется до завершения восстановления");
+    assert!(
+        !corrupt_backup_path(&path).exists(),
+        ".corrupt не создаётся до успешного удаления затронутых паролей"
+    );
+    assert_eq!(store.deletes(), vec!["Bratsk/home".to_string(), "Bratsk/office".to_string()]);
+    assert_eq!(store.value("Bratsk/home"), None, "первый пароль уже удалён частично");
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+    assert!(store.sets().is_empty());
+
+    let still_blocked = Settings::load(&path, &store).unwrap();
+    assert!(still_blocked.file_load_error.is_some());
+    assert!(store.deletes().len() == 2, "повторная загрузка не должна удалять пароли");
+
+    store.allow_delete("Bratsk/office");
+    store.clear_log();
+    let recovered = Settings::recover_pending(&path, &store).unwrap();
+    assert!(recovered.file_load_error.is_none(), "{:?}", recovered.file_load_error);
+    assert!(recovered.secret_load_errors.is_empty(), "{:?}", recovered.secret_load_errors);
+    assert_eq!(recovered.listen.port(), 19091);
+    assert_eq!(recovered.profiles[0].password, None);
+    assert_eq!(recovered.profiles[1].password, None);
+    assert_eq!(store.value("Bratsk/home"), None);
+    assert_eq!(store.value("Bratsk/office"), None);
+    assert_eq!(store.deletes(), vec!["Bratsk/home".to_string(), "Bratsk/office".to_string()]);
+    assert!(store.sets().is_empty());
+    assert!(!pending_path(&path).exists());
+    assert_eq!(fs::read(&path).unwrap(), fs::read(backup_path(&path)).unwrap());
+    assert_no_secrets_in_dir(dir.path(), "после повторного восстановления");
+}
+
+#[test]
+fn recover_pending_without_backup_moves_current_to_corrupt_and_preserves_unaffected_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+
+    let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+    v1.profiles.push(profile("office", Some(OLD_OFFICE)));
+    v1.profiles.push(profile("home", Some(OLD_HOME)));
+    v1.active_profile = Some("office".into());
+    v1.save(&path, &store, &[]).unwrap();
+    let old_file = fs::read(&path).unwrap();
+
+    let mut changed = v1.clone();
+    changed.listen = "127.0.0.1:19094".parse().unwrap();
+    changed.profiles[0].password = Some(NEW_OFFICE.into());
+    store.clear_log();
+    crash_save(&path, &store, &changed, &StopFs::before_replace(&path));
+    fs::remove_file(backup_path(&path)).unwrap();
+
+    store.clear_log();
+    let recovered = Settings::recover_pending(&path, &store).unwrap();
+    assert_eq!(recovered, Settings::default(), "без резервной копии возвращаются настройки по умолчанию");
+    assert!(recovered.file_load_error.is_none());
+    assert!(recovered.secret_load_errors.is_empty());
+    assert!(!path.exists());
+    assert!(!pending_path(&path).exists());
+    assert!(!path.with_extension("toml.tmp").exists());
+    assert_eq!(
+        fs::read(corrupt_backup_path(&path)).unwrap(),
+        old_file,
+        "текущий файл сохранён в .corrupt, а не удалён"
+    );
+    assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+    assert!(store.sets().is_empty());
+    assert_eq!(store.value("Bratsk/office"), None);
+    assert_eq!(
+        store.value("Bratsk/home").as_deref(),
+        Some(OLD_HOME),
+        "неизменённый пароль не входит в маркер и остаётся в хранилище"
+    );
+    assert_no_secrets_in_dir(dir.path(), "после восстановления без резервной копии");
+
+    store.clear_log();
+    let empty = Settings::load(&path, &store).unwrap();
+    assert_eq!(empty, Settings::default());
+    empty.save(&path, &store, &[]).unwrap();
+    assert!(store.sets().is_empty());
+    assert!(store.deletes().is_empty(), "сохранение по умолчанию не удаляет чужие секреты");
+    assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+}
+
+#[test]
+fn corrupted_pending_marker_blocks_save_and_recovery_and_requires_explicit_reset() {
+    const CORRUPT_MARKER_TEXT: &str = "SYNTHETIC-CORRUPT-PENDING-MARKER-B06";
+    let cases: [(&str, Vec<u8>); 3] = [
+        ("invalid_utf8", vec![0xff, 0xfe, 0x00]),
+        (
+            "malformed_toml",
+            format!("version = 1\nsecret_keys = [\"Bratsk/office\"\n# {CORRUPT_MARKER_TEXT}\n").into_bytes(),
+        ),
+        ("unsupported_version", b"version = 2\nsecret_keys = [\"Bratsk/office\"]\n".to_vec()),
+    ];
+
+    for (case, marker_bytes) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let store = SpyStore::default();
+        seed_real_two_profiles_with_backup(&path, &store);
+        fs::write(pending_path(&path), &marker_bytes).unwrap();
+
+        let current_before = fs::read(&path).unwrap();
+        let bak_before = fs::read(backup_path(&path)).unwrap();
+        let secrets_before = store.snapshot();
+
+        store.clear_log();
+        let loaded = Settings::load(&path, &store).unwrap();
+        let load_err = loaded
+            .file_load_error
+            .as_deref()
+            .unwrap_or_else(|| panic!("{case}: повреждённый маркер должен давать ошибку"));
+        assert!(load_err.contains("незавершён"), "{case}: {load_err}");
+        assert_pending_paths_reported(load_err, &path);
+        assert_no_secrets_in_text(load_err, case);
+        assert!(!load_err.contains(CORRUPT_MARKER_TEXT), "{case}: содержимое маркера в ошибке");
+        assert_eq!(loaded.profiles.len(), 2, "{case}");
+        for p in &loaded.profiles {
+            assert_eq!(p.password, None, "{case}: при нечитаемом маркере пароли не загружаются");
+            assert!(
+                loaded.secret_load_errors.contains_key(&p.name),
+                "{case}: ошибка должна блокировать профиль {}",
+                p.name
+            );
+        }
+        assert!(store.deletes().is_empty(), "{case}: загрузка не должна удалять пароли");
+        assert!(store.sets().is_empty(), "{case}");
+        assert_eq!(store.snapshot(), secrets_before, "{case}");
+
+        store.clear_log();
+        let mut auto = loaded.clone();
+        auto.listen = "127.0.0.1:19093".parse().unwrap();
+        let auto_err = auto.save(&path, &store, &[]).unwrap_err().to_string();
+        assert!(auto_err.contains("незавершён"), "{case}: {auto_err}");
+        assert_pending_paths_reported(&auto_err, &path);
+        assert_no_secrets_in_text(&auto_err, case);
+        assert!(!auto_err.contains(CORRUPT_MARKER_TEXT), "{case}: утечка содержимого маркера");
+        assert_eq!(fs::read(&path).unwrap(), current_before, "{case}");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), bak_before, "{case}");
+        assert_eq!(fs::read(pending_path(&path)).unwrap(), marker_bytes, "{case}");
+        assert_eq!(store.snapshot(), secrets_before, "{case}");
+        assert!(store.sets().is_empty(), "{case}");
+        assert!(store.deletes().is_empty(), "{case}");
+
+        store.clear_log();
+        let recover_err = Settings::recover_pending(&path, &store).unwrap_err().to_string();
+        assert!(recover_err.contains("маркер"), "{case}: {recover_err}");
+        assert!(
+            recover_err.contains(&corrupt_backup_path(&path).display().to_string()),
+            "{case}: должен быть указан путь явного сброса: {recover_err}"
+        );
+        assert_no_secrets_in_text(&recover_err, case);
+        assert!(!recover_err.contains(CORRUPT_MARKER_TEXT), "{case}");
+        assert_eq!(fs::read(&path).unwrap(), current_before, "{case}");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), bak_before, "{case}");
+        assert_eq!(fs::read(pending_path(&path)).unwrap(), marker_bytes, "{case}");
+        assert_eq!(store.snapshot(), secrets_before, "{case}");
+        assert!(store.sets().is_empty(), "{case}");
+        assert!(store.deletes().is_empty(), "{case}");
+
+        store.clear_log();
+        let restore_err = Settings::restore_backup(&path, &store).unwrap_err().to_string();
+        assert!(restore_err.contains("маркер"), "{case}: {restore_err}");
+        assert!(
+            restore_err.contains(&corrupt_backup_path(&path).display().to_string()),
+            "{case}: должен быть указан путь явного сброса: {restore_err}"
+        );
+        assert_no_secrets_in_text(&restore_err, case);
+        assert!(!restore_err.contains(CORRUPT_MARKER_TEXT), "{case}");
+        assert_eq!(fs::read(&path).unwrap(), current_before, "{case}");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), bak_before, "{case}");
+        assert_eq!(fs::read(pending_path(&path)).unwrap(), marker_bytes, "{case}");
+        assert_eq!(store.snapshot(), secrets_before, "{case}");
+        assert!(store.sets().is_empty(), "{case}");
+        assert!(store.deletes().is_empty(), "{case}");
+
+        // Явный сброс — единственный путь для нечитаемого маркера.
+        let reset = Settings::reset_corrupt(&path).unwrap();
+        assert_eq!(reset, Settings::default(), "{case}");
+        assert!(!path.exists(), "{case}");
+        assert!(!pending_path(&path).exists(), "{case}");
+        assert!(!path.with_extension("toml.tmp").exists(), "{case}");
+        assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), current_before, "{case}");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), bak_before, "{case}");
+        assert_eq!(store.snapshot(), secrets_before, "{case}: сброс не удаляет пароли молча");
+
+        store.clear_log();
+        let after_reset = Settings::load(&path, &store).unwrap();
+        assert_eq!(after_reset, Settings::default(), "{case}");
+        assert!(after_reset.file_load_error.is_none(), "{case}");
+        assert!(after_reset.secret_load_errors.is_empty(), "{case}");
+        after_reset.save(&path, &store, &[]).unwrap();
+        assert!(store.sets().is_empty(), "{case}");
+        assert!(store.deletes().is_empty(), "{case}");
+        assert_eq!(store.snapshot(), secrets_before, "{case}");
+    }
+}
+
+#[test]
+fn restore_backup_with_pending_marker_clears_only_affected_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let base = seed_real_two_profiles_with_backup(&path, &store);
+
+    let mut changed = base.clone();
+    changed.listen = "127.0.0.1:19094".parse().unwrap();
+    changed.profiles[0].host = "10.0.0.99".into();
+    changed.profiles[0].password = Some(NEW_OFFICE.into());
+    store.clear_log();
+    crash_save(&path, &store, &changed, &StopFs::before_replace(&path));
+
+    let current_before = fs::read(&path).unwrap();
+    let bak_before = fs::read(backup_path(&path)).unwrap();
+    assert!(pending_path(&path).exists());
+
+    store.clear_log();
+    let restored = Settings::restore_backup(&path, &store).unwrap();
+    assert!(restored.file_load_error.is_none(), "{:?}", restored.file_load_error);
+    assert!(restored.secret_load_errors.is_empty(), "{:?}", restored.secret_load_errors);
+    assert_eq!(restored.listen.port(), 19092);
+    let office = restored.profiles.iter().find(|p| p.name == "office").unwrap();
+    let home = restored.profiles.iter().find(|p| p.name == "home").unwrap();
+    assert_eq!(office.host, "10.0.0.5");
+    assert_eq!(office.password, None);
+    assert_eq!(home.password.as_deref(), Some(OLD_HOME));
+    assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+    assert!(store.sets().is_empty());
+    assert_eq!(store.value("Bratsk/office"), None);
+    assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+    assert!(!pending_path(&path).exists());
+    assert_eq!(fs::read(&path).unwrap(), bak_before);
+    assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), current_before);
+    assert_no_secrets_in_dir(dir.path(), "после явного restore_backup с маркером");
+}
+
+#[test]
+fn recover_pending_with_corrupted_backup_refuses_then_retries_after_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    let fail_marker = "SYNTHETIC-BAD-PENDING-BACKUP-B06";
+
+    let mut v1 = Settings { listen: "127.0.0.1:19091".parse().unwrap(), ..Settings::default() };
+    v1.profiles.push(profile("office", Some(OLD_OFFICE)));
+    v1.profiles.push(profile("home", Some(OLD_HOME)));
+    v1.active_profile = Some("office".into());
+    v1.save(&path, &store, &[]).unwrap();
+    let old_file = fs::read(&path).unwrap();
+
+    let mut changed = v1.clone();
+    changed.listen = "127.0.0.1:19092".parse().unwrap();
+    changed.profiles[0].password = Some(NEW_OFFICE.into());
+    store.clear_log();
+    crash_save(&path, &store, &changed, &StopFs::before_replace(&path));
+    let good_backup = fs::read(backup_path(&path)).unwrap();
+
+    fs::write(backup_path(&path), format!("[[profiles]\nname = \"office\"\npassword = \"{fail_marker}\"\n"))
+        .unwrap();
+    let secrets_before = store.snapshot();
+    store.clear_log();
+    let err = Settings::recover_pending(&path, &store).unwrap_err().to_string();
+    assert!(err.contains("ошибка разбора TOML"), "{err}");
+    assert!(err.contains(&backup_path(&path).display().to_string()), "{err}");
+    assert_no_secrets_in_text(&err, "повреждённая резервная копия");
+    assert!(!err.contains(fail_marker), "содержимое резервной копии не должно попадать в ошибку");
+    assert!(pending_path(&path).exists(), "маркер остаётся до успешного восстановления");
+    assert_eq!(fs::read(&path).unwrap(), old_file);
+    assert_eq!(store.snapshot(), secrets_before, "до проверки копии пароли не удаляются");
+    assert!(store.sets().is_empty());
+    assert!(store.deletes().is_empty(), "недопустимо удалять пароли до проверки резервной копии");
+
+    fs::write(backup_path(&path), &good_backup).unwrap();
+    store.clear_log();
+    let recovered = Settings::recover_pending(&path, &store).unwrap();
+    assert!(recovered.file_load_error.is_none());
+    assert!(recovered.secret_load_errors.is_empty());
+    assert_eq!(recovered.listen.port(), 19091);
+    assert_eq!(recovered.profiles[0].password, None);
+    assert_eq!(recovered.profiles[1].password.as_deref(), Some(OLD_HOME));
+    assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+    assert!(store.sets().is_empty());
+    assert!(!pending_path(&path).exists());
+    assert_eq!(fs::read(&path).unwrap(), good_backup);
+    assert_no_secrets_in_dir(dir.path(), "после повторного восстановления с исправленной копией");
 }
