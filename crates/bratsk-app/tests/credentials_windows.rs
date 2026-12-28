@@ -9,7 +9,6 @@ use std::io;
 use bratsk_app::secrets::windows::CredentialManager;
 use bratsk_app::SecretStore;
 
-#[cfg(test)]
 #[path = "support/credentials_windows.rs"]
 mod support;
 
