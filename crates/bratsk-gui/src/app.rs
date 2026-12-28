@@ -882,3 +882,366 @@ impl eframe::App for BratskApp {
         self.engine.shutdown(Duration::from_secs(5));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! B05 (#13): сценарии окна без запуска приложения.
+    //!
+    //! Проверяем только состояние окна и `Engine` с имитацией `SystemOps`:
+    //! реальная привязка к wildcard или внешнему адресу не выполняется.
+
+    use super::*;
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use bratsk_app::secrets::MemoryStore;
+    use bratsk_core::ProxyProfile;
+    use bratsk_platform::{RouteSpec, SystemOps, SystemProxyState};
+
+    #[derive(Default)]
+    struct FakeOps {
+        state: Mutex<SystemProxyState>,
+        writes: AtomicUsize,
+    }
+
+    impl SystemOps for FakeOps {
+        fn read_system_proxy(&self) -> io::Result<SystemProxyState> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+        fn write_system_proxy(&self, s: &SystemProxyState) -> io::Result<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            *self.state.lock().unwrap() = s.clone();
+            Ok(())
+        }
+        fn add_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+        fn delete_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+        fn remove_tun_adapter(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FakeOps {
+        fn is_untouched(&self) -> bool {
+            self.writes.load(Ordering::SeqCst) == 0
+                && *self.state.lock().unwrap() == SystemProxyState::default()
+        }
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "bratsk-gui-test-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn profile(name: &str) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+        }
+    }
+
+    fn settings(listen: SocketAddr, mode: Mode, names: &[&str]) -> Settings {
+        let active = names.first().map(|n| (*n).to_string());
+        Settings {
+            listen,
+            mode,
+            active_profile: active,
+            profiles: names.iter().map(|n| profile(n)).collect(),
+            ..Settings::default()
+        }
+    }
+
+    fn build_app(
+        rt: &tokio::runtime::Runtime,
+        dir: &Path,
+        ops: Arc<FakeOps>,
+        settings: Settings,
+    ) -> BratskApp {
+        let mut engine = Engine::new(rt.handle().clone(), dir.join("state"), ops);
+        engine.protect = false;
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n))
+            .or(if settings.profiles.is_empty() { None } else { Some(0) });
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
+        BratskApp {
+            engine,
+            settings,
+            settings_path: dir.join("settings.toml"),
+            secrets,
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn wait_status(app: &BratskApp, pred: impl Fn(&Status) -> bool, timeout: Duration) -> Status {
+        let started = Instant::now();
+        loop {
+            let s = app.engine.status();
+            if pred(&s) {
+                return s;
+            }
+            assert!(started.elapsed() < timeout, "не дождались статуса, сейчас {s:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn ipv6_loopback_available() -> bool {
+        match std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(l) => {
+                drop(l);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn loopback_ipv4_and_ipv6_start_without_consent() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Обычный IPv4 loopback в режиме системного прокси: адрес сервера — 127.0.0.1:port.
+        let dir = TestDir::new("v4");
+        let ops = Arc::new(FakeOps::default());
+        let listen: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+        let mut app = build_app(&rt, dir.path(), ops.clone(), settings(listen, Mode::SystemProxy, &["тест"]));
+        app.request_start();
+        assert!(app.pending_external_start.is_none(), "для 127.0.0.1 согласие не требуется");
+        let st = wait_status(&app, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let running = match st {
+            Status::Running { listen, .. } => listen,
+            other => panic!("ожидали Running, получили {other:?}"),
+        };
+        assert_eq!(running.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let now = ops.state.lock().unwrap().clone();
+        assert!(now.enabled, "системный прокси должен включаться");
+        assert_eq!(now.server.as_deref(), Some(running.to_string().as_str()));
+        app.engine.shutdown(Duration::from_secs(5));
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert_eq!(*ops.state.lock().unwrap(), SystemProxyState::default(), "системный прокси восстановлен");
+
+        // IPv6 loopback (в т.ч. IPv6-only окружение) — без согласия.
+        if !ipv6_loopback_available() {
+            eprintln!("ПРОПУСК GUI IPv6 loopback: ОС не дала открыть [::1]");
+            return;
+        }
+        let dir6 = TestDir::new("v6");
+        let ops6 = Arc::new(FakeOps::default());
+        let listen6: SocketAddr = (Ipv6Addr::LOCALHOST, 0).into();
+        let mut app6 =
+            build_app(&rt, dir6.path(), ops6.clone(), settings(listen6, Mode::SystemProxy, &["тест"]));
+        app6.request_start();
+        assert!(app6.pending_external_start.is_none(), "для [::1] согласие не требуется");
+        let st = wait_status(&app6, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let running = match st {
+            Status::Running { listen, .. } => listen,
+            other => panic!("ожидали Running для [::1], получили {other:?}"),
+        };
+        assert_eq!(running.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let now = ops6.state.lock().unwrap().clone();
+        assert!(now.enabled);
+        assert_eq!(
+            now.server.as_deref(),
+            Some(running.to_string().as_str()),
+            "для [::1] системный прокси должен указывать на [::1]:port"
+        );
+        app6.engine.shutdown(Duration::from_secs(5));
+        assert_eq!(*ops6.state.lock().unwrap(), SystemProxyState::default());
+    }
+
+    #[test]
+    fn external_and_wildcard_require_one_time_consent_without_side_effects() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cases: Vec<(&str, SocketAddr)> = vec![
+            ("IPv4 wildcard 0.0.0.0", (Ipv4Addr::UNSPECIFIED, 0).into()),
+            ("IPv6 wildcard ::", (Ipv6Addr::UNSPECIFIED, 0).into()),
+            ("внешний IPv4 192.0.2.1", SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0)),
+            ("внешний IPv6 2001:db8::1", SocketAddr::new(IpAddr::V6("2001:db8::1".parse().unwrap()), 0)),
+        ];
+
+        for (label, listen) in cases {
+            let dir = TestDir::new("consent");
+            let ops = Arc::new(FakeOps::default());
+            let initial = settings(listen, Mode::SystemProxy, &["тест"]);
+            let mut app = build_app(&rt, dir.path(), ops.clone(), initial.clone());
+
+            app.request_start();
+            assert_eq!(
+                app.pending_external_start,
+                Some(ExternalStartRequest { listen, profile: "тест".into() }),
+                "{label}: должно быть запрошено разовое согласие"
+            );
+            assert_eq!(app.engine.status(), Status::Stopped, "{label}: без согласия запуск запрещён");
+            assert!(ops.is_untouched(), "{label}: системные настройки не должны меняться");
+            assert_eq!(app.settings.listen, initial.listen, "{label}: адрес не должен меняться");
+            assert!(
+                !app.settings_path.exists(),
+                "{label}: согласие и настройки не должны сохраняться на диск"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_consent_is_reset_on_listen_or_profile_change_and_renders_headless() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("reset");
+        let ops = Arc::new(FakeOps::default());
+        let listen: SocketAddr = (Ipv4Addr::UNSPECIFIED, 0).into();
+        let mut app =
+            build_app(&rt, dir.path(), ops.clone(), settings(listen, Mode::SystemProxy, &["тест", "второй"]));
+
+        app.request_start();
+        assert!(app.pending_external_start.is_some());
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ctx| app.external_consent_modal(ctx));
+        out.textures_delta.clear();
+        assert!(app.pending_external_start.is_some(), "без решения согласие остаётся ожидающим");
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        // Смена адреса сбрасывает согласие и не запускает прокси.
+        app.settings.listen = "127.0.0.1:0".parse().unwrap();
+        app.external_consent_modal(&ctx);
+        assert!(app.pending_external_start.is_none(), "смена адреса должна сбросить согласие");
+        assert_eq!(app.engine.status(), Status::Stopped);
+        let (msg, is_error, _) = app.notice.clone().expect("должно быть уведомление о сбросе");
+        assert!(is_error && msg.contains("заново"), "неожиданное уведомление: {msg}");
+
+        // Новый запрос и смена профиля снова сбрасывают согласие.
+        app.settings.listen = listen;
+        app.request_start();
+        assert!(app.pending_external_start.is_some());
+        app.settings.active_profile = Some("второй".into());
+        app.external_consent_modal(&ctx);
+        assert!(app.pending_external_start.is_none(), "смена профиля должна сбросить согласие");
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        // Сохранение профиля формой тоже сбрасывает ожидающее согласие.
+        app.request_start();
+        assert!(app.pending_external_start.is_some());
+        app.selected = Some(1);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[1]));
+        app.form.as_mut().unwrap().host = "127.0.0.2".into();
+        app.commit_form();
+        assert!(app.pending_external_start.is_none(), "сохранение формы профиля должно сбрасывать согласие");
+        assert_eq!(app.engine.status(), Status::Stopped);
+    }
+
+    #[test]
+    fn explicit_consent_does_not_persist_and_default_start_still_refuses() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("oneshot");
+        let ops = Arc::new(FakeOps::default());
+        // 192.0.2.1 — внешний адрес из TEST-NET-1; привязка к нему не выполняется
+        // (ОС вернёт ошибку), поэтому wildcard/внешний слушатель не открывается.
+        let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0);
+        let s = settings(listen, Mode::SystemProxy, &["тест"]);
+        let mut app = build_app(&rt, dir.path(), ops.clone(), s.clone());
+
+        app.request_start();
+        assert_eq!(app.pending_external_start, Some(ExternalStartRequest { listen, profile: "тест".into() }));
+        assert!(ops.is_untouched());
+
+        // Путь подтверждения модального окна — явный вызов с разовым разрешением.
+        app.engine
+            .start_with_external_access(&app.settings)
+            .expect("явный запуск должен проходить правило адреса");
+        let st = wait_status(&app, |st| !st.is_active(), Duration::from_secs(5));
+        match st {
+            Status::Failed(msg) => {
+                assert!(!msg.is_empty());
+                assert!(
+                    !msg.contains("доступен другим устройствам"),
+                    "явное разрешение должно обходить правило адреса, получено: {msg}"
+                );
+            }
+            Status::Stopped => {}
+            other => panic!("неожиданный статус после явного запуска на внешнем адресе: {other:?}"),
+        }
+        assert!(ops.is_untouched(), "внешний адрес не должен менять системные настройки");
+
+        // Следующий обычный запрос снова требует согласия: оно не сохранилось.
+        app.request_start();
+        assert_eq!(
+            app.pending_external_start,
+            Some(ExternalStartRequest { listen, profile: "тест".into() }),
+            "согласие должно быть однократным"
+        );
+        assert!(!app.engine.status().is_active());
+
+        // И обычный start движка тоже по-прежнему отказывает.
+        let err = app.engine.start(&s).expect_err("обычный start обязан отказать");
+        assert!(
+            err.contains("доступен другим устройствам") && !err.contains("не удалось занять"),
+            "ожидали отказ правила доступа до привязки, получено: {err}"
+        );
+        assert!(ops.is_untouched());
+        assert!(!app.settings_path.exists(), "разовое согласие не пишется в настройки");
+    }
+
+    #[test]
+    fn start_without_active_profile_is_reported_without_consent() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("noprofile");
+        let ops = Arc::new(FakeOps::default());
+        let listen: SocketAddr = (Ipv4Addr::UNSPECIFIED, 0).into();
+        let mut s = settings(listen, Mode::SystemProxy, &["тест"]);
+        s.active_profile = None;
+        let mut app = build_app(&rt, dir.path(), ops.clone(), s);
+        app.request_start();
+        assert!(app.pending_external_start.is_none());
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+        let (msg, is_error, _) = app.notice.clone().expect("должно быть уведомление");
+        assert!(is_error && msg.contains("профиль"));
+    }
+}

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use bratsk_app::secrets::MemoryStore;
 use bratsk_app::{Engine, Mode, Settings, Status};
+use bratsk_core::inbound::{check_listen_policy, system_proxy_addr};
 use bratsk_core::{ProxyKind, ProxyProfile};
 use bratsk_platform::{RouteSpec, SystemOps, SystemProxyState};
 use tokio::net::TcpStream;
@@ -279,4 +280,97 @@ fn legacy_profile_without_permission_is_not_started_or_rewritten() {
         assert_eq!(fs::read(&path).unwrap(), original, "{label}: файл настроек изменён при отказе");
         assert_port_free(port, &format!("старый профиль, {label}"));
     }
+}
+
+#[test]
+fn listen_policy_and_system_proxy_address_are_pure() {
+    let port = 34567;
+    let loopbacks = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 1, 2, 3)), port),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+    ];
+    for addr in loopbacks {
+        assert!(check_listen_policy(addr, false).is_ok(), "{addr} — loopback, разрешён по умолчанию");
+        assert!(check_listen_policy(addr, true).is_ok());
+    }
+    let restricted = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port),
+        SocketAddr::new(IpAddr::V6("2001:db8::1".parse().unwrap()), port),
+    ];
+    for addr in restricted {
+        let err = check_listen_policy(addr, false).expect_err("внешний адрес и wildcard требуют разрешения");
+        assert!(err.to_string().contains("доступен другим устройствам"), "{addr}: {err}");
+        assert!(check_listen_policy(addr, true).is_ok(), "{addr}: явное разрешение допускает адрес");
+    }
+
+    // Разрешённый wildcard в системном прокси заменяется loopback того же семейства,
+    // порт сохраняется; остальные адреса не переписываются.
+    assert_eq!(
+        system_proxy_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    );
+    assert_eq!(
+        system_proxy_addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)
+    );
+    assert_eq!(
+        system_proxy_addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+        "IPv6 loopback (в т.ч. IPv6-only) сохраняется"
+    );
+    assert_eq!(
+        system_proxy_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    );
+    let external = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
+    assert_eq!(system_proxy_addr(external), external, "явно разрешённый внешний адрес не меняется");
+}
+
+#[test]
+fn explicit_external_access_is_one_time_and_default_start_still_refuses() {
+    let rt = Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Arc::new(FakeOps::default());
+    let e = engine(&rt, dir.path(), ops.clone());
+    // Внешний адрес из TEST-NET-1: привязка к нему не выполняется, поэтому
+    // wildcard/внешний слушатель не открывается. Проверяем только шлюз правила.
+    let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0);
+    let s = settings(listen, Mode::SystemProxy);
+
+    let err = e.start(&s).expect_err("обычный start обязан отказать");
+    assert!(
+        err.contains("доступен другим устройствам") && !err.contains("не удалось занять"),
+        "отказ должен быть до привязки: {err}"
+    );
+    assert_eq!(e.status(), Status::Stopped);
+    assert!(ops.is_untouched());
+
+    e.start_with_external_access(&s).expect("явный запуск должен проходить правило адреса");
+    let st = wait_status(&e, |st| !st.is_active(), Duration::from_secs(5));
+    match st {
+        Status::Failed(msg) => {
+            assert!(
+                !msg.contains("доступен другим устройствам"),
+                "явное разрешение должно обходить правило адреса: {msg}"
+            );
+            assert!(
+                msg.contains("не удалось занять"),
+                "после прохождения правила ожидается ошибка привязки: {msg}"
+            );
+        }
+        Status::Stopped => {}
+        other => panic!("неожиданный статус после явного запуска: {other:?}"),
+    }
+    assert!(ops.is_untouched(), "внешний адрес не должен менять системные настройки");
+
+    // Согласие не сохраняется: следующий обычный вызов снова отклоняется правилом.
+    let err = e.start(&s).expect_err("после явного запуска обычный start снова обязан отказать");
+    assert!(
+        err.contains("доступен другим устройствам") && !err.contains("не удалось занять"),
+        "отказ после явного запуска должен быть правилом адреса: {err}"
+    );
+    assert!(ops.is_untouched());
 }
