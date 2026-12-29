@@ -10,6 +10,9 @@
 //! успешного создания. Если сохранение журнала после этого срывается,
 //! собственный маршрут сразу удаляется; неподтверждённое намерение в журнал
 //! не попадает, чтобы ни новый, ни старый клиент не удалил чужой маршрут.
+//! Предупреждения о ранее записанных промежуточных `route_unconfirmed`
+//! сохраняются отдельным полем, пока в журнале остаются другие неудалённые
+//! записи; маршрут из такого предупреждения не удаляется.
 //!
 //! Файл блокировки гарантирует, что работает один экземпляр и чужой журнал
 //! (живого процесса) никто не откатит.
@@ -148,10 +151,16 @@ struct JournalFile {
     pid: u32,
     created_unix: u64,
     changes: Vec<Change>,
+    /// Предупреждения из промежуточного формата `route_unconfirmed`.
+    /// Сериализуются отдельным полем только пока в журнале остаются другие
+    /// неудалённые записи; старые клиенты поле игнорируют и маршрут не удаляют.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unconfirmed_routes: Vec<RouteSpec>,
 }
 
 /// Запись, прочитанная из журнала. Промежуточный вариант `route_unconfirmed`
-/// больше не записывается, но должен безопасно обрабатываться при восстановлении.
+/// не записывается в `changes`, но должен безопасно обрабатываться при
+/// восстановлении.
 enum JournalChange {
     Confirmed(Change),
     LegacyUnconfirmed { route: RouteSpec },
@@ -187,6 +196,8 @@ struct JournalFileRead {
     #[serde(rename = "created_unix")]
     _created_unix: u64,
     changes: Vec<JournalChange>,
+    #[serde(default)]
+    unconfirmed_routes: Vec<RouteSpec>,
 }
 
 /// Итог отката.
@@ -210,6 +221,9 @@ pub struct SystemChanges {
     dir: PathBuf,
     _lock: File,
     changes: Vec<Change>,
+    /// Неподтверждённые маршруты из промежуточного журнала, предупреждение о
+    /// которых сохраняется, пока остаются другие неудалённые записи.
+    unconfirmed_routes: Vec<RouteSpec>,
     created_unix: u64,
     ops: Arc<dyn SystemOps>,
     finished: bool,
@@ -241,6 +255,7 @@ impl SystemChanges {
             dir: dir.to_path_buf(),
             _lock: lock,
             changes: Vec::new(),
+            unconfirmed_routes: Vec::new(),
             created_unix: now_unix(),
             ops,
             finished: false,
@@ -273,9 +288,13 @@ impl SystemChanges {
                 }));
             }
         };
-        let JournalFileRead { _version, pid, _created_unix, changes } = old;
-        warn!("найден журнал незавершённого сеанса (PID {pid}, изменений: {}) — откатываю", changes.len());
-        let mut report = self.undo_changes(changes);
+        let JournalFileRead { _version, pid, _created_unix, changes, unconfirmed_routes } = old;
+        let total = changes.len() + unconfirmed_routes.len();
+        warn!("найден журнал незавершённого сеанса (PID {pid}, изменений: {total}) — откатываю");
+        let mut entries = changes;
+        entries
+            .extend(unconfirmed_routes.into_iter().map(|route| JournalChange::LegacyUnconfirmed { route }));
+        let mut report = self.undo_changes(entries);
         report.previous_pid = Some(pid);
         Ok(Some(report))
     }
@@ -384,19 +403,29 @@ impl SystemChanges {
                 self.changes.push(c);
             }
         }
+        if self.changes.is_empty() {
+            self.unconfirmed_routes.clear();
+        }
         let _ = self.save();
     }
 
     /// Откатывает всё в обратном порядке. Неудачные пункты остаются в журнале
     /// и будут повторены при следующем запуске.
     fn undo_all(&mut self) -> RecoveryReport {
-        let entries = std::mem::take(&mut self.changes).into_iter().map(JournalChange::Confirmed).collect();
+        let mut entries: Vec<JournalChange> =
+            std::mem::take(&mut self.changes).into_iter().map(JournalChange::Confirmed).collect();
+        entries.extend(
+            std::mem::take(&mut self.unconfirmed_routes)
+                .into_iter()
+                .map(|route| JournalChange::LegacyUnconfirmed { route }),
+        );
         self.undo_changes(entries)
     }
 
     fn undo_changes(&mut self, mut entries: Vec<JournalChange>) -> RecoveryReport {
         let mut report = RecoveryReport::default();
         let mut remaining = Vec::new();
+        let mut unconfirmed_routes = Vec::new();
         while let Some(entry) = entries.pop() {
             match entry {
                 JournalChange::Confirmed(c) => match undo(self.ops.as_ref(), &c) {
@@ -412,8 +441,9 @@ impl SystemChanges {
                 },
                 JournalChange::LegacyUnconfirmed { route } => {
                     // Неподтверждённое намерение из промежуточного журнала:
-                    // удалять маршрут нельзя (он может быть чужим). Сообщаем
-                    // об неоднозначности один раз и не сохраняем запись снова.
+                    // удалять маршрут нельзя (он может быть чужим). Если
+                    // другие записи не откатились и журнал остаётся, сохраняем
+                    // предупреждение, чтобы оно повторилось при следующем запуске.
                     warn!(
                         "неподтверждённое добавление маршрута {route} пропущено: \
                          удаление небезопасно, состояние неоднозначно"
@@ -422,11 +452,14 @@ impl SystemChanges {
                         "маршрут {route}: создание Bratsk не подтверждено — не удаляю \
                          (состояние неоднозначно)"
                     ));
+                    unconfirmed_routes.push(route);
                 }
             }
         }
         remaining.reverse();
+        unconfirmed_routes.reverse();
         self.changes = remaining;
+        self.unconfirmed_routes = if self.changes.is_empty() { Vec::new() } else { unconfirmed_routes };
         if let Err(e) = self.save() {
             report.failed.push(format!("запись журнала: {e}"));
         }
@@ -447,6 +480,7 @@ impl SystemChanges {
             pid: std::process::id(),
             created_unix: self.created_unix,
             changes: self.changes.clone(),
+            unconfirmed_routes: self.unconfirmed_routes.clone(),
         };
         let tmp = path.with_extension("json.tmp");
         {
