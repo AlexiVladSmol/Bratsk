@@ -78,37 +78,56 @@ pub mod private_fs {
         Ok(())
     }
 
-    #[cfg(all(unix, target_os = "linux"))]
-    fn current_uid() -> Option<u32> {
-        let status = fs::read_to_string("/proc/self/status").ok()?;
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                let mut fields = rest.split_whitespace();
-                let _real = fields.next()?;
-                let effective = fields.next()?;
-                return effective.parse().ok();
-            }
-        }
-        None
-    }
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    fn current_uid() -> Option<u32> {
-        None
+    #[cfg(unix)]
+    fn current_uid() -> u32 {
+        // SAFETY: geteuid() не имеет предусловий и не изменяет состояние процесса.
+        unsafe { libc::geteuid() }
     }
 
     #[cfg(unix)]
     fn ensure_owned(meta: &fs::Metadata, path: &Path) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
-        if let Some(uid) = current_uid() {
-            if meta.uid() != uid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("путь {} принадлежит другому пользователю (uid {})", path.display(), meta.uid()),
-                ));
-            }
+        let uid = current_uid();
+        if meta.uid() != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("путь {} принадлежит другому пользователю (uid {})", path.display(), meta.uid()),
+            ));
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn map_open_error(path: &Path, err: io::Error) -> io::Error {
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("путь {} не должен быть символической ссылкой", path.display()),
+            );
+        }
+        err
+    }
+
+    #[cfg(unix)]
+    fn open_secure(path: &Path, read: bool, write: bool, create: bool, truncate: bool) -> io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
+        options.read(read).write(write).create(create).truncate(truncate);
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.open(path).map_err(|err| map_open_error(path, err))
+    }
+
+    #[cfg(unix)]
+    fn validate_open_file(file: &File, path: &Path) -> io::Result<()> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("путь {} не является обычным файлом", path.display()),
+            ));
+        }
+        ensure_owned(&meta, path)
     }
 
     #[cfg(unix)]
@@ -246,6 +265,12 @@ pub mod private_fs {
                             format!("файл {} не должен быть символической ссылкой", path.display()),
                         ));
                     }
+                    if !meta.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("путь {} не является обычным файлом", path.display()),
+                        ));
+                    }
                     ensure_owned(&meta, path)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -281,14 +306,12 @@ pub mod private_fs {
         validate_file(path)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::os::unix::fs::PermissionsExt;
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 ensure_dir(parent)?;
             }
-            let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            options.mode(0o600);
-            let file = options.open(path)?;
+            let file = open_secure(path, false, true, true, true)?;
+            validate_open_file(&file, path)?;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
             Ok(file)
         }
@@ -305,14 +328,12 @@ pub mod private_fs {
         validate_file(path)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::os::unix::fs::PermissionsExt;
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 ensure_dir(parent)?;
             }
-            let mut options = OpenOptions::new();
-            options.create(true).truncate(false).write(true);
-            options.mode(0o600);
-            let file = options.open(path)?;
+            let file = open_secure(path, false, true, true, false)?;
+            validate_open_file(&file, path)?;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
             Ok(file)
         }
@@ -325,8 +346,21 @@ pub mod private_fs {
     }
 
     pub fn read_file(path: &Path) -> io::Result<Vec<u8>> {
-        validate_file(path)?;
-        fs::read(path)
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            validate_file(path)?;
+            let mut file = open_secure(path, true, false, false, false)?;
+            validate_open_file(&file, path)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            validate_file(path)?;
+            fs::read(path)
+        }
     }
 
     /// Ужесточает права существующего собственного файла до 0600.
@@ -340,17 +374,66 @@ pub mod private_fs {
         {
             use std::os::unix::fs::PermissionsExt;
             validate_file(path)?;
-            match fs::symlink_metadata(path) {
-                Ok(meta) if meta.is_file() => {
-                    if meta.permissions().mode() & 0o777 != 0o600 {
-                        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-                    }
-                    Ok(())
-                }
-                Ok(_) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
+            let file = match open_secure(path, false, true, false, false) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Ok(());
             }
+            ensure_owned(&meta, path)?;
+            if meta.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Синхронизирует файл с диском, открывая его без перехода по конечной
+    /// символической ссылке.
+    pub fn sync_file(path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            validate_file(path)?;
+            let file = open_secure(path, false, true, false, false)?;
+            validate_open_file(&file, path)?;
+            file.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            validate_file(path)?;
+            OpenOptions::new().write(true).open(path)?.sync_all()
+        }
+    }
+
+    /// Синхронизирует каталог с диском, открывая его без перехода по конечной
+    /// символической ссылке.
+    pub fn sync_dir(dir: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            validate_dir(dir)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dir)
+                .map_err(|e| map_open_error(dir, e))?;
+            let meta = file.metadata()?;
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("путь {} не является каталогом", dir.display()),
+                ));
+            }
+            ensure_owned(&meta, dir)?;
+            file.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(())
         }
     }
 
@@ -358,7 +441,12 @@ pub mod private_fs {
     /// Не использует общий `/tmp/bratsk` и текущий каталог.
     #[cfg(unix)]
     pub fn user_fallback_dir(kind: &str) -> Option<PathBuf> {
-        let uid = current_uid()?;
+        if let Some(runtime) = absolute_env_dir("XDG_RUNTIME_DIR") {
+            if validate_dir(&runtime).is_ok() {
+                return Some(runtime.join(format!("bratsk-{kind}")));
+            }
+        }
+        let uid = current_uid();
         let base = std::env::temp_dir();
         let base = if base.is_absolute() { base } else { PathBuf::from("/tmp") };
         Some(base.join(format!("bratsk-{uid}-{kind}")))

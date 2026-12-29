@@ -243,18 +243,9 @@ impl SettingsFs for RealFs {
 
     fn sync_file(&self, path: &Path) -> io::Result<()> {
         if path.is_dir() {
-            #[cfg(unix)]
-            {
-                bratsk_platform::private_fs::validate_dir(path)?;
-                return fs::File::open(path)?.sync_all();
-            }
-            #[cfg(not(unix))]
-            {
-                return Ok(());
-            }
+            return bratsk_platform::private_fs::sync_dir(path);
         }
-        bratsk_platform::private_fs::validate_file(path)?;
-        fs::OpenOptions::new().write(true).open(path)?.sync_all()
+        bratsk_platform::private_fs::sync_file(path)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -264,16 +255,7 @@ impl SettingsFs for RealFs {
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            bratsk_platform::private_fs::validate_dir(dir)?;
-            fs::File::open(dir)?.sync_all()
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = dir;
-            Ok(())
-        }
+        bratsk_platform::private_fs::sync_dir(dir)
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
@@ -463,15 +445,22 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
 
 fn move_to_corrupt(path: &Path) -> io::Result<()> {
     let corrupt = corrupt_backup_path(path);
-    if !path.exists() {
-        return Ok(());
+    bratsk_platform::private_fs::validate_file(&corrupt)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "не удалось сохранить копию текущего файла {}: путь не является файлом",
+                    path.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     }
-    if !path.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("не удалось сохранить копию текущего файла {}: путь не является файлом", path.display()),
-        ));
-    }
+    bratsk_platform::private_fs::validate_file(path)?;
     match fs::rename(path, &corrupt) {
         Ok(()) => {
             let _ = bratsk_platform::private_fs::tighten_file(&corrupt);
