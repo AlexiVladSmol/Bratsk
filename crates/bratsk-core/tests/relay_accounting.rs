@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bratsk_core::dialer::DirectDialer;
+use bratsk_core::dialer::{DialFuture, Dialer, DirectDialer};
 use bratsk_core::inbound::LocalProxy;
 use bratsk_core::relay::{Stats, StatsSnapshot};
 use bratsk_core::{ProxyKind, ProxyProfile, Upstream};
@@ -376,6 +376,36 @@ async fn origin_for_cancel(up: &'static [u8], down: &'static [u8]) -> (SocketAdd
         let _ = s.read_to_end(&mut tail).await;
     });
     (addr, task)
+}
+
+/// Upstream для обычного HTTP: принимает переписанный запрос и чисто отвечает.
+async fn ordinary_upstream_ok(
+    kind: UpstreamKind,
+    response: &'static [u8],
+    rest_len: usize,
+) -> (SocketAddr, oneshot::Receiver<(Vec<u8>, Vec<u8>)>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = oneshot::channel();
+    let profile_kind = kind.profile_kind();
+    let task = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut s = match profile_kind {
+            ProxyKind::Http => s,
+            ProxyKind::Socks5 => accept_mock_tunnel(s, ProxyKind::Socks5).await,
+        };
+        let head = read_head_from(&mut s).await;
+        let mut tail = vec![0u8; rest_len];
+        if rest_len != 0 {
+            s.read_exact(&mut tail).await.unwrap();
+        }
+        let _ = seen_tx.send((head, tail));
+        s.write_all(response).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut drain = Vec::new();
+        let _ = s.read_to_end(&mut drain).await;
+    });
+    (addr, seen_rx, task)
 }
 
 /// Upstream для обычного HTTP: принимает переписанный запрос, отдаёт часть
@@ -796,6 +826,70 @@ async fn cancellation_of_pending_handshake_releases_session_without_failure() {
     .await;
 }
 
+struct PanickingDialer {
+    entered: Arc<Notify>,
+}
+
+impl Dialer for PanickingDialer {
+    fn dial<'a>(&'a self, _host: &'a str, _port: u16) -> DialFuture<'a> {
+        let entered = self.entered.clone();
+        Box::pin(async move {
+            entered.notify_one();
+            panic!("синтетическая паника внутри handle");
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn panic_inside_handle_releases_active_counter() {
+    bounded(async {
+        let entered = Arc::new(Notify::new());
+        let upstream = Arc::new(
+            Upstream::new(
+                profile(ProxyKind::Http, "127.0.0.1:9".parse().unwrap()),
+                Arc::new(PanickingDialer { entered: entered.clone() }),
+            )
+            .unwrap(),
+        );
+        let proxy = LocalProxy::new(upstream);
+        let stats = proxy.stats();
+        let listener = tokio::time::timeout(STEP, TcpListener::bind("127.0.0.1:0"))
+            .await
+            .expect("bind локального прокси")
+            .unwrap();
+        let local = listener.local_addr().unwrap();
+        let token = CancellationToken::new();
+        let shutdown = token.clone();
+        let task = tokio::spawn(async move {
+            proxy.serve(listener, shutdown).await.unwrap();
+        });
+
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut c = tokio::time::timeout(STEP, TcpStream::connect(local)).await.unwrap().unwrap();
+        c.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(STEP, entered.notified()).await.expect("handle не дошёл до dialer");
+
+        // Панику в задаче Tokio изолирует; счётчик active должен уменьшиться
+        // при раскручивании стека, а не остаться завышенным навсегда.
+        wait_active(&stats, 0).await;
+        token.cancel();
+        tokio::time::timeout(STEP, task)
+            .await
+            .expect("локальный прокси не остановился за ограниченное время")
+            .expect("задача локального прокси завершилась паникой");
+        assert_eq!(
+            stats.snapshot(),
+            StatsSnapshot { active: 0, total: 1, failed: 0, bytes_up: 0, bytes_down: 0 }
+        );
+        assert!(
+            tokio::time::timeout(STEP, TcpStream::connect(local)).await.unwrap().is_err(),
+            "после отмены порт не должен принимать подключения"
+        );
+        drop(c);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn upstream_handshake_failure_is_visible_for_both_inbound_protocols() {
     bounded(async {
@@ -1054,6 +1148,95 @@ async fn tls_shutdown_error_after_complete_transfer_is_classified_separately() {
     .await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn tls_shutdown_error_on_empty_tunnel_stays_non_fatal() {
+    bounded(async {
+        let (logs, _guard) = capture();
+
+        for inbound in Inbound::all() {
+            logs.clear();
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let ca_file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(ca_file.path(), cert.cert.pem()).unwrap();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())),
+                )
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let head = read_head_from(&mut tls).await;
+                assert!(head.starts_with(b"CONNECT "));
+                tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                tls.flush().await.unwrap();
+                // Пустой туннель: прикладных байтов нет, сразу чистый close_notify.
+                tls.shutdown().await.unwrap();
+                let _ = release_rx.await;
+                // После того как прокси увидел EOF, сбрасываем TCP: завершающий
+                // shutdown записи прокси должен получить ошибку при 0 переданных байт.
+                let (tcp, _) = tls.get_mut();
+                tcp.set_zero_linger().unwrap();
+                drop(tls);
+            });
+
+            let p = ProxyProfile {
+                name: "tls-empty-shutdown-test".into(),
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: upstream.port(),
+                username: None,
+                password: None,
+                tls: true,
+                tls_server_name: Some("localhost".into()),
+                tls_ca_file: Some(PathBuf::from(ca_file.path())),
+            };
+            let mut h = start_local_profile(p).await;
+            let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let mut c = open_tunnel(h.local, target, inbound).await;
+            let mut down = Vec::new();
+            tokio::time::timeout(STEP, c.read_to_end(&mut down))
+                .await
+                .expect("чтение EOF пустого туннеля")
+                .unwrap();
+            assert!(down.is_empty(), "пустой туннель не должен передавать данные: {down:?}");
+            release_tx.send(()).unwrap();
+            tokio::time::timeout(STEP, server_task).await.unwrap().unwrap();
+            // Даём RST дойти до локального прокси до завершающего shutdown.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c.shutdown().await.unwrap();
+            wait_active(&h.stats, 0).await;
+
+            assert_exact_counts(h.stats.snapshot(), 0, 0, 0);
+            let warns = logs.warnings();
+            assert!(
+                warns.is_empty(),
+                "ошибка shutdown пустого туннеля ({inbound:?}) не должна считаться сбоем: {warns:?}"
+            );
+            assert!(
+                logs.session_events().iter().any(|e| {
+                    e.level == Level::DEBUG && e.message.contains("ошибка завершения записи после 0 Б")
+                }),
+                "ошибка завершения пустого туннеля ({inbound:?}) должна попасть в DEBUG как 0 Б"
+            );
+            drop(c);
+            h.stop().await;
+            drop(ca_file);
+        }
+    })
+    .await;
+}
+
 async fn read_tls_record(s: &mut TcpStream) -> (Vec<u8>, Vec<u8>) {
     let mut head = [0u8; 5];
     tokio::time::timeout(STEP, s.read_exact(&mut head)).await.expect("чтение заголовка TLS-записи").unwrap();
@@ -1109,6 +1292,62 @@ async fn ordinary_http_abort_keeps_delivered_bytes_and_reports_failure() {
             assert!(
                 !logs.warnings().is_empty(),
                 "обрыв обычного HTTP ({upstream_kind:?}) должен оставаться видимым"
+            );
+            drop(c);
+            h.stop().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_http_close_log_matches_bytes_up_after_request_rewrite() {
+    bounded(async {
+        const TAIL: &[u8] = b"request-tail-body";
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            logs.clear();
+            let (upstream, seen_rx, upstream_task) =
+                ordinary_upstream_ok(upstream_kind, RESPONSE, TAIL.len()).await;
+            let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+            let mut c = tokio::time::timeout(STEP, TcpStream::connect(h.local)).await.unwrap().unwrap();
+            let mut request = b"GET http://127.0.0.1/log-test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec();
+            request.extend_from_slice(TAIL);
+            c.write_all(&request).await.unwrap();
+            c.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(STEP, c.read_to_end(&mut response))
+                .await
+                .expect("чтение ответа обычного HTTP")
+                .unwrap();
+            assert_eq!(response, RESPONSE, "{upstream_kind:?}");
+            let (head, tail) =
+                tokio::time::timeout(STEP, seen_rx).await.expect("upstream не получил запрос").unwrap();
+            assert_eq!(tail, TAIL, "{upstream_kind:?}: остаток запроса изменён");
+            tokio::time::timeout(STEP, upstream_task).await.unwrap().unwrap();
+            wait_active(&h.stats, 0).await;
+
+            let expected_up = head.len() + tail.len();
+            assert_exact_counts(h.stats.snapshot(), expected_up, RESPONSE.len(), 0);
+            let warns = logs.warnings();
+            assert!(
+                warns.is_empty(),
+                "успешный обычный HTTP ({upstream_kind:?}) не должен писать WARN/ERROR: {warns:?}"
+            );
+            let closed = logs
+                .debug_closed()
+                .unwrap_or_else(|| panic!("нет DEBUG-строки о закрытии для {upstream_kind:?}"));
+            assert!(
+                closed.message.contains(&format!("↑{expected_up}")),
+                "в логе закрытия обычного HTTP ({upstream_kind:?}) нет ↑{expected_up} \
+                 (stats.bytes_up={expected_up}): {closed:?}"
+            );
+            assert!(
+                closed.message.contains(&format!("↓{}", RESPONSE.len())),
+                "в логе закрытия обычного HTTP ({upstream_kind:?}) нет ↓{}: {closed:?}",
+                RESPONSE.len()
             );
             drop(c);
             h.stop().await;
