@@ -16,6 +16,7 @@ use socket2::Socket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[cfg(target_os = "linux")]
 fn warmed_selector() -> Arc<InterfaceSelector> {
     let selector = Arc::new(InterfaceSelector::new(Arc::new(StaticTable)));
     selector.set_excluded(vec![40]);
@@ -90,6 +91,7 @@ impl RouteTable for GatedTable {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct StaticTable;
 impl RouteTable for StaticTable {
     fn snapshot(&self) -> io::Result<Vec<RouteRow>> {
