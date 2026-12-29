@@ -22,19 +22,37 @@ use crate::target::TargetAddr;
 use crate::upstream::Upstream;
 
 const MAX_HEAD: usize = 64 * 1024;
+/// Максимум полей заголовка в запросе локального клиента.
+const MAX_HEADER_FIELDS: usize = 128;
 
 pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, stats: &Stats) -> Result<()> {
     let (head, rest) = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, read_head(&mut c, MAX_HEAD))
         .await
         .map_err(|_| Error::Timeout("HTTP-запрос от клиента"))??;
 
-    let mut headers = [httparse::EMPTY_HEADER; 128];
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADER_FIELDS];
     let mut req = httparse::Request::new(&mut headers);
     match req.parse(&head) {
         Ok(httparse::Status::Complete(_)) => {}
-        _ => {
+        Ok(httparse::Status::Partial) => {
+            respond(&mut c, 400, "Bad Request", "неполный HTTP-запрос").await;
+            return Err(Error::Protocol("неполный HTTP-запрос от клиента".into()));
+        }
+        Err(httparse::Error::TooManyHeaders) => {
+            respond(
+                &mut c,
+                400,
+                "Bad Request",
+                &format!("HTTP-запрос содержит больше {MAX_HEADER_FIELDS} полей заголовка"),
+            )
+            .await;
+            return Err(Error::Protocol(format!(
+                "HTTP-запрос от клиента содержит больше {MAX_HEADER_FIELDS} полей заголовка"
+            )));
+        }
+        Err(e) => {
             respond(&mut c, 400, "Bad Request", "некорректный HTTP-запрос").await;
-            return Err(Error::Protocol("некорректный HTTP-запрос от клиента".into()));
+            return Err(Error::Protocol(format!("некорректный HTTP-запрос от клиента: {e}")));
         }
     }
     let method = req.method.unwrap_or_default().to_string();

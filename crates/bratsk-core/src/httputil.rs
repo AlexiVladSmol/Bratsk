@@ -4,6 +4,8 @@ use crate::error::{Error, Result};
 
 /// Читает HTTP-заголовок до `\r\n\r\n`.
 /// Возвращает (заголовок включая разделитель, байты, прочитанные сверх него).
+/// Лимит `limit` ограничивает только длину заголовка вместе с разделителем;
+/// байты после разделителя в лимит не входят и возвращаются отдельно.
 pub(crate) async fn read_head<S: AsyncRead + Unpin + ?Sized>(
     s: &mut S,
     limit: usize,
@@ -23,10 +25,13 @@ pub(crate) async fn read_head<S: AsyncRead + Unpin + ?Sized>(
         buf.extend_from_slice(&chunk[..n]);
         if let Some(i) = find(&buf[search_from..], b"\r\n\r\n") {
             let end = search_from + i + 4;
+            if end > limit {
+                return Err(Error::Protocol(format!("HTTP-заголовок длиннее {limit} байт")));
+            }
             let rest = buf.split_off(end);
             return Ok((buf, rest));
         }
-        if buf.len() > limit {
+        if buf.len() >= limit {
             return Err(Error::Protocol(format!("HTTP-заголовок длиннее {limit} байт")));
         }
     }
