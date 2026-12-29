@@ -36,6 +36,9 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
 async fn read_request(c: &mut TcpStream) -> Result<TargetAddr> {
     let mut h = [0u8; 2];
     c.read_exact(&mut h).await?;
+    if h[0] != 0x05 {
+        return Err(Error::Protocol(format!("SOCKS5: неверная версия приветствия {:#04x}", h[0])));
+    }
     let mut methods = vec![0u8; h[1] as usize];
     c.read_exact(&mut methods).await?;
     if !methods.contains(&0x00) {

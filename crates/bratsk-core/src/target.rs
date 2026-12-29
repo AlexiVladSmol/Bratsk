@@ -89,7 +89,9 @@ impl TargetAddr {
 }
 
 /// Допустимое доменное имя для передачи в прокси: непустое, не длиннее
-/// 255 байт, без управляющих символов и служебных разделителей authority.
+/// 255 байт, метки не длиннее 63 байт, только ASCII-символы (IDN должны быть
+/// уже в punycode), без управляющих символов и служебных разделителей
+/// authority.
 pub(crate) fn is_valid_domain(host: &str) -> bool {
     if host.is_empty() || host.len() > 255 {
         return false;
@@ -100,9 +102,10 @@ pub(crate) fn is_valid_domain(host: &str) -> bool {
     }
     host.split('.').all(|label| {
         !label.is_empty()
+            && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     })
 }
 
