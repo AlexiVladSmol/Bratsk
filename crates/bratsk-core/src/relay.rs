@@ -181,20 +181,21 @@ impl<S: AsyncWrite + Unpin + ?Sized> AsyncWrite for CountedStream<'_, S> {
 
 /// Обёртка для половины потока внутри `relay_tunnel`: отделяет ошибку
 /// завершающего shutdown от ошибки передачи.
-struct ShutdownWriter<W> {
+struct ShutdownWriter<'a, W> {
     inner: W,
     direction: Direction,
     written: u64,
+    app_written: Option<&'a AtomicU64>,
     shutdown_error_logged: bool,
 }
 
-impl<W> ShutdownWriter<W> {
-    fn new(inner: W, direction: Direction) -> Self {
-        Self { inner, direction, written: 0, shutdown_error_logged: false }
+impl<'a, W> ShutdownWriter<'a, W> {
+    fn new(inner: W, direction: Direction, app_written: Option<&'a AtomicU64>) -> Self {
+        Self { inner, direction, written: 0, app_written, shutdown_error_logged: false }
     }
 }
 
-impl<W: AsyncWrite + Unpin> AsyncWrite for ShutdownWriter<W> {
+impl<W: AsyncWrite + Unpin> AsyncWrite for ShutdownWriter<'_, W> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
         match Pin::new(&mut this.inner).poll_write(cx, buf) {
@@ -216,9 +217,10 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShutdownWriter<W> {
             Poll::Ready(Err(e)) => {
                 if !this.shutdown_error_logged {
                     this.shutdown_error_logged = true;
+                    let written = this.app_written.map_or(this.written, |c| c.load(Ordering::Relaxed));
                     tracing::debug!(
                         "ошибка завершения записи после {} Б ({}): {e}",
-                        this.written,
+                        written,
                         this.direction.label()
                     );
                 }
@@ -278,7 +280,20 @@ where
 
 /// Tunnel relay with first-ClientHello record splitting. Count application bytes,
 /// excluding the extra TLS record header. Preserve TCP half-close semantics.
+#[allow(dead_code)]
 pub(crate) async fn relay_tunnel<A, B>(client: &mut A, server: &mut B) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    relay_tunnel_inner(client, server, None).await
+}
+
+async fn relay_tunnel_inner<A, B>(
+    client: &mut A,
+    server: &mut B,
+    stats: Option<&Stats>,
+) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -286,13 +301,28 @@ where
     use tokio::io::AsyncWriteExt;
     let (mut cr, cw) = tokio::io::split(client);
     let (mut sr, sw) = tokio::io::split(server);
-    let mut cw = ShutdownWriter::new(cw, Direction::Down);
-    let mut sw = ShutdownWriter::new(sw, Direction::Up);
-    tokio::try_join!(crate::tls_split::forward(&mut cr, &mut sw), async {
-        let n = tokio::io::copy(&mut sr, &mut cw).await?;
-        cw.shutdown().await?;
-        Ok(n)
-    })
+    let up_app = AtomicU64::new(0);
+    let mut cw = ShutdownWriter::new(cw, Direction::Down, None);
+    let mut sw = ShutdownWriter::new(sw, Direction::Up, stats.map(|_| &up_app));
+    tokio::try_join!(
+        async {
+            match stats {
+                Some(stats) => {
+                    let mut report = |n: u64| {
+                        up_app.fetch_add(n, Ordering::Relaxed);
+                        stats.add_up(n);
+                    };
+                    crate::tls_split::forward_with_report(&mut cr, &mut sw, &mut report).await
+                }
+                None => crate::tls_split::forward(&mut cr, &mut sw).await,
+            }
+        },
+        async {
+            let n = tokio::io::copy(&mut sr, &mut cw).await?;
+            cw.shutdown().await?;
+            Ok(n)
+        }
+    )
 }
 
 /// Пересылка туннеля с немедленным учётом записанных байт в обоих
@@ -307,6 +337,5 @@ where
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     let mut client = CountedStream::new(client, stats, Direction::Down);
-    let mut server = CountedStream::new(server, stats, Direction::Up);
-    relay_tunnel(&mut client, &mut server).await
+    relay_tunnel_inner(&mut client, server, Some(stats)).await
 }

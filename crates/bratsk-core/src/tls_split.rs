@@ -1,11 +1,14 @@
 //! Reframe the first ClientHello without decrypting TLS or changing its handshake.
 //! Inspired by the TLS-record splitting in the user's squid-client reference.
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_RECORD: usize = 16 * 1024;
+const RECORD_HEADER_LEN: u64 = 5;
 
 /// Only inspect client -> server data. The reverse direction runs concurrently,
 /// so server-first protocols (SSH/SMTP) do not wait for this inspection.
@@ -14,6 +17,23 @@ where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
+    let mut report = |_| {};
+    forward_with_report(reader, writer, &mut report).await
+}
+
+/// Same as [`forward`], but reports application bytes after every successful
+/// write. The synthetic header of the second TLS record is not reported.
+pub(crate) async fn forward_with_report<R, W, F>(
+    reader: &mut R,
+    writer: &mut W,
+    report: &mut F,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+    F: FnMut(u64),
+{
+    let mut accounted = AccountingWriter { inner: writer, report, skip: 0 };
     let mut prefix = Vec::with_capacity(MAX_RECORD + 5);
     let mut first = [0; 1];
     if reader.read(&mut first).await? != 0 {
@@ -34,17 +54,82 @@ where
         .unwrap_or(Ok(()))?;
     }
     if let Some((first, second)) = split(&prefix) {
-        writer.write_all(&first).await?;
-        writer.flush().await?;
-        writer.write_all(&second).await?;
-        writer.flush().await?;
+        accounted.write_all(&first).await?;
+        accounted.flush().await?;
+        accounted.skip = RECORD_HEADER_LEN;
+        accounted.write_all(&second).await?;
+        accounted.flush().await?;
         tracing::debug!("TLS ClientHello: отправлен двумя записями");
     } else {
-        writer.write_all(&prefix).await?;
+        accounted.write_all(&prefix).await?;
     }
-    let count = prefix.len() as u64 + tokio::io::copy(reader, writer).await?;
-    writer.shutdown().await?;
+    let count = prefix.len() as u64 + tokio::io::copy(reader, &mut accounted).await?;
+    accounted.shutdown().await?;
     Ok(count)
+}
+
+/// Passes writes through unchanged and reports only application bytes.
+/// A prefix can be skipped across any number of partial writes.
+struct AccountingWriter<'a, 'b, W: ?Sized, F> {
+    inner: &'a mut W,
+    report: &'b mut F,
+    skip: u64,
+}
+
+impl<W: ?Sized, F: FnMut(u64)> AccountingWriter<'_, '_, W, F> {
+    fn on_written(&mut self, n: usize) {
+        let n = n as u64;
+        let skipped = self.skip.min(n);
+        self.skip -= skipped;
+        let application = n - skipped;
+        if application != 0 {
+            (self.report)(application);
+        }
+    }
+}
+
+impl<W, F> AsyncWrite for AccountingWriter<'_, '_, W, F>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+    F: FnMut(u64),
+{
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        match Pin::new(&mut *this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                this.on_written(n);
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.as_mut().get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.as_mut().get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        match Pin::new(&mut *this.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(n)) => {
+                this.on_written(n);
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
 }
 
 async fn fill<R: AsyncRead + Unpin + ?Sized>(r: &mut R, buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
