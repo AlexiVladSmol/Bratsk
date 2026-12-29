@@ -205,15 +205,13 @@ async fn read_head_bytes<S: AsyncReadExt + Unpin>(s: &mut S) -> std::io::Result<
     }
 }
 
-/// Windows может вернуть ConnectionAborted/ConnectionReset, если прокси
-/// закрыл соединение, пока в сокете ещё оставались байты отклонённого запроса.
-fn is_expected_connection_close(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::BrokenPipe
-    )
+fn assert_explicit_header_rejection(resp: &[u8], ctx: &str) {
+    let text = String::from_utf8_lossy(resp);
+    assert!(
+        text.starts_with("HTTP/1.1 431 ") || text.starts_with("HTTP/1.1 400 "),
+        "{ctx}: ожидался явный ответ 431 Request Header Fields Too Large или 400 Bad Request, \
+         получено {text:?}"
+    );
 }
 
 struct LocalHarness {
@@ -398,35 +396,41 @@ async fn inbound_head_length_boundary_preserves_rest() {
             drop(c);
         }
 
-        // Выше предела на байт: явный отказ до обращения к upstream, не 200.
-        // Прокси может закрыть соединение сразу после первых 64 КиБ, поэтому
-        // запись хвоста и чтение ответа вправе завершиться обрывом соединения.
+        // Выше предела на байт: явный HTTP-отказ (431 или 400) до обращения
+        // к upstream. Шлём заголовок двумя частями: первая меньше лимита,
+        // а разделитель во второй переводит заголовок за предел. Все байты
+        // прочитаны до ответа, поэтому сокет закрывается без RST.
         let too_long = INBOUND_HEAD_LIMIT + 1;
         let head = inbound_connect_head(echo, too_long);
-        let chunks = split_head_chunks(&head, 1, &payload);
+        let split = INBOUND_HEAD_LIMIT - 10;
         let mut c = TcpStream::connect(local.addr).await.unwrap();
-        for (i, chunk) in chunks.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(SPLIT_DELAY).await;
-            }
-            if let Err(e) = c.write_all(chunk).await {
-                assert!(
-                    is_expected_connection_close(&e),
-                    "запись запроса выше лимита: неожиданная ошибка {e}"
-                );
-                break;
-            }
-        }
-        match read_head_bytes(&mut c).await {
-            Ok(Some(resp)) => {
-                let text = String::from_utf8_lossy(&resp);
-                assert!(!text.starts_with("HTTP/1.1 200"), "заголовок {too_long} байт принят: {text:?}");
-            }
-            Ok(None) => {}
-            Err(e) if is_expected_connection_close(&e) => {}
-            Err(e) => panic!("чтение ответа на заголовок {too_long} байт: {e}"),
-        }
+        c.write_all(&head[..split]).await.unwrap();
+        tokio::time::sleep(SPLIT_DELAY).await;
+        c.write_all(&head[split..]).await.unwrap();
+        let resp = read_head_bytes(&mut c)
+            .await
+            .expect("чтение ответа на заголовок выше лимита")
+            .expect("локальный прокси закрыл соединение без HTTP-ответа");
+        assert_explicit_header_rejection(&resp, &format!("заголовок {too_long} байт"));
         assert_eq!(seen.lock().unwrap().len(), accepted, "запрос выше лимита длины дошёл до upstream");
+        drop(c);
+
+        // Ровно лимит байт без завершающего CRLFCRLF: разделитель уже не
+        // помещается в лимит, поэтому тоже нужен явный отказ.
+        let mut unterminated = inbound_connect_head(echo, INBOUND_HEAD_LIMIT + 1);
+        unterminated.truncate(INBOUND_HEAD_LIMIT);
+        let mut c = TcpStream::connect(local.addr).await.unwrap();
+        c.write_all(&unterminated).await.unwrap();
+        let resp = read_head_bytes(&mut c)
+            .await
+            .expect("чтение ответа на заголовок ровно на лимите")
+            .expect("локальный прокси закрыл соединение без HTTP-ответа");
+        assert_explicit_header_rejection(&resp, "заголовок ровно на лимите без разделителя");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            accepted,
+            "заголовок без разделителя ровно на лимите дошёл до upstream"
+        );
         drop(c);
         local.stop().await;
     })
