@@ -103,7 +103,8 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
     write_all_up(&mut server, &rest, stats).await?;
     info!("{peer} → {target} [{method} http] через «{}»", up.profile().name);
     let (u, d) = relay_with_stats(&mut c, &mut server, stats).await?;
-    log_closed(peer, &target, u, d);
+    let up_bytes = u + out.len() as u64 + rest.len() as u64;
+    log_closed(peer, &target, up_bytes, d);
     Ok(())
 }
 
