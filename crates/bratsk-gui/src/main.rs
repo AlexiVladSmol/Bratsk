@@ -152,15 +152,26 @@ fn main() -> eframe::Result {
 
 #[cfg(unix)]
 async fn watch_shutdown_signals(engine: Arc<Engine>, shutdown: Arc<app::ShutdownController>) {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut sigint = match signal(SignalKind::interrupt()) {
+    watch_shutdown_signals_with(engine, shutdown, tokio::signal::unix::signal).await
+}
+
+#[cfg(unix)]
+async fn watch_shutdown_signals_with<F>(
+    engine: Arc<Engine>,
+    shutdown: Arc<app::ShutdownController>,
+    mut register: F,
+) where
+    F: FnMut(tokio::signal::unix::SignalKind) -> std::io::Result<tokio::signal::unix::Signal>,
+{
+    use tokio::signal::unix::SignalKind;
+    let mut sigint = match register(SignalKind::interrupt()) {
         Ok(s) => Some(s),
         Err(e) => {
             warn!("не удалось установить обработчик SIGINT: {e}");
             None
         }
     };
-    let mut sigterm = match signal(SignalKind::terminate()) {
+    let mut sigterm = match register(SignalKind::terminate()) {
         Ok(s) => Some(s),
         Err(e) => {
             warn!("не удалось установить обработчик SIGTERM: {e}");
