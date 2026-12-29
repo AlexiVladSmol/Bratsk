@@ -1517,12 +1517,8 @@ mod tests {
         dead_rt.shutdown_timeout(Duration::from_millis(50));
         thread::sleep(Duration::from_millis(20));
 
-        struct NoopWake;
-        impl std::task::Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
-        let waker = std::task::Waker::from(Arc::new(NoopWake));
-        let mut task_context = std::task::Context::from_waker(&waker);
+        let waker = std::task::Waker::noop();
+        let mut task_context = std::task::Context::from_waker(waker);
 
         let _entered = handle.enter();
         let mut watcher = Box::pin(watch_shutdown_signals(engine.clone(), shutdown.clone()));
