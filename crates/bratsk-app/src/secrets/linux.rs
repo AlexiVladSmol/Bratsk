@@ -258,3 +258,126 @@ impl SecretStore for SecretServiceStore {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SecretStore;
+    use std::thread;
+
+    #[allow(dead_code)]
+    mod secret_service_bus {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/secret_service_bus.rs"));
+    }
+
+    use secret_service_bus::{require_tool, HelloMonitor, IsolatedBus};
+
+    const REQUIRED_TOOLS: [&str; 5] =
+        ["dbus-daemon", "dbus-monitor", "gdbus", "gnome-keyring-daemon", "timeout"];
+
+    #[test]
+    fn ttl_and_invalidation_are_configured_without_touching_bus() {
+        let store = SecretServiceStore::with_connection_ttl(Duration::from_millis(1));
+        assert_eq!(store.connections_opened(), 0);
+        store.invalidate_connection();
+        assert!(store.close_connection().is_ok(), "закрытие без соединения — безопасный no-op");
+        assert_eq!(store.connections_opened(), 0);
+        assert!(<SecretServiceStore as Default>::default().persistent());
+    }
+
+    #[test]
+    #[ignore = "requires dbus-daemon, dbus-monitor, gdbus and gnome-keyring-daemon"]
+    fn connection_lifecycle_honors_ttl_reconnects_and_preserves_data() {
+        for tool in REQUIRED_TOOLS {
+            require_tool(tool);
+        }
+        let work = tempfile::tempdir().unwrap();
+        let bus = IsolatedBus::start(work.path().to_path_buf());
+
+        let key = "Bratsk/private-p17-lifecycle";
+        let other = "Bratsk/private-p17-other";
+        let secret_a = "synthetic-private-p17-a";
+        let secret_b = "synthetic-private-p17-b";
+        let secret_c = "synthetic-private-p17-c";
+        let other_secret = "synthetic-private-p17-other";
+
+        // Подготовка отдельным экземпляром не должна смешиваться со счётчиком
+        // проверяемого соединения.
+        let prep = <SecretServiceStore as Default>::default();
+        prep.delete(key).unwrap();
+        prep.delete(other).unwrap();
+        drop(prep);
+
+        // Длинный TTL: проверяем переиспользование, явный разрыв и сброс кэша.
+        let store = SecretServiceStore::with_connection_ttl(Duration::from_secs(30));
+        assert_eq!(store.connections_opened(), 0, "до первой операции соединения нет");
+
+        let monitor = HelloMonitor::start();
+        let before = monitor.count();
+        store.set(key, secret_a).unwrap();
+        assert_eq!(store.get(key).unwrap().as_deref(), Some(secret_a));
+        store.set(key, secret_b).unwrap();
+        assert_eq!(store.get(key).unwrap().as_deref(), Some(secret_b));
+        assert_eq!(store.connections_opened(), 1, "операции в пределах TTL делят одно соединение");
+        let after = monitor.finish();
+        assert_eq!(after.saturating_sub(before), 1, "новое D-Bus-соединение должно быть одно");
+
+        // Явный разрыв: закэшированное соединение закрыто, следующая операция
+        // обязана переподключиться и вернуть те же данные без потерь.
+        store.close_connection().unwrap();
+        let monitor = HelloMonitor::start();
+        let before = monitor.count();
+        assert_eq!(
+            store.get(key).unwrap().as_deref(),
+            Some(secret_b),
+            "после разрыва соединения пароль должен читаться"
+        );
+        store.set(other, other_secret).unwrap();
+        store.set(key, secret_c).unwrap();
+        assert_eq!(store.get(key).unwrap().as_deref(), Some(secret_c));
+        assert_eq!(store.get(other).unwrap().as_deref(), Some(other_secret));
+        assert_eq!(store.connections_opened(), 2, "после разрыва открыто ровно одно новое соединение");
+        let after = monitor.finish();
+        assert_eq!(after.saturating_sub(before), 1, "после переподключения соединение снова одно");
+
+        // Ручная инвалидация кэша: следующая операция открывает соединение
+        // заново, данные и второй ключ не затрагиваются.
+        store.invalidate_connection();
+        assert_eq!(store.get(key).unwrap().as_deref(), Some(secret_c));
+        assert_eq!(store.get(other).unwrap().as_deref(), Some(other_secret));
+        assert_eq!(store.connections_opened(), 3, "после инвалидации соединение открыто заново");
+        assert_eq!(store.get(key).unwrap().as_deref(), Some(secret_c));
+        assert_eq!(store.connections_opened(), 3, "повторное чтение переиспользует соединение");
+
+        // Удаление затрагивает только указанный ключ и не плодит соединения.
+        store.delete(key).unwrap();
+        assert_eq!(store.get(key).unwrap(), None);
+        assert_eq!(store.get(other).unwrap().as_deref(), Some(other_secret));
+        store.delete(other).unwrap();
+        assert_eq!(store.connections_opened(), 3);
+
+        // Короткий TTL: простой не открывает соединений, а истёкший срок
+        // приводит к одному новому соединению при следующей операции.
+        let ttl_store = SecretServiceStore::with_connection_ttl(Duration::from_millis(500));
+        let ttl_key = "Bratsk/private-p17-ttl";
+        ttl_store.delete(ttl_key).unwrap();
+        assert_eq!(ttl_store.connections_opened(), 1, "первая операция открыла соединение");
+        ttl_store.set(ttl_key, secret_a).unwrap();
+        assert_eq!(ttl_store.get(ttl_key).unwrap().as_deref(), Some(secret_a));
+        assert_eq!(ttl_store.connections_opened(), 1, "операции до истечения TTL используют одно соединение");
+
+        thread::sleep(Duration::from_millis(700));
+        assert_eq!(ttl_store.connections_opened(), 1, "простой сам по себе не открывает соединений");
+        assert_eq!(
+            ttl_store.get(ttl_key).unwrap().as_deref(),
+            Some(secret_a),
+            "после истечения TTL данные должны читаться через новое соединение"
+        );
+        assert_eq!(ttl_store.connections_opened(), 2, "истёкшее соединение заменено ровно одним новым");
+        assert_eq!(ttl_store.get(ttl_key).unwrap().as_deref(), Some(secret_a));
+        assert_eq!(ttl_store.connections_opened(), 2, "новое соединение переиспользуется повторно");
+
+        ttl_store.delete(ttl_key).unwrap();
+        drop(bus);
+    }
+}

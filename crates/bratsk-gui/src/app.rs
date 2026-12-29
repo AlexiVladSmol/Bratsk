@@ -3334,3 +3334,642 @@ mod external_access_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod p1_6_tests {
+    //! P1.6 (#17): ввод дополнительных полей, фоновое сохранение, ошибки и
+    //! ограниченный flush при выходе. Только синтетические пароли и подменное
+    //! хранилище; реальные настройки и Secret Service не затрагиваются.
+
+    use super::test_support::{make_engine, runtime, FakeOps, Gate, TempDir};
+    use super::*;
+    use bratsk_core::ProxyProfile;
+    use bratsk_platform::SystemProxyState;
+    use std::io;
+    use tracing_subscriber::prelude::*;
+
+    const OFFICE_OLD: &str = "synthetic-p17-office-old";
+    const OFFICE_NEW: &str = "synthetic-p17-office-new";
+    const OFFICE_LATEST: &str = "synthetic-p17-office-latest";
+    const HOME_SECRET: &str = "synthetic-p17-home-secret";
+    const PANEL_SECRET: &str = "synthetic-p17-panel-secret";
+
+    fn profile(name: &str, password: Option<&str>) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Http,
+            host: "10.0.0.5".into(),
+            port: 3128,
+            username: Some("ivan".into()),
+            password: password.map(Into::into),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct SpyState {
+        map: HashMap<String, String>,
+        fail_set: bool,
+        set_gate: Option<Arc<Gate>>,
+        gets: Vec<String>,
+        sets: Vec<(String, String)>,
+        deletes: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct SpyStore {
+        state: Mutex<SpyState>,
+    }
+
+    impl SpyStore {
+        fn lock(&self) -> std::sync::MutexGuard<'_, SpyState> {
+            self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn value(&self, key: &str) -> Option<String> {
+            self.lock().map.get(key).cloned()
+        }
+
+        fn clear_log(&self) {
+            let mut state = self.lock();
+            state.gets.clear();
+            state.sets.clear();
+            state.deletes.clear();
+        }
+
+        fn log(&self) -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
+            let state = self.lock();
+            (state.gets.clone(), state.sets.clone(), state.deletes.clone())
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.lock().fail_set = fail;
+        }
+
+        fn block_set(&self, gate: Arc<Gate>) {
+            self.lock().set_gate = Some(gate);
+        }
+    }
+
+    impl SecretStore for SpyStore {
+        fn get(&self, key: &str) -> io::Result<Option<String>> {
+            let mut state = self.lock();
+            state.gets.push(key.to_string());
+            Ok(state.map.get(key).cloned())
+        }
+
+        fn set(&self, key: &str, secret: &str) -> io::Result<()> {
+            let gate = {
+                let mut state = self.lock();
+                state.sets.push((key.to_string(), secret.to_string()));
+                if state.fail_set {
+                    return Err(io::Error::other(format!(
+                        "синтетический отказ хранилища для секрета {secret}"
+                    )));
+                }
+                state.set_gate.take()
+            };
+            if let Some(gate) = gate {
+                gate.enter();
+            }
+            self.lock().map.insert(key.to_string(), secret.to_string());
+            Ok(())
+        }
+
+        fn delete(&self, key: &str) -> io::Result<()> {
+            let mut state = self.lock();
+            state.deletes.push(key.to_string());
+            state.map.remove(key);
+            Ok(())
+        }
+
+        fn persistent(&self) -> bool {
+            true
+        }
+    }
+
+    fn seed_settings(dir: &std::path::Path, spy: &Arc<SpyStore>) -> Settings {
+        let path = dir.join("settings.toml");
+        let settings = Settings {
+            listen: "127.0.0.1:18080".parse().unwrap(),
+            bypass: "seed-bypass".into(),
+            check_target: "seed-target:443".into(),
+            mode: Mode::LocalOnly,
+            profiles: vec![
+                profile("office", Some(OFFICE_OLD)),
+                profile("home", Some(HOME_SECRET)),
+                profile("panel", Some(PANEL_SECRET)),
+            ],
+            active_profile: Some("office".into()),
+            ..Settings::default()
+        };
+        settings.save(&path, spy.as_ref(), &[]).unwrap();
+        spy.clear_log();
+        let loaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert!(loaded.file_load_error.is_none(), "{:?}", loaded.file_load_error);
+        assert!(loaded.secret_load_errors.is_empty(), "{:?}", loaded.secret_load_errors);
+        spy.clear_log();
+        loaded
+    }
+
+    fn build_app(
+        rt: &tokio::runtime::Runtime,
+        dir: &std::path::Path,
+        settings: Settings,
+        secrets: Arc<dyn SecretStore>,
+    ) -> BratskApp {
+        let ops = FakeOps::new(SystemProxyState::default());
+        let engine = make_engine(rt, dir, ops);
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n))
+            .or(if settings.profiles.is_empty() { None } else { Some(0) });
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.join("settings.toml"),
+            secrets,
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn render_advanced(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.advanced_section(ui));
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    fn click_at(app: &mut BratskApp, ctx: &egui::Context, pos: egui::Pos2) {
+        let _ = render_advanced(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_advanced(app, ctx, vec![pointer(true)]);
+        let _ = render_advanced(app, ctx, vec![pointer(false)]);
+    }
+
+    fn press_key(app: &mut BratskApp, ctx: &egui::Context, key: egui::Key) {
+        for pressed in [true, false] {
+            let _ = render_advanced(
+                app,
+                ctx,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    fn open_advanced(app: &mut BratskApp, ctx: &egui::Context) {
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let shapes = render_advanced(app, ctx, Vec::new());
+        let header = find_text_rect(&shapes, "Дополнительно")
+            .expect("заголовок «Дополнительно» должен быть нарисован")
+            .center();
+        click_at(app, ctx, header);
+        for _ in 0..5 {
+            let shapes = render_advanced(app, ctx, Vec::new());
+            if find_text_rect(&shapes, "seed-bypass").is_some() {
+                return;
+            }
+        }
+        panic!("после раскрытия «Дополнительно» поля ввода не появились");
+    }
+
+    fn field_positions(ctx: &egui::Context, app: &mut BratskApp) -> (egui::Pos2, egui::Pos2, egui::Pos2) {
+        let shapes = render_advanced(app, ctx, Vec::new());
+        let bypass =
+            find_text_rect(&shapes, "seed-bypass").expect("поле bypass должно быть видно").right_center();
+        let target = find_text_rect(&shapes, "seed-target:443")
+            .expect("поле check_target должно быть видно")
+            .right_center();
+        let listen =
+            find_text_rect(&shapes, "127.0.0.1:18080").expect("поле listen должно быть видно").right_center();
+        (bypass, target, listen)
+    }
+
+    fn assert_no_store_ops(spy: &Arc<SpyStore>, context: &str) {
+        let (gets, sets, deletes) = spy.log();
+        assert!(gets.is_empty(), "{context}: лишние чтения секретов: {gets:?}");
+        assert!(sets.is_empty(), "{context}: лишние записи секретов: {sets:?}");
+        assert!(deletes.is_empty(), "{context}: лишние удаления секретов: {deletes:?}");
+    }
+
+    fn assert_no_secret_in_text(text: &str, place: &str) {
+        for secret in [OFFICE_OLD, OFFICE_NEW, OFFICE_LATEST, HOME_SECRET, PANEL_SECRET] {
+            assert!(!text.contains(secret), "секрет в {place}: {text}");
+        }
+    }
+
+    fn wait_saver_idle(app: &BratskApp, context: &str) {
+        let saver = app.existing_saver().expect("фоновое сохранение должно быть создано");
+        assert!(saver.wait_idle(Duration::from_secs(5)), "{context}: очередь сохранения не опустела");
+    }
+
+    #[test]
+    fn advanced_input_does_not_save_per_keystroke_and_flushes_on_confirm_and_exit() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-input");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let initial_file = std::fs::read(&path).unwrap();
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        let ctx = egui::Context::default();
+        open_advanced(&mut app, &ctx);
+        let (bypass_pos, target_pos, listen_pos) = field_positions(&ctx, &mut app);
+
+        // Ввод в bypass: каждый символ меняет память формы, но не файл и не хранилище.
+        click_at(&mut app, &ctx, bypass_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let mut expected_bypass = "seed-bypass".to_string();
+        for ch in "X;Y".chars() {
+            let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text(ch.to_string())]);
+            expected_bypass.push(ch);
+            assert_eq!(app.settings.bypass, expected_bypass);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                initial_file,
+                "ввод в bypass не должен писать файл на каждый символ"
+            );
+            assert_no_store_ops(&spy, "ввод bypass");
+        }
+
+        // Enter подтверждает поле: сохраняется последнее значение, секреты не трогаются.
+        press_key(&mut app, &ctx, egui::Key::Enter);
+        wait_saver_idle(&app, "подтверждение bypass");
+        app.poll();
+        let after_bypass = std::fs::read(&path).unwrap();
+        assert_ne!(after_bypass, initial_file);
+        assert!(String::from_utf8_lossy(&after_bypass).contains(&expected_bypass));
+        assert_no_store_ops(&spy, "подтверждение bypass");
+
+        // Ввод в check_target не пишет файл до потери фокуса.
+        click_at(&mut app, &ctx, target_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let mut expected_target = "seed-target:443".to_string();
+        for ch in "A:B".chars() {
+            let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text(ch.to_string())]);
+            expected_target.push(ch);
+            assert_eq!(app.settings.check_target, expected_target);
+            assert_eq!(std::fs::read(&path).unwrap(), after_bypass, "ввод в check_target не пишет файл");
+            assert_no_store_ops(&spy, "ввод check_target");
+        }
+
+        // Переход на listen подтверждает check_target: одна запись на подтверждение.
+        click_at(&mut app, &ctx, listen_pos);
+        wait_saver_idle(&app, "подтверждение check_target");
+        app.poll();
+        let after_target = std::fs::read(&path).unwrap();
+        assert_ne!(after_target, after_bypass);
+        let target_text = String::from_utf8_lossy(&after_target).to_string();
+        assert!(target_text.contains(&expected_target));
+        assert_no_store_ops(&spy, "подтверждение check_target");
+
+        // Некорректное промежуточное значение listen не затирает последнее
+        // корректное значение и не пишет файл.
+        press_key(&mut app, &ctx, egui::Key::End);
+        let valid_prefixes = ["127.0.0.1:1808", "127.0.0.1:180", "127.0.0.1:18", "127.0.0.1:1"];
+        for expected in valid_prefixes {
+            press_key(&mut app, &ctx, egui::Key::Backspace);
+            assert_eq!(app.settings.listen, expected.parse::<SocketAddr>().unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), after_target, "ввод listen не пишет файл");
+            assert_no_store_ops(&spy, "ввод listen");
+        }
+        press_key(&mut app, &ctx, egui::Key::Backspace);
+        assert_eq!(
+            app.settings.listen,
+            "127.0.0.1:1".parse::<SocketAddr>().unwrap(),
+            "некорректный промежуточный адрес не должен затирать последнее корректное значение"
+        );
+        for ch in "8090".chars() {
+            let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text(ch.to_string())]);
+            assert_eq!(std::fs::read(&path).unwrap(), after_target, "ввод listen не пишет файл");
+            assert_no_store_ops(&spy, "ввод listen");
+        }
+        let expected_listen = "127.0.0.1:8090".parse::<SocketAddr>().unwrap();
+        assert_eq!(app.settings.listen, expected_listen);
+
+        // Явное подтверждение кнопкой сохраняет последнее корректное значение listen.
+        let shapes = render_advanced(&mut app, &ctx, Vec::new());
+        let save_button = find_text_rect(&shapes, "Сохранить настройки")
+            .expect("кнопка подтверждения дополнительных настроек должна быть видна")
+            .center();
+        click_at(&mut app, &ctx, save_button);
+        wait_saver_idle(&app, "подтверждение listen");
+        app.poll();
+        let after_save = std::fs::read(&path).unwrap();
+        assert_ne!(after_save, after_target);
+        let saved_text = String::from_utf8_lossy(&after_save).to_string();
+        assert!(saved_text.contains("127.0.0.1:8090"));
+        assert_no_secret_in_text(&saved_text, "файл настроек после подтверждения");
+        assert_no_store_ops(&spy, "подтверждение listen");
+
+        // Неподтверждённый ввод при выходе сохраняется ограниченным flush.
+        click_at(&mut app, &ctx, bypass_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        for ch in ";exit".chars() {
+            let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text(ch.to_string())]);
+            assert_eq!(std::fs::read(&path).unwrap(), after_save, "ввод перед выходом не пишет файл");
+        }
+        let expected_exit_bypass = format!("{expected_bypass};exit");
+        assert_eq!(app.settings.bypass, expected_exit_bypass);
+        let started = Instant::now();
+        eframe::App::on_exit(&mut app, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "flush при выходе без блокировки должен завершиться быстро: {:?}",
+            started.elapsed()
+        );
+        wait_saver_idle(&app, "выход");
+        app.poll();
+        assert!(app.notice.as_ref().is_none_or(|(_, is_error, _)| !is_error), "{:?}", app.notice);
+        assert_no_store_ops(&spy, "выход");
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(final_text.contains(&expected_exit_bypass));
+        assert!(final_text.contains(&expected_target));
+        assert!(final_text.contains("127.0.0.1:8090"));
+        assert_no_secret_in_text(&final_text, "файл настроек после выхода");
+
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.bypass, expected_exit_bypass);
+        assert_eq!(reloaded.check_target, expected_target);
+        assert_eq!(reloaded.listen, expected_listen);
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_OLD));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+
+    #[test]
+    fn blocked_store_does_not_block_ui_and_coalesces_to_latest_without_touching_other_secrets() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-blocked");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let initial_file = std::fs::read(&path).unwrap();
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        let gate = Gate::new();
+        spy.block_set(gate.clone());
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        let started = Instant::now();
+        app.commit_form();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "подтверждение формы не должно ждать хранилище: {:?}",
+            started.elapsed()
+        );
+        assert!(gate.wait_reached(Duration::from_secs(5)), "фоновая запись должна начаться");
+        assert_eq!(std::fs::read(&path).unwrap(), initial_file, "до завершения записи файл не меняется");
+
+        // Пока фоновая запись заблокирована, интерфейс рисуется и принимает ввод.
+        let ctx = egui::Context::default();
+        open_advanced(&mut app, &ctx);
+        let (bypass_pos, _, _) = field_positions(&ctx, &mut app);
+        click_at(&mut app, &ctx, bypass_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let frame_started = Instant::now();
+        let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text("Z".into())]);
+        assert!(
+            frame_started.elapsed() < Duration::from_millis(500),
+            "кадр с вводом не должен ждать заблокированное хранилище: {:?}",
+            frame_started.elapsed()
+        );
+        assert_eq!(app.settings.bypass, "seed-bypassZ");
+        assert_eq!(std::fs::read(&path).unwrap(), initial_file, "ввод не пишет файл до подтверждения");
+
+        // Много подтверждений подряд заменяют один ожидающий снимок; побеждает последний.
+        let loop_started = Instant::now();
+        let mut latest = String::new();
+        for i in 0..20 {
+            latest = format!("synthetic-p17-latest-{i:02}");
+            app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+            app.form.as_mut().unwrap().password = latest.clone();
+            let enqueue_started = Instant::now();
+            app.commit_form();
+            assert!(
+                enqueue_started.elapsed() < Duration::from_millis(200),
+                "подтверждение {i} не должно ждать хранилище: {:?}",
+                enqueue_started.elapsed()
+            );
+        }
+        assert!(
+            loop_started.elapsed() < Duration::from_secs(2),
+            "серия подтверждений при заблокированном хранилище не должна растягиваться: {:?}",
+            loop_started.elapsed()
+        );
+        assert!(app.existing_saver().is_some(), "фоновое сохранение должно быть создано");
+
+        gate.release();
+        wait_saver_idle(&app, "разблокированное сохранение");
+        app.poll();
+
+        let (gets, sets, deletes) = spy.log();
+        assert_eq!(
+            gets,
+            vec!["Bratsk/office".to_string(), "Bratsk/office".to_string()],
+            "должен читаться только изменённый профиль: {gets:?}"
+        );
+        assert_eq!(
+            sets,
+            vec![
+                ("Bratsk/office".to_string(), OFFICE_NEW.to_string()),
+                ("Bratsk/office".to_string(), latest.clone()),
+            ],
+            "подтверждения должны свернуться в первую и последнюю запись: {sets:?}"
+        );
+        assert!(deletes.is_empty(), "удалений быть не должно: {deletes:?}");
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(latest.as_str()));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(HOME_SECRET));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(PANEL_SECRET));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("seed-bypassZ"), "последний снимок должен включать ввод: {text}");
+        assert_no_secret_in_text(&text, "файл настроек после фоновой записи");
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.bypass, "seed-bypassZ");
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(latest.as_str()));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+
+    #[test]
+    fn save_error_is_visible_secret_hidden_and_retry_writes_latest() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-error");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let initial_file = std::fs::read(&path).unwrap();
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        spy.set_fail(true);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        app.commit_form();
+        wait_saver_idle(&app, "ошибочная запись");
+
+        let buffer = LogBuffer::new(64);
+        let subscriber = tracing_subscriber::registry().with(buffer.layer());
+        tracing::subscriber::with_default(subscriber, || app.poll());
+        let logs = buffer.since(0);
+
+        let (message, is_error, _) = app.notice.clone().expect("ошибка сохранения должна быть видна");
+        assert!(is_error, "ошибка должна помечаться как ошибка: {message}");
+        assert!(message.contains("Не удалось сохранить настройки"), "{message}");
+        assert_no_secret_in_text(&message, "уведомление об ошибке");
+        assert!(message.contains("[скрыто]"), "значение секрета должно быть скрыто: {message}");
+        for line in &logs {
+            assert_no_secret_in_text(&line.message, "журнал ошибки");
+        }
+        assert!(logs.iter().any(|line| line.level == Level::ERROR), "ошибка должна попасть в журнал");
+
+        assert_eq!(std::fs::read(&path).unwrap(), initial_file, "ошибочная запись не меняет файл");
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(OFFICE_OLD));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(HOME_SECRET));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(PANEL_SECRET));
+        assert!(
+            !app.form.as_ref().expect("форма профиля заполнена").show_password,
+            "после ошибки пароль в форме должен оставаться скрытым"
+        );
+        let (gets, sets, deletes) = spy.log();
+        assert_eq!(sets, vec![("Bratsk/office".to_string(), OFFICE_NEW.to_string())]);
+        assert!(gets.iter().all(|key| key == "Bratsk/office"), "{gets:?}");
+        assert!(deletes.is_empty(), "{deletes:?}");
+
+        // После устранения отказа повторное подтверждение сохраняет последнее значение.
+        spy.set_fail(false);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_LATEST.into();
+        app.commit_form();
+        wait_saver_idle(&app, "повторная запись");
+        app.poll();
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(OFFICE_LATEST));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(HOME_SECRET));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(PANEL_SECRET));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_no_secret_in_text(&text, "файл настроек после повтора");
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_LATEST));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+
+    #[test]
+    fn exit_flush_is_bounded_when_store_blocks_and_saves_pending_latest_after_release() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-exit-timeout");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        let gate = Gate::new();
+        spy.block_set(gate.clone());
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        app.commit_form();
+        assert!(gate.wait_reached(Duration::from_secs(5)), "фоновая запись должна начаться");
+
+        // Неподтверждённое изменение в памяти должно попасть в flush при выходе.
+        app.settings.bypass = "exit-latest-bypass".into();
+        let started = Instant::now();
+        eframe::App::on_exit(&mut app, None);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(4),
+            "выход должен подождать доступное хранилище в пределах бюджета flush: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "выход не должен зависать дольше ограниченного flush: {elapsed:?}"
+        );
+        let (message, is_error, _) = app.notice.clone().expect("ошибка таймаута flush должна быть видна");
+        assert!(is_error, "{message}");
+        assert!(message.contains("Не удалось сохранить настройки"), "{message}");
+        assert_no_secret_in_text(&message, "уведомление о таймауте выхода");
+
+        // Разблокировка хранилища после таймаута не теряет последний снимок.
+        gate.release();
+        wait_saver_idle(&app, "после освобождения хранилища");
+        app.poll();
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(OFFICE_NEW));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(HOME_SECRET));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(PANEL_SECRET));
+        let (gets, sets, deletes) = spy.log();
+        assert_eq!(
+            sets,
+            vec![("Bratsk/office".to_string(), OFFICE_NEW.to_string())],
+            "ожидаемый снимок выхода не должен повторно писать неизменённый пароль: {sets:?}"
+        );
+        assert_eq!(gets, vec!["Bratsk/office".to_string()], "{gets:?}");
+        assert!(deletes.is_empty(), "{deletes:?}");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("exit-latest-bypass"), "последнее состояние должно сохраниться: {text}");
+        assert_no_secret_in_text(&text, "файл настроек после выхода");
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.bypass, "exit-latest-bypass");
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_NEW));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+}
