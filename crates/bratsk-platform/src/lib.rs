@@ -147,7 +147,7 @@ pub mod private_fs {
         #[cfg(not(unix))]
         {
             let _ = dir;
-            return fs::create_dir_all(dir);
+            fs::create_dir_all(dir)
         }
         #[cfg(unix)]
         {
@@ -233,7 +233,7 @@ pub mod private_fs {
         #[cfg(not(unix))]
         {
             let _ = path;
-            return Ok(());
+            Ok(())
         }
         #[cfg(unix)]
         {
@@ -260,7 +260,7 @@ pub mod private_fs {
         #[cfg(not(unix))]
         {
             let _ = dir;
-            return Ok(());
+            Ok(())
         }
         #[cfg(unix)]
         {
@@ -334,7 +334,7 @@ pub mod private_fs {
         #[cfg(not(unix))]
         {
             let _ = path;
-            return Ok(());
+            Ok(())
         }
         #[cfg(unix)]
         {
