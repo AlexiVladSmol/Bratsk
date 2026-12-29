@@ -7,6 +7,9 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "scripts/**"
       - "assets/linux/**"
       - ".github/workflows/release-linux.yml"
@@ -26,6 +29,7 @@ jobs:
   release:
     # Build against glibc 2.35 so ALT Linux with glibc 2.38 can run the archive.
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +49,120 @@ jobs:
       - run: python3 -m unittest discover -s scripts/tests -v
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # Ограниченный по времени прогон: печатает текущий тест, периодически
+      # снимает ресурсы и сохраняет журнал; зависшие потомки не остаются.
+      - name: Test Rust workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/cargo-test.log"
+          diag="$RUNNER_TEMP/diagnostics"
+          reslog="$diag/resources.log"
+          sidfile="$diag/command.sid"
+          mkdir -p "$diag"
+          : > "$log"
+          : > "$reslog"
+          rm -f "$sidfile"
+
+          echo "=== workspace tests started: $(date -u +%FT%TZ) ===" | tee -a "$reslog"
+          {
+            uname -srm
+            echo "nproc: $(nproc)"
+            ulimit -a
+          } | tee -a "$reslog"
+
+          snapshot() {
+            {
+              echo "=== $(date -u +%FT%TZ) ==="
+              echo "--- memory (MiB) ---"
+              free -m
+              echo "--- disk ---"
+              df -h / "$RUNNER_TEMP" 2>/dev/null || df -h
+              echo "--- top processes by RSS (comm only) ---"
+              ps -eo pid,ppid,pgid,sid,stat,pcpu,pmem,rss,etime,comm --sort=-rss | awk 'NR <= 21'
+            } | tee -a "$reslog"
+          }
+
+          monitor() {
+            while sleep 30; do
+              snapshot
+            done
+          }
+          monitor &
+          monitor_pid=$!
+          cleanup_monitor() {
+            if [[ -n "${monitor_pid:-}" ]]; then
+              pkill -TERM -P "$monitor_pid" 2>/dev/null || true
+              kill "$monitor_pid" 2>/dev/null || true
+              wait "$monitor_pid" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_monitor EXIT
+
+          # Отдельная сессия (setsid) позволяет после таймаута найти и остановить
+          # всех потомков тестов, включая процессы в своих группах процессов.
+          stdbuf -o0 tail -n +1 -f "$log" &
+          tail_pid=$!
+          set +e
+          setsid --fork --wait bash -c '
+            sidfile=$1
+            shift
+            printf "%s\n" "$$" > "$sidfile"
+            exec timeout --signal=TERM --kill-after=30s 20m \
+              cargo test --workspace --locked -- --test-threads=1
+          ' _ "$sidfile" > "$log" 2>&1
+          rc=$?
+          set -e
+          sleep 0.5
+          kill "$tail_pid" 2>/dev/null || true
+          wait "$tail_pid" 2>/dev/null || true
+
+          sid=""
+          if [[ -s "$sidfile" ]]; then
+            sid=$(cat "$sidfile")
+          fi
+          leftover_pids() {
+            if [[ -n "$sid" ]]; then
+              ps -eo pid=,sid= | awk -v s="$sid" '$2 == s { print $1 }'
+            fi
+          }
+          deadline=$((SECONDS + (rc == 0 ? 5 : 1)))
+          mapfile -t remaining < <(leftover_pids)
+          while (( ${#remaining[@]} > 0 )) && (( SECONDS < deadline )); do
+            sleep 0.2
+            mapfile -t remaining < <(leftover_pids)
+          done
+          if (( ${#remaining[@]} > 0 )); then
+            echo "::warning::Обнаружены незавершённые процессы тестов: ${remaining[*]}" >&2
+            ps -o pid,ppid,pgid,sid,stat,etime,comm -p "$(IFS=,; echo "${remaining[*]}")" | tee -a "$reslog" || true
+            kill -TERM "${remaining[@]}" 2>/dev/null || true
+            sleep 1
+            mapfile -t remaining < <(leftover_pids)
+            if (( ${#remaining[@]} > 0 )); then
+              ps -o pid,ppid,pgid,sid,stat,etime,comm -p "$(IFS=,; echo "${remaining[*]}")" | tee -a "$reslog" || true
+              kill -KILL "${remaining[@]}" 2>/dev/null || true
+            fi
+            if (( rc == 0 )); then
+              rc=1
+            fi
+          fi
+
+          snapshot
+          echo "=== workspace tests finished: $(date -u +%FT%TZ), exit code: $rc ===" | tee -a "$reslog"
+          if (( rc != 0 )); then
+            echo "--- last 100 lines of $log ---"
+            tail -n 100 "$log" || true
+          fi
+          exit "$rc"
+      - name: Upload test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-test-diagnostics-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/cargo-test.log
+            ${{ runner.temp }}/diagnostics/**
+          if-no-files-found: warn
       - name: Test persistent Linux credentials
         run: |
           sudo apt-get update
