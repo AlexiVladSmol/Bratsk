@@ -925,6 +925,15 @@ mod recovery_tests {
         );
     }
 
+    fn assert_requests_new_confirmation(notice: &str, context: &str) {
+        assert_no_secret_in_text(notice, context);
+        let lower = notice.to_lowercase();
+        assert!(
+            lower.contains("подтверд"),
+            "{context}: сообщение должно ясно просить новое явное подтверждение: {notice}"
+        );
+    }
+
     fn assert_cached_flags(
         app: &RecoveryApp,
         ctx: &egui::Context,
@@ -1757,6 +1766,514 @@ mod recovery_tests {
         assert!(app.resolved, "восстановление должно завершиться: {:?}", app.notice);
         assert_cached_flags(&app, &ctx, false, true, "после успешного действия кэш должен снять маркер");
         assert!(!pending_path(&path).exists(), "маркер должен быть снят");
+    }
+
+    #[test]
+    fn recover_pending_refuses_when_backup_disappears_after_confirmation_then_resets_only_after_new_confirmation(
+    ) {
+        let dir = TempDir::new("pending-backup-gone");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("маркер должен требовать восстановления");
+        let current_before = fs::read(&path).unwrap();
+        let secrets_before = store.snapshot();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Восстановить после прерванного сохранения из резервной копии"), "{screen}");
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("Настройки будут восстановлены из резервной копии"), "{confirm}");
+        assert!(confirm.contains("затронутые пароли"), "{confirm}");
+        assert!(!confirm.contains("будут возвращены настройки по умолчанию"), "{confirm}");
+        assert_cached_flags(&app, &ctx, true, true, "экран подтверждения с резервной копией");
+        let files_at_confirm = dir_snapshot(dir.path());
+        assert_eq!(store.snapshot(), secrets_before);
+
+        // Внешнее удаление .bak после показа экрана подтверждения меняет
+        // последствия RecoverPending: вместо восстановления из копии будут
+        // возвращены настройки по умолчанию.
+        fs::remove_file(backup_path(&path)).unwrap();
+        assert!(!backup_path(&path).exists());
+        let files_after_external = dir_snapshot(dir.path());
+        assert_ne!(files_after_external, files_at_confirm, ".bak должен исчезнуть из каталога");
+        assert_eq!(store.snapshot(), secrets_before, "внешнее удаление .bak не меняет секреты");
+
+        // Обычный кадр экрана подтверждения обязан читать кэш и не опрашивать
+        // диск: пользователь ещё видит прежние последствия до нажатия кнопки.
+        let output = render(&mut app, &ctx, Vec::new());
+        let cached_confirm = normalize(&ui_text(&output));
+        assert!(
+            cached_confirm.contains("Настройки будут восстановлены из резервной копии"),
+            "{cached_confirm}"
+        );
+        assert_cached_flags(&app, &ctx, true, true, "кадр подтверждения после удаления .bak");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "кадр не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "кадр не должен менять секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(!app.resolved, "действие с изменившимся .bak не должно выполняться");
+        assert!(app.confirm.is_none());
+        assert_stopped(&app);
+        let notice = app.notice.clone().expect("отмена из-за исчезновения .bak должна быть сообщена");
+        assert_requests_new_confirmation(&notice, "отмена RecoverPending после исчезновения .bak");
+        assert_cached_flags(&app, &ctx, true, false, "отказ должен обновить кэш резервной копии");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "отказ не должен менять файлы");
+        assert_eq!(fs::read(&path).unwrap(), current_before, "текущий файл не должен меняться");
+        assert!(pending_path(&path).exists(), "маркер должен сохраниться до нового подтверждения");
+        assert!(!backup_path(&path).exists(), ".bak не должен появиться при отказе");
+        assert!(!corrupt_backup_path(&path).exists(), "отказ не должен создавать .corrupt");
+        assert_eq!(store.snapshot(), secrets_before, "секреты должны сохраниться до нового подтверждения");
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: найден · резервная копия: не найдена"), "{screen}");
+        assert!(
+            screen.contains(
+                "Восстановить после прерванного сохранения (резервная копия не найдена — будут настройки по умолчанию)"
+            ),
+            "{screen}"
+        );
+        assert!(!screen.contains("Настройки восстановлены и согласованы"), "{screen}");
+        assert_no_secret_in_text(&screen, "экран после отказа по исчезнувшему .bak");
+
+        click_label(
+            &mut app,
+            &ctx,
+            "Восстановить после прерванного сохранения (резервная копия не найдена — будут настройки по умолчанию)",
+        );
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("не найдена"), "{confirm}");
+        assert!(confirm.contains("будут возвращены настройки по умолчанию"), "{confirm}");
+        assert!(confirm.contains("затронутые пароли"), "{confirm}");
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            files_after_external,
+            "новый экран подтверждения не должен менять файлы"
+        );
+        assert_eq!(store.snapshot(), secrets_before, "новый экран подтверждения не меняет секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(app.resolved, "только новое подтверждение должно выполнить действие: {:?}", app.notice);
+        assert!(app.confirm.is_none());
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        assert_stopped(&app);
+        assert_cached_flags(&app, &ctx, false, false, "после успешного RecoverPending без резервной копии");
+        assert!(!pending_path(&path).exists(), "маркер должен быть снят после нового подтверждения");
+        assert!(!backup_path(&path).exists(), ".bak не должен появиться при сбросе без копии");
+        assert!(!path.exists(), "текущий файл должен быть перенесён в .corrupt");
+        assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), current_before);
+        assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert_eq!(store.value("Bratsk/office"), None);
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+        assert_no_secret_in_dir(dir.path(), "после успешного RecoverPending без резервной копии");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        assert_eq!(reopened, Settings::default());
+        assert!(reopened.file_load_error.is_none(), "{:?}", reopened.file_load_error);
+        assert!(reopened.secret_load_errors.is_empty(), "{:?}", reopened.secret_load_errors);
+    }
+
+    #[test]
+    fn recover_pending_refuses_when_backup_appears_after_confirmation_then_restores_only_after_new_confirmation(
+    ) {
+        let dir = TempDir::new("pending-backup-appeared");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+        let backup_bytes = fs::read(backup_path(&path)).unwrap();
+        fs::remove_file(backup_path(&path)).unwrap();
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("маркер должен требовать восстановления");
+        let current_before = fs::read(&path).unwrap();
+        let secrets_before = store.snapshot();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: найден · резервная копия: не найдена"), "{screen}");
+        assert!(
+            screen.contains(
+                "Восстановить после прерванного сохранения (резервная копия не найдена — будут настройки по умолчанию)"
+            ),
+            "{screen}"
+        );
+
+        click_label(
+            &mut app,
+            &ctx,
+            "Восстановить после прерванного сохранения (резервная копия не найдена — будут настройки по умолчанию)",
+        );
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("не найдена"), "{confirm}");
+        assert!(confirm.contains("будут возвращены настройки по умолчанию"), "{confirm}");
+        assert!(!confirm.contains("Настройки будут восстановлены из резервной копии"), "{confirm}");
+        assert_cached_flags(&app, &ctx, true, false, "экран подтверждения без резервной копии");
+
+        // Внешнее появление .bak после показа экрана подтверждения меняет
+        // последствия RecoverPending: настройки будут восстановлены из копии.
+        fs::write(backup_path(&path), &backup_bytes).unwrap();
+        assert!(backup_path(&path).exists());
+        let files_after_external = dir_snapshot(dir.path());
+        assert_eq!(store.snapshot(), secrets_before, "внешнее появление .bak не меняет секреты");
+
+        // Обычный кадр читает кэш и не переключает последствия до действия.
+        let output = render(&mut app, &ctx, Vec::new());
+        let cached_confirm = normalize(&ui_text(&output));
+        assert!(cached_confirm.contains("будут возвращены настройки по умолчанию"), "{cached_confirm}");
+        assert!(
+            !cached_confirm.contains("Настройки будут восстановлены из резервной копии"),
+            "кадр не должен перечитывать .bak: {cached_confirm}"
+        );
+        assert_cached_flags(&app, &ctx, true, false, "кадр подтверждения после появления .bak");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "кадр не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "кадр не должен менять секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(!app.resolved, "действие с появившимся .bak не должно выполняться");
+        assert!(app.confirm.is_none());
+        assert_stopped(&app);
+        let notice = app.notice.clone().expect("отмена из-за появления .bak должна быть сообщена");
+        assert_requests_new_confirmation(&notice, "отмена RecoverPending после появления .bak");
+        assert_cached_flags(&app, &ctx, true, true, "отказ должен обновить кэш резервной копии");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "отказ не должен менять файлы");
+        assert_eq!(fs::read(&path).unwrap(), current_before, "текущий файл не должен меняться");
+        assert!(pending_path(&path).exists(), "маркер должен сохраниться до нового подтверждения");
+        assert!(backup_path(&path).exists(), ".bak не должен удаляться при отказе");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), backup_bytes);
+        assert!(!corrupt_backup_path(&path).exists(), "отказ не должен создавать .corrupt");
+        assert_eq!(store.snapshot(), secrets_before, "секреты должны сохраниться до нового подтверждения");
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Восстановить после прерванного сохранения из резервной копии"), "{screen}");
+        assert!(!screen.contains("Настройки восстановлены и согласованы"), "{screen}");
+        assert_no_secret_in_text(&screen, "экран после отказа по появившемуся .bak");
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("Настройки будут восстановлены из резервной копии"), "{confirm}");
+        assert!(
+            confirm.contains(&backup_path(&path).display().to_string()),
+            "новое подтверждение должно показывать актуальную резервную копию: {confirm}"
+        );
+        assert!(!confirm.contains("будут возвращены настройки по умолчанию"), "{confirm}");
+        assert!(confirm.contains("затронутые пароли"), "{confirm}");
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            files_after_external,
+            "новый экран подтверждения не должен менять файлы"
+        );
+        assert_eq!(store.snapshot(), secrets_before, "новый экран подтверждения не меняет секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(app.resolved, "только новое подтверждение должно выполнить действие: {:?}", app.notice);
+        assert!(app.confirm.is_none());
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        assert_stopped(&app);
+        assert_cached_flags(&app, &ctx, false, true, "после успешного RecoverPending из резервной копии");
+        assert!(!pending_path(&path).exists(), "маркер должен быть снят после нового подтверждения");
+        assert!(backup_path(&path).exists(), "резервная копия должна остаться на месте");
+        assert_eq!(fs::read(&path).unwrap(), backup_bytes, "должна вернуться резервная копия");
+        assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), current_before);
+        assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert_eq!(store.value("Bratsk/office"), None);
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+        assert_no_secret_in_dir(dir.path(), "после успешного RecoverPending из резервной копии");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        assert!(reopened.file_load_error.is_none(), "{:?}", reopened.file_load_error);
+        assert!(reopened.secret_load_errors.is_empty(), "{:?}", reopened.secret_load_errors);
+        assert_eq!(reopened.listen.port(), 19091);
+        let office = reopened.profiles.iter().find(|p| p.name == "office").unwrap();
+        assert_eq!(office.password, None);
+        let home = reopened.profiles.iter().find(|p| p.name == "home").unwrap();
+        assert_eq!(home.password.as_deref(), Some(OLD_HOME));
+    }
+
+    #[test]
+    fn restore_backup_refuses_when_pending_appears_after_confirmation_and_remove_marker_only_after_new_confirmation(
+    ) {
+        let dir = TempDir::new("restore-pending-appeared");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        let corrupt = b"this is not valid toml {{{{";
+        fs::write(&path, corrupt).unwrap();
+        let backup_before = fs::read(backup_path(&path)).unwrap();
+        let secrets_before = store.snapshot();
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("повреждённый файл даёт ошибку");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: не найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Восстановить из резервной копии"), "{screen}");
+
+        click_label(&mut app, &ctx, "Восстановить из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RestoreBackup)));
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("Настройки будут восстановлены из резервной копии"), "{confirm}");
+        assert!(
+            !confirm.contains("Обнаружен маркер"),
+            "до появления маркера предупреждение о нём не показывается: {confirm}"
+        );
+        assert_cached_flags(&app, &ctx, false, true, "экран подтверждения без маркера");
+
+        // Внешнее появление .pending после экрана подтверждения меняет
+        // последствия RestoreBackup: затронутые пароли будут удалены.
+        write_pending(&path, &["Bratsk/office"]);
+        assert!(pending_path(&path).exists());
+        let files_after_external = dir_snapshot(dir.path());
+        assert_eq!(store.snapshot(), secrets_before, "внешний маркер не меняет секреты");
+
+        // Обычный кадр читает кэш и не показывает новые последствия до действия.
+        let output = render(&mut app, &ctx, Vec::new());
+        let cached_confirm = normalize(&ui_text(&output));
+        assert!(
+            !cached_confirm.contains("Обнаружен маркер"),
+            "кадр не должен перечитывать .pending: {cached_confirm}"
+        );
+        assert_cached_flags(&app, &ctx, false, true, "кадр подтверждения после появления маркера");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "кадр не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "кадр не должен менять секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(!app.resolved, "действие с появившимся .pending не должно выполняться");
+        assert!(app.confirm.is_none());
+        assert_stopped(&app);
+        let notice = app.notice.clone().expect("отмена из-за появления .pending должна быть сообщена");
+        assert_requests_new_confirmation(&notice, "отмена RestoreBackup после появления .pending");
+        assert_cached_flags(&app, &ctx, true, true, "отказ должен обновить кэш маркера");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "отказ не должен менять файлы");
+        assert_eq!(fs::read(&path).unwrap(), corrupt, "повреждённый файл не должен меняться");
+        assert!(pending_path(&path).exists(), ".pending должен сохраниться до нового подтверждения");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), backup_before, ".bak не должен меняться");
+        assert!(!corrupt_backup_path(&path).exists(), "отказ не должен создавать .corrupt");
+        assert_eq!(store.snapshot(), secrets_before, "секреты должны сохраниться до нового подтверждения");
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Восстановить после прерванного сохранения из резервной копии"), "{screen}");
+        assert!(!screen.contains("Настройки восстановлены и согласованы"), "{screen}");
+        assert_no_secret_in_text(&screen, "экран после отказа по появившемуся .pending");
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("Настройки будут восстановлены из резервной копии"), "{confirm}");
+        assert!(confirm.contains("Обнаружен маркер"), "{confirm}");
+        assert!(confirm.contains(&pending_path(&path).display().to_string()), "{confirm}");
+        assert!(confirm.contains("затронутые пароли"), "{confirm}");
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            files_after_external,
+            "новый экран подтверждения не должен менять файлы"
+        );
+        assert_eq!(store.snapshot(), secrets_before, "новый экран подтверждения не меняет секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(app.resolved, "только новое подтверждение должно выполнить действие: {:?}", app.notice);
+        assert!(app.confirm.is_none());
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        assert_stopped(&app);
+        assert_cached_flags(&app, &ctx, false, true, "после успешного восстановления маркер снят");
+        assert!(!pending_path(&path).exists(), ".pending должен исчезнуть после нового подтверждения");
+        assert_eq!(fs::read(&path).unwrap(), backup_before, "должна вернуться резервная копия");
+        assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), corrupt);
+        assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert_eq!(store.value("Bratsk/office"), None);
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+        assert_no_secret_in_dir(dir.path(), "после успешного восстановления с маркером");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        assert!(reopened.file_load_error.is_none(), "{:?}", reopened.file_load_error);
+        assert!(reopened.secret_load_errors.is_empty(), "{:?}", reopened.secret_load_errors);
+        assert_eq!(reopened.listen.port(), 19091);
+        let office = reopened.profiles.iter().find(|p| p.name == "office").unwrap();
+        assert_eq!(office.password, None);
+        let home = reopened.profiles.iter().find(|p| p.name == "home").unwrap();
+        assert_eq!(home.password.as_deref(), Some(OLD_HOME));
+    }
+
+    #[test]
+    fn restore_backup_refuses_when_pending_disappears_after_confirmation_and_restores_only_after_new_confirmation(
+    ) {
+        let dir = TempDir::new("restore-pending-gone");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+        let corrupt = b"this is not valid toml {{{{";
+        fs::write(&path, corrupt).unwrap();
+        let backup_before = fs::read(backup_path(&path)).unwrap();
+        let secrets_before = store.snapshot();
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("маркер должен требовать восстановления");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        // Проверяем симметричное условие execute(): экран подтверждения
+        // RestoreBackup показывает найденный маркер и предупреждает об удалении
+        // затронутых паролей, поэтому исчезновение маркера до действия тоже
+        // меняет последствия и требует нового подтверждения.
+        let _ = render(&mut app, &ctx, Vec::new());
+        assert_cached_flags(&app, &ctx, true, true, "исходный кадр с маркером и копией");
+        app.confirm = Some(RecoveryAction::RestoreBackup);
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("Настройки будут восстановлены из резервной копии"), "{confirm}");
+        assert!(confirm.contains("Обнаружен маркер"), "{confirm}");
+        assert!(confirm.contains("затронутые пароли"), "{confirm}");
+
+        fs::remove_file(pending_path(&path)).unwrap();
+        assert!(!pending_path(&path).exists());
+        let files_after_external = dir_snapshot(dir.path());
+        assert_eq!(store.snapshot(), secrets_before, "внешнее удаление маркера не меняет секреты");
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let cached_confirm = normalize(&ui_text(&output));
+        assert!(
+            cached_confirm.contains("Обнаружен маркер"),
+            "кадр не должен перечитывать .pending: {cached_confirm}"
+        );
+        assert_cached_flags(&app, &ctx, true, true, "кадр подтверждения после удаления маркера");
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(!app.resolved, "действие с исчезнувшим .pending не должно выполняться");
+        assert!(app.confirm.is_none());
+        assert_stopped(&app);
+        let notice = app.notice.clone().expect("отмена из-за исчезновения .pending должна быть сообщена");
+        assert_requests_new_confirmation(&notice, "отмена RestoreBackup после исчезновения .pending");
+        assert_cached_flags(&app, &ctx, false, true, "отказ должен обновить кэш маркера");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "отказ не должен менять файлы");
+        assert_eq!(fs::read(&path).unwrap(), corrupt, "повреждённый файл не должен меняться");
+        assert!(!pending_path(&path).exists(), ".pending не должен появиться при отказе");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), backup_before, ".bak не должен меняться");
+        assert!(!corrupt_backup_path(&path).exists(), "отказ не должен создавать .corrupt");
+        assert_eq!(store.snapshot(), secrets_before, "секреты должны сохраниться до нового подтверждения");
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: не найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Восстановить из резервной копии"), "{screen}");
+        assert!(!screen.contains("Настройки восстановлены и согласованы"), "{screen}");
+        assert_no_secret_in_text(&screen, "экран после отказа по исчезнувшему .pending");
+
+        click_label(&mut app, &ctx, "Восстановить из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RestoreBackup)));
+        let output = render(&mut app, &ctx, Vec::new());
+        let confirm = normalize(&ui_text(&output));
+        assert!(confirm.contains("Настройки будут восстановлены из резервной копии"), "{confirm}");
+        assert!(
+            !confirm.contains("Обнаружен маркер"),
+            "новое подтверждение не должно предупреждать об исчезнувшем маркере: {confirm}"
+        );
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            files_after_external,
+            "новый экран подтверждения не должен менять файлы"
+        );
+        assert_eq!(store.snapshot(), secrets_before, "новый экран подтверждения не меняет секреты");
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(app.resolved, "только новое подтверждение должно выполнить действие: {:?}", app.notice);
+        assert!(app.confirm.is_none());
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        assert_stopped(&app);
+        assert_cached_flags(&app, &ctx, false, true, "после успешного RestoreBackup без маркера");
+        assert!(!pending_path(&path).exists(), ".pending должен отсутствовать");
+        assert_eq!(fs::read(&path).unwrap(), backup_before, "должна вернуться резервная копия");
+        assert_eq!(fs::read(corrupt_backup_path(&path)).unwrap(), corrupt);
+        assert!(store.deletes().is_empty(), "без маркера пароли не удаляются: {:?}", store.deletes());
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert_eq!(store.snapshot(), secrets_before, "секреты не должны меняться");
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+        assert_no_secret_in_dir(dir.path(), "после успешного RestoreBackup без маркера");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        assert!(reopened.file_load_error.is_none(), "{:?}", reopened.file_load_error);
+        assert!(reopened.secret_load_errors.is_empty(), "{:?}", reopened.secret_load_errors);
+        assert_eq!(reopened.listen.port(), 19091);
+        let office = reopened.profiles.iter().find(|p| p.name == "office").unwrap();
+        assert_eq!(office.password.as_deref(), Some(NEW_OFFICE));
+        let home = reopened.profiles.iter().find(|p| p.name == "home").unwrap();
+        assert_eq!(home.password.as_deref(), Some(OLD_HOME));
     }
 }
 
