@@ -67,11 +67,63 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Заголовки, которые относятся к «прыжку» до прокси и не должны уходить дальше.
+/// Заголовки, которые относятся к текущему соединению и не должны уходить дальше.
+///
+/// `Transfer-Encoding` сюда намеренно не входит: он задаёт границы тела, и его
+/// нельзя удалять без перекодирования тела. В `inbound::http` допустимый
+/// `chunked` передаётся как есть, а неподдерживаемые режимы отклоняются явно.
 pub(crate) fn is_hop_header(name: &str) -> bool {
-    ["proxy-authorization", "proxy-connection", "connection", "keep-alive", "proxy-authenticate"]
-        .iter()
-        .any(|h| name.eq_ignore_ascii_case(h))
+    [
+        "proxy-authorization",
+        "proxy-connection",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "te",
+        "trailer",
+        "upgrade",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
+}
+
+/// Имена полей из всех заголовков `Connection` в нижнем регистре.
+///
+/// Повторные `Connection`, разный регистр имён и пробелы/табуляции вокруг
+/// элементов списка учитываются; пустые элементы игнорируются.
+pub(crate) fn connection_options(headers: &[httparse::Header<'_>]) -> Vec<Vec<u8>> {
+    let mut options = Vec::new();
+    for h in headers {
+        if !h.name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        for raw in h.value.split(|b| *b == b',') {
+            let token = trim_ows(raw);
+            if !token.is_empty() {
+                options.push(token.iter().map(|b| b.to_ascii_lowercase()).collect());
+            }
+        }
+    }
+    options
+}
+
+/// Проверяет, указано ли имя поля среди опций `Connection`.
+pub(crate) fn is_connection_option(name: &str, options: &[Vec<u8>]) -> bool {
+    let name = name.as_bytes();
+    options.iter().any(|opt| opt.as_slice().eq_ignore_ascii_case(name))
+}
+
+/// Отбрасывает OWS (пробелы и табуляции) с краёв значения поля.
+pub(crate) fn trim_ows(value: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = value.len();
+    while start < end && matches!(value[start], b' ' | b'\t') {
+        start += 1;
+    }
+    while end > start && matches!(value[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    &value[start..end]
 }
 
 #[cfg(test)]
