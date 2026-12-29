@@ -59,6 +59,22 @@ fn dialer_with_pins(pins: &[&str], binder: Arc<dyn SocketBinder>) -> ProtectedDi
     dialer
 }
 
+/// `resolve()` должен удалять повторяющиеся адреса, сохраняя порядок их
+/// первого появления (в том числе для заранее закреплённого списка).
+#[tokio::test]
+async fn resolve_deduplicates_pinned_addresses_preserving_order() {
+    let binder = Arc::new(RecordingBinder::default());
+    let dialer =
+        dialer_with_pins(&["::ffff:127.0.0.2", "::ffff:127.0.0.2", "127.0.0.1", "::ffff:127.0.0.2"], binder);
+
+    let ips = dialer.resolve("multi.test", 80).await.unwrap();
+    assert_eq!(
+        ips,
+        vec!["::ffff:127.0.0.2".parse::<IpAddr>().unwrap(), "127.0.0.1".parse::<IpAddr>().unwrap(),],
+        "resolve должен удалять повторы, сохраняя порядок первого появления"
+    );
+}
+
 /// Недоступный IPv6, доступный IPv4 без внешней сети: закрытый порт loopback
 /// отвечает отказом сразу.
 #[tokio::test]
@@ -163,6 +179,48 @@ async fn wait_no_syn_sent(port: u16) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("остались соединения в SYN_SENT к порту {port}: {}", syn_sent_to_port(port));
+}
+
+/// Повторяющийся адрес не должен занимать отдельную долю бюджета и
+/// выполняться как отдельная попытка.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn duplicate_pinned_address_is_not_tried_as_separate_attempt() {
+    let setup = setup_hanging();
+    let budget = Duration::from_millis(300);
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = dialer_with_pins(&["::ffff:127.0.0.2", "::ffff:127.0.0.2", "127.0.0.1"], binder.clone());
+    dialer.connect_timeout = budget;
+
+    let started = tokio::time::Instant::now();
+    let stream = dialer.dial("multi.test", setup.port).await.expect("доступный IPv4 должен подключиться");
+    let elapsed = started.elapsed();
+    assert!(elapsed <= budget, "подключение не уложилось в общий бюджет {budget:?}: {elapsed:?}");
+    assert_eq!(stream.peer_addr().unwrap().ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+    assert_eq!(
+        binder.0.lock().unwrap().len(),
+        2,
+        "повторяющийся адрес не должен становиться отдельной попыткой"
+    );
+}
+
+/// В хвосте бюджета, где остаток в наносекундах меньше числа оставшихся
+/// адресов, деление не должно приводить к попытке с нулевым таймаутом.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn tiny_remaining_budget_does_not_use_zero_timeout() {
+    let setup = setup_hanging();
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = dialer_with_pins(&["::ffff:127.0.0.2", "::ffff:127.0.0.4"], binder.clone());
+    dialer.connect_timeout = Duration::from_nanos(1);
+
+    let err = dialer.dial("multi.test", setup.port).await.expect_err("бюджет исчерпан");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    let attempts = binder.0.lock().unwrap().len();
+    assert!(
+        attempts <= 1,
+        "при остатке меньше числа адресов нельзя тратить попытку с нулевым таймаутом: попыток {attempts}"
+    );
 }
 
 /// Два недоступных IPv6 не должны израсходовать общий бюджет до попытки
