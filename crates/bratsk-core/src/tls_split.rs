@@ -276,6 +276,8 @@ mod tests {
     /// Нужен `unsafe impl GlobalAlloc` как минимальная обёртка над `System`:
     /// иначе нельзя отличить раннее выделение 16-КиБ буфера от 8-КиБ буфера
     /// `tokio::io::copy` и проверить освобождение до длительной пересылки.
+    /// Учёт ведётся в TLS, поэтому проверки с `guard` должны выполняться на
+    /// рантайме `current_thread` (см. `assert_current_thread_runtime`).
     mod alloc_probe {
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::cell::Cell;
@@ -300,6 +302,9 @@ mod tests {
             static STATE: Cell<State> = const { Cell::new(State::EMPTY) };
         }
 
+        /// `try_with`, а не `with`: аллокатор вызывается и при завершении TLS
+        /// потока, когда `with` паниковал бы. `const`-инициализация исключает
+        /// выделение памяти при первом обращении из аллокатора.
         fn update(f: impl FnOnce(&mut State)) {
             let _ = STATE.try_with(|cell| {
                 let mut state = cell.get();
@@ -308,36 +313,53 @@ mod tests {
             });
         }
 
+        fn record_alloc(state: &mut State, size: usize) {
+            if state.enabled && size >= LARGE {
+                state.live = state.live.saturating_add(size);
+                state.peak = state.peak.max(state.live);
+                state.allocs += 1;
+            }
+        }
+
+        fn record_dealloc(state: &mut State, size: usize) {
+            if state.enabled && size >= LARGE {
+                if state.live >= size {
+                    state.live -= size;
+                } else {
+                    state.deallocs_without_live += 1;
+                }
+            }
+        }
+
         struct Allocator;
 
         unsafe impl GlobalAlloc for Allocator {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
                 let ptr = unsafe { System.alloc(layout) };
                 if !ptr.is_null() && layout.size() >= LARGE {
-                    update(|state| {
-                        if state.enabled {
-                            state.live = state.live.saturating_add(layout.size());
-                            state.peak = state.peak.max(state.live);
-                            state.allocs += 1;
-                        }
-                    });
+                    update(|state| record_alloc(state, layout.size()));
                 }
                 ptr
             }
 
             unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
                 if layout.size() >= LARGE {
-                    update(|state| {
-                        if state.enabled {
-                            if state.live >= layout.size() {
-                                state.live -= layout.size();
-                            } else {
-                                state.deallocs_without_live += 1;
-                            }
-                        }
-                    });
+                    update(|state| record_dealloc(state, layout.size()));
                 }
                 unsafe { System.dealloc(ptr, layout) };
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+                if !new_ptr.is_null() && (layout.size() >= LARGE || new_size >= LARGE) {
+                    update(|state| {
+                        // Сначала снимаем старый размер, затем учитываем новый:
+                        // переход через LARGE не должен временно удваивать peak.
+                        record_dealloc(state, layout.size());
+                        record_alloc(state, new_size);
+                    });
+                }
+                new_ptr
             }
         }
 
@@ -356,28 +378,28 @@ mod tests {
 
         impl Guard {
             pub fn snapshot(&self) -> Snapshot {
-                let mut snapshot = Snapshot { live: 0, peak: 0, allocs: 0, deallocs_without_live: 0 };
-                let _ = STATE.try_with(|cell| {
+                STATE.with(|cell| {
                     let state = cell.get();
-                    snapshot = Snapshot {
+                    Snapshot {
                         live: state.live,
                         peak: state.peak,
                         allocs: state.allocs,
                         deallocs_without_live: state.deallocs_without_live,
-                    };
-                });
-                snapshot
+                    }
+                })
             }
         }
 
         impl Drop for Guard {
             fn drop(&mut self) {
-                update(|state| *state = State::EMPTY);
+                // При панике или разрушении потока TLS может быть уже
+                // недоступен; не паникуем повторно.
+                let _ = STATE.try_with(|cell| cell.set(State::EMPTY));
             }
         }
 
         pub fn guard() -> Guard {
-            update(|state| *state = State { enabled: true, ..State::EMPTY });
+            STATE.with(|cell| cell.set(State { enabled: true, ..State::EMPTY }));
             Guard
         }
     }
@@ -630,6 +652,16 @@ mod tests {
         fut.as_mut().poll(&mut cx)
     }
 
+    /// `alloc_probe` учитывает только выделения текущего потока. Явная проверка
+    /// не позволяет молча получить пустые счётчики при смене flavor рантайма.
+    fn assert_current_thread_runtime() {
+        assert_eq!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread,
+            "alloc_probe ведёт учёт в TLS текущего потока; тест должен идти на current_thread"
+        );
+    }
+
     fn expected_application_bytes(first_len: usize, accepted: usize) -> u64 {
         if accepted <= first_len {
             accepted as u64
@@ -833,6 +865,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn short_and_ordinary_streams_do_not_allocate_large_tls_prefix() {
+        assert_current_thread_runtime();
         let cases: [&[u8]; 6] = [
             b"",
             b"a",
@@ -892,6 +925,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn large_tls_hello_is_split_and_large_prefix_is_released_during_long_copy() {
+        assert_current_thread_runtime();
         const BODY_SIZE: usize = 15_000;
         let input = hello_with_padding(BODY_SIZE);
         let (first, second) = split(&input).unwrap();
@@ -921,6 +955,65 @@ mod tests {
         assert_eq!(snapshot.deallocs_without_live, 0, "{snapshot:?}");
     }
 
+    #[test]
+    fn alloc_probe_tracks_realloc_across_large_threshold_without_double_counting() {
+        // Крупный блок, вырастающий через realloc: в промежутке не должно
+        // появляться одновременного учёта старого и нового размера.
+        {
+            let guard = alloc_probe::guard();
+            let mut buffer: Vec<u8> = Vec::with_capacity(alloc_probe::LARGE);
+            let initial = buffer.capacity();
+            assert!(initial >= alloc_probe::LARGE);
+            let first = guard.snapshot();
+            assert_eq!(first.live, initial, "{first:?}");
+            assert_eq!(first.peak, initial, "{first:?}");
+            assert_eq!(first.allocs, 1, "{first:?}");
+            assert_eq!(first.deallocs_without_live, 0, "{first:?}");
+
+            buffer.reserve_exact(initial + 1);
+            let grown = buffer.capacity();
+            assert!(grown > initial);
+            let after_grow = guard.snapshot();
+            assert_eq!(after_grow.live, grown, "{after_grow:?}");
+            assert_eq!(
+                after_grow.peak, grown,
+                "realloc не должен временно учитывать старый и новый блок: {after_grow:?}"
+            );
+            assert_eq!(after_grow.deallocs_without_live, 0, "{after_grow:?}");
+
+            // Уменьшение ниже порога LARGE через realloc.
+            buffer.push(1);
+            buffer.shrink_to_fit();
+            assert!(buffer.capacity() < alloc_probe::LARGE);
+            let after_shrink = guard.snapshot();
+            assert_eq!(after_shrink.live, 0, "{after_shrink:?}");
+            assert_eq!(after_shrink.deallocs_without_live, 0, "{after_shrink:?}");
+            drop(buffer);
+            let after_drop = guard.snapshot();
+            assert_eq!(after_drop.live, 0, "{after_drop:?}");
+            assert_eq!(after_drop.deallocs_without_live, 0, "{after_drop:?}");
+        }
+
+        // Переход малого блока в крупный и обратно.
+        {
+            let guard = alloc_probe::guard();
+            let mut buffer: Vec<u8> = Vec::with_capacity(1);
+            assert_eq!(guard.snapshot().live, 0);
+            buffer.reserve_exact(alloc_probe::LARGE);
+            let grown = buffer.capacity();
+            assert!(grown >= alloc_probe::LARGE);
+            let snapshot = guard.snapshot();
+            assert_eq!(snapshot.live, grown, "{snapshot:?}");
+            assert_eq!(snapshot.peak, grown, "{snapshot:?}");
+            assert_eq!(snapshot.allocs, 1, "{snapshot:?}");
+            assert_eq!(snapshot.deallocs_without_live, 0, "{snapshot:?}");
+            drop(buffer);
+            let after_drop = guard.snapshot();
+            assert_eq!(after_drop.live, 0, "{after_drop:?}");
+            assert_eq!(after_drop.deallocs_without_live, 0, "{after_drop:?}");
+        }
+    }
+
     async fn wait_progress(progress: &AtomicUsize, target: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while progress.load(Ordering::Relaxed) < target {
@@ -933,6 +1026,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn same_number_of_active_ordinary_and_tls_tunnels_keep_no_large_prefix_buffers() {
+        assert_current_thread_runtime();
         const CONNECTIONS: usize = 32;
         const BODY_SIZE: usize = 15_000;
 
