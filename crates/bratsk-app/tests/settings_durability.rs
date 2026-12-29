@@ -1074,10 +1074,7 @@ fn save_prepares_and_syncs_before_replace_and_touches_only_changed_secrets() {
         })
         .unwrap_or_else(|| panic!("резервная копия должна заменяться через rename: {ops:?}"));
     assert_ne!(bak_tmp_label, bak_label, "нельзя заменять .bak файлом с тем же именем");
-    assert!(
-        !ops.contains(&format!("write {bak_label}")),
-        "нельзя перезаписывать .bak напрямую: {ops:?}"
-    );
+    assert!(!ops.contains(&format!("write {bak_label}")), "нельзя перезаписывать .bak напрямую: {ops:?}");
     let bak_tmp_write = pos(&format!("write {bak_tmp_label}"));
     let bak_tmp_sync = pos(&format!("sync {bak_tmp_label}"));
     assert!(bak_tmp_write < bak_tmp_sync, "временная копия должна синхронизироваться: {ops:?}");
@@ -1101,10 +1098,7 @@ fn save_prepares_and_syncs_before_replace_and_touches_only_changed_secrets() {
     paths.sort();
     let mut expected_paths = vec![path.clone(), backup_path(&path)];
     expected_paths.sort();
-    assert_eq!(
-        paths, expected_paths,
-        "после успешного сохранения не должно оставаться временных файлов"
-    );
+    assert_eq!(paths, expected_paths, "после успешного сохранения не должно оставаться временных файлов");
 
     assert_eq!(store.sets(), vec![("Bratsk/office".to_string(), NEW_OFFICE.to_string())]);
     assert!(store.deletes().is_empty());
@@ -1269,11 +1263,7 @@ fn backup_prepare_failure_preserves_previous_backup_and_settings() {
         assert!(msg.contains("прежние настройки не изменены"), "{case}: {msg}");
         assert_no_secrets_in_text(&msg, &format!("{case}: ошибка подготовки"));
 
-        assert_eq!(
-            fs.file(&path),
-            Some(old_file),
-            "{case}: текущий файл настроек не должен меняться"
-        );
+        assert_eq!(fs.file(&path), Some(old_file), "{case}: текущий файл настроек не должен меняться");
         assert_eq!(
             fs.file(&bak),
             Some(old_bak),
@@ -1420,9 +1410,8 @@ fn stale_corrupt_does_not_confirm_pending_secret_keys() {
             "restore_backup" => Settings::restore_backup(&path, &store),
             _ => unreachable!(),
         };
-        let err = result.expect_err(&format!(
-            "{api}: устаревший .corrupt не должен подтверждать ключ маркера"
-        ));
+        let err =
+            result.expect_err(&format!("{api}: устаревший .corrupt не должен подтверждать ключ маркера"));
         let msg = err.to_string();
         assert!(msg.contains("маркер"), "{api}: {msg}");
         assert!(msg.contains("не подтверждён"), "{api}: {msg}");
@@ -1433,11 +1422,7 @@ fn stale_corrupt_does_not_confirm_pending_secret_keys() {
             Some(STALE_CORRUPT_SECRET.to_string()),
             "{api}: пароль профиля из устаревшего .corrupt не должен удаляться"
         );
-        assert_eq!(
-            store.snapshot(),
-            secrets_before,
-            "{api}: при отказе хранилище не должно меняться"
-        );
+        assert_eq!(store.snapshot(), secrets_before, "{api}: при отказе хранилище не должно меняться");
         assert!(store.sets().is_empty(), "{api}");
         assert!(store.deletes().is_empty(), "{api}");
         assert_eq!(
@@ -1492,11 +1477,7 @@ fn recovery_fs_failure_before_secret_delete_preserves_secrets_and_marker() {
             store.deletes()
         );
         assert!(store.sets().is_empty(), "{api}: восстановление не должно писать секреты");
-        assert_eq!(
-            store.snapshot(),
-            secrets_before,
-            "{api}: секреты должны сохраниться при сбое ФС"
-        );
+        assert_eq!(store.snapshot(), secrets_before, "{api}: секреты должны сохраниться при сбое ФС");
         assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE), "{api}");
         assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME), "{api}");
         assert!(pending_path(&path).exists(), "{api}: маркер должен остаться для повторной попытки");
@@ -1883,22 +1864,27 @@ fn secrets_never_appear_in_log_buffer() {
 
 #[test]
 fn pending_marker_failure_during_prepare_leaves_secrets_and_files_untouched() {
-    for case in ["write_marker", "sync_marker"] {
+    for case in ["write_marker", "sync_marker", "rename_marker"] {
         let path = PathBuf::from("virtual").join("settings.toml");
         let tmp = path.with_extension("toml.tmp");
+        let marker = pending_path(&path);
+        let marker_tmp = path.with_extension("toml.pending.tmp");
+        let bak = backup_path(&path);
+        let bak_tmp = path.with_extension("toml.bak.tmp");
         let store = SpyStore::default();
         let fs = MockFs::new();
         seed_mock_two_profiles(&path, &store, &fs);
         let before_file = fs.file(&path).unwrap();
-        let before_bak = fs.file(&backup_path(&path));
+        let before_bak = fs.file(&bak);
 
         let mut s = Settings::load_with(&path, &store, &fs).unwrap();
         s.listen = "127.0.0.1:19094".parse().unwrap();
         s.profiles[0].password = Some(NEW_OFFICE.into());
         store.clear_log();
         match case {
-            "write_marker" => fs.fail_write(&pending_path(&path)),
-            "sync_marker" => fs.fail_sync_file(&pending_path(&path)),
+            "write_marker" => fs.fail_write(&marker_tmp),
+            "sync_marker" => fs.fail_sync_file(&marker_tmp),
+            "rename_marker" => fs.fail_rename_to_nth(&marker, 1),
             _ => unreachable!(),
         }
 
@@ -1919,7 +1905,16 @@ fn pending_marker_failure_during_prepare_leaves_secrets_and_files_untouched() {
             assert!(!String::from_utf8_lossy(&bak).contains(NEW_OFFICE), "{case}: секрет в резервной копии");
         }
         assert!(!fs.has_file(&tmp), "{case}: временный файл должен быть удалён");
-        assert!(!fs.has_file(&pending_path(&path)), "{case}: недописанный маркер должен быть удалён");
+        assert!(!fs.has_file(&marker_tmp), "{case}: временный маркер должен быть удалён");
+        assert!(!fs.has_file(&bak_tmp), "{case}: временная резервная копия должна быть удалена");
+        assert!(!fs.has_file(&marker), "{case}: недописанный маркер должен быть удалён");
+        for leftover in fs.paths() {
+            assert!(
+                leftover == path || leftover == bak,
+                "{case}: после отказа подготовки остался лишний файл {}",
+                leftover.display()
+            );
+        }
         assert!(
             store.sets().is_empty(),
             "{case}: секреты нельзя менять до долговечного маркера: {:?}",
@@ -2124,10 +2119,7 @@ fn repeated_recover_pending_after_partial_secret_delete_failure_succeeds() {
     assert!(pending_path(&path).exists(), "маркер должен остаться для повторной попытки");
     let current = fs::read(&path).unwrap();
     if current == old_file {
-        assert!(
-            !corrupt_backup_path(&path).exists(),
-            ".corrupt не должен создаваться, пока файл не заменён"
-        );
+        assert!(!corrupt_backup_path(&path).exists(), ".corrupt не должен создаваться, пока файл не заменён");
     } else {
         assert_eq!(
             current,

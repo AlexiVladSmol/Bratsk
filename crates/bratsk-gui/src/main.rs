@@ -549,6 +549,10 @@ mod recovery_tests {
             self.0.lock().unwrap().fail_delete.insert(key.into());
         }
 
+        fn allow_delete(&self, key: &str) {
+            self.0.lock().unwrap().fail_delete.remove(key);
+        }
+
         fn snapshot(&self) -> HashMap<String, String> {
             self.0.lock().unwrap().map.clone()
         }
@@ -1112,8 +1116,11 @@ mod recovery_tests {
         seed_two_profiles(&path, &store);
         store.put("Bratsk/office", NEW_OFFICE);
         write_pending(&path, &["Bratsk/office"]);
-        let files_before = dir_snapshot(dir.path());
+        let current_before = fs::read(&path).unwrap();
+        let backup_before = fs::read(backup_path(&path)).unwrap();
+        let marker_before = fs::read(pending_path(&path)).unwrap();
         let secrets_before = store.snapshot();
+        assert_ne!(current_before, backup_before, "текущий файл и резервная копия должны различаться");
 
         let loaded = Settings::load(&path, store.as_ref()).unwrap();
         let error = loaded.file_load_error.clone().unwrap();
@@ -1125,15 +1132,94 @@ mod recovery_tests {
 
         click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
         click_label(&mut app, &ctx, "Подтвердить восстановление");
-        assert!(!app.resolved);
+        assert!(!app.resolved, "отказ удаления пароля не должен считаться успешным восстановлением");
+        assert!(app.confirm.is_none());
         assert_stopped(&app);
         let notice = app.notice.clone().expect("ошибка удаления должна показываться");
         assert!(notice.contains("Действие не выполнено"), "{notice}");
         assert_no_secret_in_text(&notice, "ошибка удаления пароля");
-        assert_eq!(dir_snapshot(dir.path()), files_before, "отказ не должен менять файлы");
+
+        // Замена файла уже состоялась, но маркер и `.corrupt` сохранены для безопасного повтора.
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            backup_before,
+            "после успешной замены файл настроек должен совпадать с резервной копией"
+        );
+        assert_eq!(
+            fs::read(corrupt_backup_path(&path)).unwrap(),
+            current_before,
+            "прежний текущий файл должен быть сохранён в .corrupt"
+        );
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), backup_before, ".bak не должен меняться");
+        assert_eq!(
+            fs::read(pending_path(&path)).unwrap(),
+            marker_before,
+            "маркер должен остаться до успешного удаления паролей"
+        );
+        assert!(!path.with_extension("toml.restore.tmp").exists());
+        assert_no_secret_in_dir(dir.path(), "после отказа удаления пароля");
+
         assert_eq!(store.snapshot(), secrets_before, "секрет не должен удаляться при отказе");
         assert!(store.sets().is_empty());
         assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+        assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE));
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Действие не выполнено"), "{screen}");
+        assert!(screen.contains("Не удалось безопасно загрузить настройки"), "{screen}");
+        assert!(
+            !screen.contains("Настройки восстановлены и согласованы"),
+            "не должно показываться ложное восстановление: {screen}"
+        );
+        assert!(screen.contains("Восстановить после прерванного сохранения"), "{screen}");
+        assert_no_secret_in_text(&screen, "экран после ошибки удаления пароля");
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        let reopened_err =
+            reopened.file_load_error.as_deref().expect("маркер должен по-прежнему требовать восстановления");
+        assert!(reopened_err.contains("незавершён"), "{reopened_err}");
+        assert!(reopened.secret_load_errors.contains_key("office"));
+        assert_eq!(store.snapshot(), secrets_before, "повторное открытие не меняет секреты");
+
+        // После устранения сбоя удаления повтор в том же окне завершает восстановление.
+        store.allow_delete("Bratsk/office");
+        store.clear_log();
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(app.resolved, "повторное восстановление должно завершиться успешно");
+        assert!(app.confirm.is_none());
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        assert_stopped(&app);
+        assert!(!pending_path(&path).exists(), "маркер должен быть снят после успешного повтора");
+        assert_eq!(fs::read(&path).unwrap(), backup_before);
+        assert_eq!(
+            fs::read(corrupt_backup_path(&path)).unwrap(),
+            current_before,
+            ".corrupt с прежним текущим файлом должен сохраниться"
+        );
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), backup_before);
+        assert!(!path.with_extension("toml.tmp").exists());
+        assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+        assert!(store.sets().is_empty());
+        assert_eq!(store.value("Bratsk/office"), None);
+        assert_eq!(store.value("Bratsk/home").as_deref(), Some(OLD_HOME));
+        assert_no_secret_in_dir(dir.path(), "после успешного повтора восстановления");
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let resolved_screen = normalize(&ui_text(&output));
+        assert!(resolved_screen.contains("Настройки восстановлены и согласованы"), "{resolved_screen}");
+        assert!(!resolved_screen.contains("Действие не выполнено"), "{resolved_screen}");
+        assert_no_secret_in_text(&resolved_screen, "экран после повтора");
+
+        let reloaded = Settings::load(&path, store.as_ref()).unwrap();
+        assert!(reloaded.file_load_error.is_none(), "{:?}", reloaded.file_load_error);
+        assert!(reloaded.secret_load_errors.is_empty(), "{:?}", reloaded.secret_load_errors);
+        assert_eq!(reloaded.listen.port(), 19091);
+        let office = reloaded.profiles.iter().find(|p| p.name == "office").unwrap();
+        assert_eq!(office.password, None);
+        let home = reloaded.profiles.iter().find(|p| p.name == "home").unwrap();
+        assert_eq!(home.password.as_deref(), Some(OLD_HOME));
     }
 
     #[test]
