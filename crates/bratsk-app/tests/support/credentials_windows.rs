@@ -60,7 +60,7 @@ pub fn raw_read(key: &str) -> io::Result<Option<Vec<u8>>> {
 /// Запись произвольных байтов как «Общие учётные данные» Windows.
 /// Используется только для создания синтетических повреждённых записей.
 pub fn raw_write(key: &str, blob: Option<&mut [u8]>) -> io::Result<()> {
-    let target = wide(key);
+    let mut target = wide(key);
     let mut user = wide("bratsk");
     let (size, data) = match blob {
         Some(bytes) => {
@@ -70,7 +70,7 @@ pub fn raw_write(key: &str, blob: Option<&mut [u8]>) -> io::Result<()> {
     };
     let cred = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,
-        TargetName: target.as_ptr() as *mut u16,
+        TargetName: target.as_mut_ptr(),
         CredentialBlobSize: size,
         CredentialBlob: data,
         Persist: CRED_PERSIST_LOCAL_MACHINE,
