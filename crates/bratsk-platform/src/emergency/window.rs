@@ -1,10 +1,12 @@
 //! Завершение сеанса Windows для окна GUI.
 //!
 //! Это единственный изолированный модуль #12 с новым `unsafe`: он ставит
-//! подкласс окна через `SetWindowLongPtrW`, чтобы перехватить
+//! подкласс окна через `SetWindowSubclass`, чтобы перехватить
 //! `WM_QUERYENDSESSION` и `WM_ENDSESSION`, и снимает его при разрушении окна
-//! или объекта-хранителя. Все остальные сообщения передаются прежней оконной
-//! процедуре.
+//! или объекта-хранителя через `RemoveWindowSubclass`. Все остальные сообщения
+//! передаются дальше по цепочке подклассов через `DefSubclassProc` (в итоге —
+//! прежней оконной процедуре `winit`). Блокировка состояния не удерживается
+//! во время вызовов Win32 и пользовательского обработчика.
 //!
 //! * `WM_QUERYENDSESSION` сразу возвращает TRUE: приложение не блокирует
 //!   выключение, не ставит вето и не начинает необратимую остановку.
@@ -23,16 +25,18 @@ use std::sync::{Arc, Mutex};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, GWLP_WNDPROC,
-    WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION, WNDPROC,
+    IsWindow, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
 };
 
 type Callback = Arc<dyn Fn() + Send + Sync + 'static>;
 
+/// Идентификатор нашего подкласса окна в цепочке comctl32.
+const SUBCLASS_ID: usize = 1;
+
 struct InstalledHook {
     hwnd: usize,
-    previous: WNDPROC,
     callback: Callback,
 }
 
@@ -67,27 +71,39 @@ impl SessionShutdownHook {
     }
 
     fn install_hwnd(hwnd: HWND, callback: Callback) -> io::Result<Self> {
-        let mut state = HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "обработчик завершения сеанса уже установлен",
-            ));
+        {
+            let mut state = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            if state.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "обработчик завершения сеанса уже установлен",
+                ));
+            }
+            // Публикуем состояние до установки подкласса: сообщения,
+            // пришедшие сразу после `SetWindowSubclass`, уже найдут callback,
+            // а замок не удерживается через вызов Win32.
+            *state = Some(InstalledHook { hwnd: hwnd as usize, callback });
         }
 
         // SAFETY: hwnd получен из действующего окна вызывающего потока;
-        // wndproc имеет совместимую сигнатуру WNDPROC и живёт всё время
-        // программы. Прежняя процедура сохраняется для передачи сообщений.
-        let previous_raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc_addr()) };
-        if previous_raw == 0 {
-            return Err(io::Error::last_os_error());
+        // subclass_proc имеет сигнатуру SUBCLASSPROC и живёт всё время
+        // программы. comctl32 хранит подкласс в цепочке окна и сам передаёт
+        // сообщения следующей процедуре через DefSubclassProc.
+        let installed = unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0) };
+        if installed == 0 {
+            let error = io::Error::last_os_error();
+            let error = if error.raw_os_error() == Some(0) {
+                io::Error::other("SetWindowSubclass не установил обработчик окна")
+            } else {
+                error
+            };
+            let mut state = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(state.as_ref(), Some(hook) if hook.hwnd == hwnd as usize) {
+                *state = None;
+            }
+            return Err(error);
         }
-        // SAFETY: ненулевой адрес прежней оконной процедуры Windows имеет
-        // тип WNDPROC; размеры указателя и isize совпадают.
-        let previous = unsafe { std::mem::transmute::<isize, WNDPROC>(previous_raw) };
-        let hwnd = hwnd as usize;
-        *state = Some(InstalledHook { hwnd, previous, callback });
-        Ok(Self { hwnd })
+        Ok(Self { hwnd: hwnd as usize })
     }
 }
 
@@ -102,14 +118,12 @@ impl Drop for SessionShutdownHook {
         };
         let Some(hook) = installed else { return };
         let hwnd = self.hwnd as HWND;
-        // SAFETY: проверяем, что окно ещё существует и его процедура всё ещё
-        // наша, прежде чем вернуть сохранённую прежнюю процедуру. Если окно
+        // SAFETY: RemoveWindowSubclass снимает именно наш подкласс из цепочки,
+        // не затрагивая установленные поверх чужие подклассы. Если окно уже
         // разрушено, WM_NCDESTROY уже снял состояние и этот путь не нужен.
         unsafe {
-            if IsWindow(hwnd) != 0 && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == wndproc_addr() {
-                if let Some(previous) = hook.previous {
-                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, previous as *const () as isize);
-                }
+            if IsWindow(hwnd) != 0 {
+                RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
             }
         }
         // callback освобождается вне блокировки и после снятия подкласса.
@@ -117,37 +131,15 @@ impl Drop for SessionShutdownHook {
     }
 }
 
-fn wndproc_addr() -> isize {
-    wndproc as *const () as isize
-}
-
-fn call_previous(previous: WNDPROC, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match previous {
-        // SAFETY: previous — сохранённая оконная процедура этого же окна,
-        // аргументы переданы без изменений из нашей процедуры.
-        Some(previous) => unsafe { CallWindowProcW(Some(previous), hwnd, msg, wparam, lparam) },
-        // SAFETY: запасной путь для сообщений без сохранённой процедуры.
-        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-fn previous_proc(hwnd: HWND) -> WNDPROC {
+fn current_callback(hwnd: HWND) -> Option<Callback> {
     let state = HOOK.lock().unwrap_or_else(|e| e.into_inner());
     match state.as_ref() {
-        Some(hook) if hook.hwnd == hwnd as usize => hook.previous,
+        Some(hook) if hook.hwnd == hwnd as usize => Some(hook.callback.clone()),
         _ => None,
     }
 }
 
-fn hook_and_callback(hwnd: HWND) -> (WNDPROC, Option<Callback>) {
-    let state = HOOK.lock().unwrap_or_else(|e| e.into_inner());
-    match state.as_ref() {
-        Some(hook) if hook.hwnd == hwnd as usize => (hook.previous, Some(hook.callback.clone())),
-        _ => (None, None),
-    }
-}
-
-fn detach_for_destroy(hwnd: HWND) -> WNDPROC {
+fn detach_for_destroy(hwnd: HWND) {
     let installed = {
         let mut state = HOOK.lock().unwrap_or_else(|e| e.into_inner());
         match state.as_ref() {
@@ -155,14 +147,13 @@ fn detach_for_destroy(hwnd: HWND) -> WNDPROC {
             _ => None,
         }
     };
-    match installed {
-        Some(hook) => {
-            let previous = hook.previous;
-            drop(hook);
-            previous
-        }
-        None => None,
+    // SAFETY: WM_NCDESTROY пришло через наш подкласс; снимаем его до передачи
+    // сообщения дальше. Повторное снятие безопасно.
+    unsafe {
+        RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
     }
+    // callback освобождается вне блокировки.
+    drop(installed);
 }
 
 fn invoke_callback(callback: Callback) {
@@ -188,33 +179,50 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESU
         return 1;
     }
     if msg == WM_ENDSESSION {
-        if wparam == 0 {
-            // Завершение отменено: ничего не останавливаем и не меняем.
-            return call_previous(previous_proc(hwnd), hwnd, msg, wparam, lparam);
+        if wparam != 0 {
+            // wParam = FALSE (отмена) ничего не останавливает и не меняет.
+            if let Some(callback) = current_callback(hwnd) {
+                invoke_callback(callback);
+            }
         }
-        let (previous, callback) = hook_and_callback(hwnd);
-        if let Some(callback) = callback {
-            invoke_callback(callback);
-        }
-        return call_previous(previous, hwnd, msg, wparam, lparam);
+        // SAFETY: подкласс установлен на этом окне; DefSubclassProc передаёт
+        // сообщение дальше по цепочке к прежней процедуре окна.
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
     if msg == WM_NCDESTROY {
-        let previous = detach_for_destroy(hwnd);
-        return call_previous(previous, hwnd, msg, wparam, lparam);
+        detach_for_destroy(hwnd);
+        // SAFETY: подкласс снят; DefSubclassProc завершает штатную обработку
+        // WM_NCDESTROY в оставшейся цепочке подклассов и процедуре окна.
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
-    call_previous(previous_proc(hwnd), hwnd, msg, wparam, lparam)
+    // SAFETY: сообщение получено нашим подклассом этого окна; передаём его
+    // дальше без изменений.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    if uid_subclass != SUBCLASS_ID {
+        // SAFETY: чужой подкласс не наш; пропускаем сообщение дальше.
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
     match catch_unwind(AssertUnwindSafe(|| handle_message(hwnd, msg, wparam, lparam))) {
         Ok(result) => result,
         Err(_) => {
             // Даже сообщение в журнал не должно выпустить панику через FFI.
-            let _ = catch_unwind(|| tracing::error!("паника в оконной процедуре Bratsk"));
+            let _ = catch_unwind(|| tracing::error!("паника в подкласс-процедуре окна Bratsk"));
             if msg == WM_QUERYENDSESSION {
                 1
             } else {
-                0
+                // SAFETY: подкласс всё ещё в цепочке; не обрываем обработку
+                // сообщения из-за паники нашей части.
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
             }
         }
     }

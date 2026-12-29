@@ -62,12 +62,72 @@ pub(crate) enum SessionEndEvent {
 /// сеанса Windows отменяют текущую задачу и ждут отката в пределах одного
 /// общего бюджета. Повторные события одного сеанса не запускают второй откат
 /// и не продлевают бюджет; после нового запуска движка бюджет свежий.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ReportState {
+    #[default]
+    None,
+    TimedOut,
+    Completed,
+}
+
+/// Состояние одного выхода: срок, поколение движка и уже выданный отчёт
+/// связаны и всегда меняются под одним замком.
+#[derive(Default)]
+struct ExitState {
+    deadline: Option<Instant>,
+    session_generation: Option<u64>,
+    report: ReportState,
+}
+
+/// Единый замок состояния выхода. Метод `lock` в тестовых сборках сохраняет
+/// прежний доступ к сроку выхода (`*deadline = Some(...)`), не вводя
+/// отдельный замок только для дедлайна.
+struct ExitBudget {
+    state: Mutex<ExitState>,
+}
+
+impl ExitBudget {
+    fn new() -> Self {
+        Self { state: Mutex::new(ExitState::default()) }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ExitState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn lock(&self) -> std::sync::LockResult<DeadlineGuard<'_>> {
+        self.state
+            .lock()
+            .map(|state| DeadlineGuard { state })
+            .map_err(|e| std::sync::PoisonError::new(DeadlineGuard { state: e.into_inner() }))
+    }
+}
+
+#[cfg(test)]
+struct DeadlineGuard<'a> {
+    state: std::sync::MutexGuard<'a, ExitState>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for DeadlineGuard<'_> {
+    type Target = Option<Instant>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state.deadline
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for DeadlineGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state.deadline
+    }
+}
+
 pub(crate) struct ShutdownController {
     engine: Arc<Engine>,
-    deadline: Mutex<Option<Instant>>,
-    /// Генерация движка, к которой относится текущий `deadline`.
-    session_generation: Mutex<Option<u64>>,
-    reported: AtomicBool,
+    deadline: ExitBudget,
     close_requested: AtomicBool,
     context: Mutex<Option<egui::Context>>,
 }
@@ -76,9 +136,7 @@ impl ShutdownController {
     pub(crate) fn new(engine: Arc<Engine>) -> Self {
         Self {
             engine,
-            deadline: Mutex::new(None),
-            session_generation: Mutex::new(None),
-            reported: AtomicBool::new(false),
+            deadline: ExitBudget::new(),
             close_requested: AtomicBool::new(false),
             context: Mutex::new(None),
         }
@@ -103,42 +161,65 @@ impl ShutdownController {
         self.close_requested.load(Ordering::SeqCst)
     }
 
-    fn remaining(&self) -> Duration {
-        let mut deadline = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
-        let start = *deadline.get_or_insert_with(Instant::now);
-        SHUTDOWN_BUDGET.saturating_sub(start.elapsed())
-    }
-
     /// Начинает новый бюджет, если движок перешёл к следующему запуску.
     /// Повторные события одного выхода видят ту же генерацию и бюджет не
     /// продлевают; новый сеанс после отмены или завершения получает свежий.
-    fn exit_budget(&self) -> Duration {
+    /// Возвращает остаток бюджета и поколение, к которому он относится.
+    fn begin_exit_budget(&self) -> (Duration, u64) {
         let generation = self.engine.run_generation();
-        let mut session = self.session_generation.lock().unwrap_or_else(|e| e.into_inner());
-        match *session {
+        let mut state = self.deadline.lock_state();
+        match state.session_generation {
             Some(previous) if previous != generation => {
-                *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.reported.store(false, Ordering::SeqCst);
-                *session = Some(generation);
+                state.deadline = None;
+                state.report = ReportState::None;
+                state.session_generation = Some(generation);
             }
             None => {
                 // Первый вызов не сбрасывает deadline, если он уже был задан
                 // (например, внешним ограничением или тестом).
-                *session = Some(generation);
+                state.session_generation = Some(generation);
             }
             _ => {}
         }
-        drop(session);
-        self.remaining()
+        let start = *state.deadline.get_or_insert_with(Instant::now);
+        (SHUTDOWN_BUDGET.saturating_sub(start.elapsed()), generation)
     }
 
     pub(crate) fn remaining_budget(&self) -> Duration {
-        self.exit_budget()
+        self.begin_exit_budget().0
     }
 
     pub(crate) fn stop_and_wait(&self) -> ShutdownOutcome {
-        let outcome = self.engine.shutdown(self.exit_budget());
-        if !self.reported.swap(true, Ordering::SeqCst) {
+        let (budget, generation) = self.begin_exit_budget();
+        let outcome = self.engine.shutdown(budget);
+        let should_report = {
+            let mut state = self.deadline.lock_state();
+            if state.session_generation != Some(generation) {
+                false
+            } else {
+                match outcome {
+                    ShutdownOutcome::TimedOut => {
+                        if state.report == ReportState::None {
+                            state.report = ReportState::TimedOut;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    ShutdownOutcome::Completed => {
+                        if state.report != ReportState::Completed {
+                            // В том числе переход TimedOut -> Completed: итоговая
+                            // ошибка отката не должна теряться после таймаута.
+                            state.report = ReportState::Completed;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+        };
+        if should_report {
             match outcome {
                 ShutdownOutcome::TimedOut => warn!(
                     "остановка не завершилась за {:?}; незавершённые изменения (если были) остаются в журнале для восстановления при следующем запуске",

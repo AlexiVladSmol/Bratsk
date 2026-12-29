@@ -75,8 +75,9 @@ fn main() -> eframe::Result {
         bratsk_platform::emergency::install_console_handler();
     }
 
-    // SIGINT/SIGTERM в Linux: отменить работу и попросить окно закрыться;
-    // окончательный откат выполняет единый путь on_exit/stop_and_wait.
+    // SIGINT/SIGTERM в Linux: отменить работу, попросить окно закрыться и
+    // запустить ограниченный откат в отдельном потоке, даже если цикл окна
+    // завис. Повторный откат не выполняется благодаря общему бюджету.
     #[cfg(unix)]
     {
         let signal_engine = engine.clone();
@@ -166,6 +167,7 @@ async fn watch_shutdown_signals(engine: Arc<Engine>, shutdown: Arc<app::Shutdown
             return;
         }
     };
+    let mut rollback_started = false;
     loop {
         let (name, alive) = tokio::select! {
             r = sigint.recv() => ("SIGINT", r.is_some()),
@@ -177,6 +179,18 @@ async fn watch_shutdown_signals(engine: Arc<Engine>, shutdown: Arc<app::Shutdown
         info!("получен {name}: остановка Bratsk и закрытие окна");
         engine.stop();
         shutdown.request_close();
+        if !rollback_started {
+            rollback_started = true;
+            // `stop_and_wait` использует `rt.block_on`, поэтому его нельзя
+            // вызывать на worker-потоке Tokio; отдельный поток также
+            // гарантирует ограниченный откат при зависшем цикле окна.
+            let rollback_shutdown = shutdown.clone();
+            if let Err(e) = std::thread::Builder::new().name("bratsk-shutdown".into()).spawn(move || {
+                let _ = rollback_shutdown.stop_and_wait();
+            }) {
+                warn!("не удалось запустить ограниченный откат при сигнале: {e}");
+            }
+        }
     }
 }
 
