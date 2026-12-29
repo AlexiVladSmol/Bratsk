@@ -225,6 +225,36 @@ fn target_parse_rejects_control_characters_and_invalid_names() {
     assert!(TargetAddr::parse(&format!("{too_long}:443"), None).is_err());
 }
 
+#[test]
+fn target_parse_rejects_overlong_label_and_non_ascii_domains() {
+    let label63 = "a".repeat(63);
+    assert_eq!(
+        TargetAddr::parse(&format!("{label63}.example:443"), None).unwrap(),
+        TargetAddr::Domain(format!("{label63}.example"), 443),
+        "метка ровно 63 байта должна приниматься"
+    );
+
+    let label64 = "a".repeat(64);
+    let cases = [
+        ("метка 64 байта", format!("{label64}.example:443")),
+        ("кириллица", "пример.рф:443".into()),
+        ("полноширинные символы", "example.１２３:443".into()),
+    ];
+    for (label, value) in cases {
+        assert!(TargetAddr::parse(&value, None).is_err(), "{label}: домен {value:?} должен отклоняться");
+    }
+}
+
+#[test]
+fn target_parse_stays_strict_about_surrounding_whitespace() {
+    for value in [" example.com:443", "example.com:443 ", "\texample.com:443\n", " 127.0.0.1:80 "] {
+        assert!(
+            TargetAddr::parse(value, None).is_err(),
+            "протокольный разбор {value:?} должен оставаться строгим (без trim)"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Upstream SOCKS5
 // ---------------------------------------------------------------------------
@@ -735,6 +765,71 @@ async fn local_socks5_rejects_control_characters_and_bad_names_without_connectin
         let req = domain_request(host, 80);
         run_invalid_request(&local, &req, 0x01, label).await;
     }
+
+    local.stop().await;
+}
+
+#[tokio::test]
+async fn local_socks5_rejects_overlong_label_and_non_ascii_domains_without_connecting() {
+    let local = start_spy_local().await;
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("метка 64 байта", format!("{}.com", "a".repeat(64)).into_bytes()),
+        ("кириллица", "пример.рф".as_bytes().to_vec()),
+        ("полноширинные символы", "example.１２３".as_bytes().to_vec()),
+    ];
+    for (label, host) in cases {
+        let req = domain_request(&host, 80);
+        run_invalid_request(&local, &req, 0x01, label).await;
+    }
+    local.stop().await;
+}
+
+#[tokio::test]
+async fn local_socks5_rejects_wrong_greeting_version_before_methods() {
+    let local = start_spy_local().await;
+
+    // Заголовок приветствия с версией 0x04 и одним методом, но без байта метода:
+    // сервер обязан проверить версию сразу и не ждать список методов.
+    tokio::time::timeout(STEP, async {
+        let mut c = TcpStream::connect(local.addr).await.unwrap();
+        c.write_all(&[0x04, 0x01]).await.unwrap();
+        let mut reply = Vec::new();
+        c.read_to_end(&mut reply).await.unwrap();
+        assert!(
+            reply.is_empty() || reply == [0x05, 0xFF],
+            "неверная версия приветствия должна отклоняться, получено {reply:?}"
+        );
+    })
+    .await
+    .expect("сервер не проверил версию приветствия сразу после заголовка");
+
+    // Полное приветствие с неверной версией и валидный CONNECT: отказ без
+    // выбора метода и без обращения к upstream.
+    let before = local.upstream_hits.load(Ordering::SeqCst);
+    let full = [
+        0x04, 0x01, 0x00, // версия 0x04, один метод NO_AUTH
+        0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80, // CONNECT 127.0.0.1:80
+    ];
+    tokio::time::timeout(STEP, async {
+        let mut c = TcpStream::connect(local.addr).await.unwrap();
+        c.write_all(&full).await.unwrap();
+        let _ = c.shutdown().await;
+        let mut reply = Vec::new();
+        // Сервер мог закрыть сокет с непрочитанным CONNECT (RST) — важен
+        // только сам факт, что выбор NO_AUTH не был отправлен.
+        let _ = c.read_to_end(&mut reply).await;
+        assert!(
+            !reply.starts_with(&[0x05, 0x00]),
+            "неверная версия приветствия не должна завершаться выбором NO_AUTH: {reply:?}"
+        );
+    })
+    .await
+    .expect("локальный SOCKS5 не ответил вовремя");
+    assert_eq!(
+        local.upstream_hits.load(Ordering::SeqCst),
+        before,
+        "при неверной версии приветствия соединение с upstream/целью не открывается"
+    );
 
     local.stop().await;
 }
