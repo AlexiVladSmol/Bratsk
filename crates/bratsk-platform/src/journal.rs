@@ -5,6 +5,12 @@
 //! запуске журнал будет найден и все изменения откатятся в обратном порядке.
 //! Откат идемпотентен: «маршрута уже нет» — не ошибка.
 //!
+//! Исключение — добавление маршрута: владение подтверждает ответ ОС, поэтому
+//! в существующий формат журнала (`route`) маршрут пишется только после
+//! успешного создания. Если сохранение журнала после этого срывается,
+//! собственный маршрут сразу удаляется; неподтверждённое намерение в журнал
+//! не попадает, чтобы ни новый, ни старый клиент не удалил чужой маршрут.
+//!
 //! Файл блокировки гарантирует, что работает один экземпляр и чужой журнал
 //! (живого процесса) никто не откатит.
 
@@ -77,10 +83,6 @@ pub enum Change {
     SystemProxy { previous: SystemProxyState },
     /// Мы добавили маршрут (существовавшие до нас маршруты не записываются).
     Route { route: RouteSpec },
-    /// Намерение добавить маршрут записано в журнал, но ОС ещё не подтвердила
-    /// создание. Такой маршрут при восстановлении не удаляется, чтобы не
-    /// задеть чужой маршрут при сбое между проверкой и записью в журнал.
-    RouteUnconfirmed { route: RouteSpec },
     /// Мы создали виртуальный адаптер (этап 4).
     TunAdapter { name: String },
 }
@@ -89,7 +91,7 @@ impl std::fmt::Display for Change {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Change::SystemProxy { .. } => write!(f, "системный прокси"),
-            Change::Route { route } | Change::RouteUnconfirmed { route } => write!(f, "маршрут {route}"),
+            Change::Route { route } => write!(f, "маршрут {route}"),
             Change::TunAdapter { name } => write!(f, "адаптер «{name}»"),
         }
     }
@@ -140,12 +142,51 @@ pub enum JournalError {
     Io { path: PathBuf, source: io::Error },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct JournalFile {
     version: u32,
     pid: u32,
     created_unix: u64,
     changes: Vec<Change>,
+}
+
+/// Запись, прочитанная из журнала. Промежуточный вариант `route_unconfirmed`
+/// больше не записывается, но должен безопасно обрабатываться при восстановлении.
+enum JournalChange {
+    Confirmed(Change),
+    LegacyUnconfirmed { route: RouteSpec },
+}
+
+impl<'de> Deserialize<'de> for JournalChange {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Raw {
+            SystemProxy { previous: SystemProxyState },
+            Route { route: RouteSpec },
+            RouteUnconfirmed { route: RouteSpec },
+            TunAdapter { name: String },
+        }
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::SystemProxy { previous } => Self::Confirmed(Change::SystemProxy { previous }),
+            Raw::Route { route } => Self::Confirmed(Change::Route { route }),
+            Raw::RouteUnconfirmed { route } => Self::LegacyUnconfirmed { route },
+            Raw::TunAdapter { name } => Self::Confirmed(Change::TunAdapter { name }),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct JournalFileRead {
+    #[serde(rename = "version")]
+    _version: u32,
+    pid: u32,
+    #[serde(rename = "created_unix")]
+    _created_unix: u64,
+    changes: Vec<JournalChange>,
 }
 
 /// Итог отката.
@@ -219,7 +260,7 @@ impl SystemChanges {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(JournalError::Io { path, source }),
         };
-        let old: JournalFile = match serde_json::from_slice(&data) {
+        let old: JournalFileRead = match serde_json::from_slice(&data) {
             Ok(j) => j,
             Err(e) => {
                 // Повреждённый журнал не должен блокировать запуск навсегда.
@@ -232,14 +273,10 @@ impl SystemChanges {
                 }));
             }
         };
-        warn!(
-            "найден журнал незавершённого сеанса (PID {}, изменений: {}) — откатываю",
-            old.pid,
-            old.changes.len()
-        );
-        self.changes = old.changes;
-        let mut report = self.undo_all();
-        report.previous_pid = Some(old.pid);
+        let JournalFileRead { _version, pid, _created_unix, changes } = old;
+        warn!("найден журнал незавершённого сеанса (PID {pid}, изменений: {}) — откатываю", changes.len());
+        let mut report = self.undo_changes(changes);
+        report.previous_pid = Some(pid);
         Ok(Some(report))
     }
 
@@ -258,78 +295,52 @@ impl SystemChanges {
 
     /// Добавляет маршрут. `Ok(false)` — такой маршрут уже был (не наш, откатывать не будем).
     ///
-    /// Сначала в журнал пишется намерение без подтверждения владения: если
-    /// процесс аварийно завершится до ответа ОС, восстановление не удалит
-    /// маршрут, который мог принадлежать другому владельцу.
+    /// Сначала ОС должна подтвердить создание маршрута, и только затем он
+    /// попадает в существующий формат журнала `route`. Неудачная попытка
+    /// (включая `AlreadyExists`) не оставляет записи, поэтому восстановление
+    /// не удалит чужой маршрут, в том числе при понижении версии клиента.
+    /// Если после создания не удалось сохранить журнал, собственный маршрут
+    /// сразу удаляется; неоднозначный случай возвращается как ошибка.
     pub fn add_route(&mut self, r: RouteSpec) -> io::Result<bool> {
-        self.push(Change::RouteUnconfirmed { route: r.clone() })?;
         match self.ops.add_route(&r) {
             Ok(()) => {
-                // ОС подтвердила создание: фиксируем владение до продолжения.
-                if let Some(slot) = self.changes.last_mut() {
-                    *slot = Change::Route { route: r.clone() };
-                }
+                self.changes.push(Change::Route { route: r.clone() });
                 if let Err(save_err) = self.save() {
-                    warn!("не удалось сохранить подтверждение владения маршрутом {r}: {save_err}");
-                    // Владелец подтверждён ответом ОС, поэтому пытаемся сразу
-                    // убрать собственный маршрут; запись в журнале остаётся
-                    // неподтверждённой и безопасной для восстановления.
+                    warn!("не удалось сохранить добавленный маршрут {r} в журнале: {save_err}");
+                    // ОС подтвердила создание, но журнал не записан. Пытаемся
+                    // сразу убрать собственный маршрут, чтобы не оставлять его
+                    // без подтверждённой записи.
+                    self.changes.pop();
                     match self.ops.delete_route(&r) {
-                        Ok(()) => {
-                            self.changes.pop();
-                            let _ = self.save();
-                        }
-                        Err(del_err) if del_err.kind() == io::ErrorKind::NotFound => {
-                            self.changes.pop();
-                            let _ = self.save();
-                        }
+                        Ok(()) => {}
+                        Err(del_err) if del_err.kind() == io::ErrorKind::NotFound => {}
                         Err(del_err) => {
+                            // Владение подтверждено ответом ОС: оставляем запись
+                            // в памяти, чтобы штатный откат мог повторить удаление.
+                            self.changes.push(Change::Route { route: r.clone() });
                             warn!("не удалось удалить собственный маршрут {r} после сбоя журнала: {del_err}");
                             return Err(io::Error::new(
                                 save_err.kind(),
                                 format!(
-                                    "маршрут {r} добавлен, но подтверждение в журнале не сохранено \
-                                     ({save_err}), а откат добавления не удался ({del_err}); \
-                                     состояние неоднозначно"
+                                    "маршрут {r} добавлен, но не сохранён в журнале ({save_err}), \
+                                     а откат добавления не удался ({del_err}); состояние неоднозначно"
                                 ),
                             ));
                         }
                     }
                     return Err(io::Error::new(
                         save_err.kind(),
-                        format!("не удалось подтвердить маршрут {r} в журнале: {save_err}"),
+                        format!("не удалось сохранить маршрут {r} в журнале: {save_err}"),
                     ));
                 }
                 info!("добавлен маршрут {r}");
                 Ok(true)
             }
-            Err(e) => {
-                self.changes.pop();
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    if let Err(save_err) = self.save() {
-                        return Err(io::Error::new(
-                            save_err.kind(),
-                            format!(
-                                "маршрут {r} уже существует, но не удалось убрать запись из журнала \
-                                 ({save_err}); маршрут оставлен, состояние журнала неоднозначно"
-                            ),
-                        ));
-                    }
-                    info!("маршрут {r} уже существует — оставляем как есть");
-                    Ok(false)
-                } else {
-                    self.save().map_err(|save_err| {
-                        io::Error::new(
-                            save_err.kind(),
-                            format!(
-                                "{e}; и не удалось убрать запись маршрута {r} из журнала \
-                                 ({save_err}); состояние журнала неоднозначно"
-                            ),
-                        )
-                    })?;
-                    Err(e)
-                }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                info!("маршрут {r} уже существует — оставляем как есть");
+                Ok(false)
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -379,18 +390,38 @@ impl SystemChanges {
     /// Откатывает всё в обратном порядке. Неудачные пункты остаются в журнале
     /// и будут повторены при следующем запуске.
     fn undo_all(&mut self) -> RecoveryReport {
+        let entries = std::mem::take(&mut self.changes).into_iter().map(JournalChange::Confirmed).collect();
+        self.undo_changes(entries)
+    }
+
+    fn undo_changes(&mut self, mut entries: Vec<JournalChange>) -> RecoveryReport {
         let mut report = RecoveryReport::default();
         let mut remaining = Vec::new();
-        while let Some(c) = self.changes.pop() {
-            match undo(self.ops.as_ref(), &c) {
-                Ok(()) => {
-                    info!("откат: {c}");
-                    report.undone.push(c.to_string());
-                }
-                Err(e) => {
-                    warn!("откат «{c}» не удался: {e}");
-                    report.failed.push(format!("{c}: {e}"));
-                    remaining.push(c);
+        while let Some(entry) = entries.pop() {
+            match entry {
+                JournalChange::Confirmed(c) => match undo(self.ops.as_ref(), &c) {
+                    Ok(()) => {
+                        info!("откат: {c}");
+                        report.undone.push(c.to_string());
+                    }
+                    Err(e) => {
+                        warn!("откат «{c}» не удался: {e}");
+                        report.failed.push(format!("{c}: {e}"));
+                        remaining.push(c);
+                    }
+                },
+                JournalChange::LegacyUnconfirmed { route } => {
+                    // Неподтверждённое намерение из промежуточного журнала:
+                    // удалять маршрут нельзя (он может быть чужим). Сообщаем
+                    // об неоднозначности один раз и не сохраняем запись снова.
+                    warn!(
+                        "неподтверждённое добавление маршрута {route} пропущено: \
+                         удаление небезопасно, состояние неоднозначно"
+                    );
+                    report.failed.push(format!(
+                        "маршрут {route}: создание Bratsk не подтверждено — не удаляю \
+                         (состояние неоднозначно)"
+                    ));
                 }
             }
         }
@@ -447,10 +478,6 @@ fn undo(ops: &dyn SystemOps, c: &Change) -> io::Result<()> {
     match c {
         Change::SystemProxy { previous } => ops.write_system_proxy(previous),
         Change::Route { route } => ignore_missing(ops.delete_route(route)),
-        Change::RouteUnconfirmed { .. } => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "создание маршрута Bratsk не подтверждено — не удаляю (состояние неоднозначно)",
-        )),
         Change::TunAdapter { name } => ignore_missing(ops.remove_tun_adapter(name)),
     }
 }
