@@ -75,15 +75,21 @@ impl ProtectedDialer {
 
     /// Соединение с конкретным адресом через физический интерфейс.
     pub async fn connect_addr(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        let route = self.selector.route_for(addr.ip())?;
-        let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-        self.binder.bind_to_interface(&sock, route.if_index, addr.is_ipv6())?;
-        sock.set_nonblocking(true)?;
-        sock.set_tcp_nodelay(true)?;
-        debug!("{addr}: защищённый сокет через интерфейс {}", route.if_index);
-        let std: std::net::TcpStream = sock.into();
-        let fut = TcpSocket::from_std_stream(std).connect(addr);
-        tokio::time::timeout(self.connect_timeout, fut)
+        self.connect_addr_with_timeout(addr, self.connect_timeout).await
+    }
+
+    async fn connect_addr_with_timeout(&self, addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+        let connect = async {
+            let route = self.selector.route_for_async(addr.ip()).await?;
+            let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+            self.binder.bind_to_interface(&sock, route.if_index, addr.is_ipv6())?;
+            sock.set_nonblocking(true)?;
+            sock.set_tcp_nodelay(true)?;
+            debug!("{addr}: защищённый сокет через интерфейс {}", route.if_index);
+            let std: std::net::TcpStream = sock.into();
+            TcpSocket::from_std_stream(std).connect(addr).await
+        };
+        tokio::time::timeout(timeout, connect)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения"))?
     }
@@ -93,9 +99,24 @@ impl Dialer for ProtectedDialer {
     fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
         Box::pin(async move {
             let ips = self.resolve(host, port).await?;
+            if ips.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("имя {host} не разрешилось")));
+            }
+            let deadline = tokio::time::Instant::now() + self.connect_timeout;
+            let total = ips.len();
             let mut last = io::Error::new(io::ErrorKind::NotFound, format!("имя {host} не разрешилось"));
-            for ip in ips {
-                match self.connect_addr(SocketAddr::new(ip, port)).await {
+            for (index, ip) in ips.into_iter().enumerate() {
+                let remaining_ips = total - index;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    last = io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения");
+                    break;
+                }
+                // Делим остаток общего бюджета между оставшимися адресами,
+                // чтобы недоступные адреса не израсходовали время рабочего.
+                let share_count = u32::try_from(remaining_ips).unwrap_or(u32::MAX);
+                let attempt_timeout = remaining / share_count;
+                match self.connect_addr_with_timeout(SocketAddr::new(ip, port), attempt_timeout).await {
                     Ok(s) => return Ok(s),
                     Err(e) => last = e,
                 }
