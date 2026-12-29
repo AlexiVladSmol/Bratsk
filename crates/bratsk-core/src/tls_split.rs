@@ -507,7 +507,7 @@ mod tests {
             let mut report = Vec::new();
             let outcome = {
                 let mut record = |n: u64| report.push(n);
-                let mut fut = Box::pin(forward_with_report(&mut reader, &mut writer, &mut record));
+                let mut fut = std::pin::pin!(forward_with_report(&mut reader, &mut writer, &mut record));
                 poll_to_pending(fut.as_mut())
             };
             assert!(matches!(outcome, Poll::Pending), "max_chunk={max_chunk}, limit={accept_limit}");
@@ -524,7 +524,7 @@ mod tests {
         let mut report = Vec::new();
         let outcome = {
             let mut record = |n: u64| report.push(n);
-            let mut fut = Box::pin(forward_with_report(&mut reader, &mut writer, &mut record));
+            let mut fut = std::pin::pin!(forward_with_report(&mut reader, &mut writer, &mut record));
             poll_to_pending(fut.as_mut())
         };
         assert!(matches!(outcome, Poll::Pending));

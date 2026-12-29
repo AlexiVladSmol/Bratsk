@@ -575,7 +575,7 @@ mod tests {
             let mut server = MockStream::limited(&[], max_chunk, accept_limit, Stop::Pending);
             let stats = Stats::default();
             let outcome = {
-                let mut fut = Box::pin(relay_tunnel_with_stats(&mut client, &mut server, &stats));
+                let mut fut = std::pin::pin!(relay_tunnel_with_stats(&mut client, &mut server, &stats));
                 poll_to_pending(fut.as_mut())
             };
             assert!(matches!(outcome, Poll::Pending), "max_chunk={max_chunk}, limit={accept_limit}");
@@ -592,7 +592,7 @@ mod tests {
         let mut server = MockStream::limited(&[], 3, accept_limit, Stop::Pending);
         let stats = Stats::default();
         let outcome = {
-            let mut fut = Box::pin(relay_tunnel_with_stats(&mut client, &mut server, &stats));
+            let mut fut = std::pin::pin!(relay_tunnel_with_stats(&mut client, &mut server, &stats));
             poll_to_pending(fut.as_mut())
         };
         assert!(matches!(outcome, Poll::Pending));
