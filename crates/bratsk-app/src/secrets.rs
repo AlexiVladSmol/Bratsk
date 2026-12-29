@@ -138,6 +138,16 @@ pub mod windows {
         }
     }
 
+    /// Затирает элементы буфера стандартными средствами без `unsafe`.
+    ///
+    /// Компилятор вправе оптимизировать запись нулей, если значение больше
+    /// не читается; для гарантированного затирания нужен `zeroize`, который
+    /// сейчас несовместим с MSRV проекта.
+    fn wipe_words(words: &mut [u16]) {
+        words.fill(0);
+        std::hint::black_box(words);
+    }
+
     /// Декодирует blob пароля (UTF-16LE без завершающего нуля).
     ///
     /// `size == 0` — пустой пароль; `blob` при этом не разыменовывается и
@@ -150,7 +160,7 @@ pub mod windows {
     ///
     /// Если `size` не равно нулю, `blob` должен быть пригоден для чтения
     /// `size` байт. Если `size == 0`, `blob` не используется.
-    pub(crate) unsafe fn decode_credential_blob(blob: *const u8, size: u32) -> io::Result<String> {
+    pub(super) unsafe fn decode_credential_blob(blob: *const u8, size: u32) -> io::Result<String> {
         if size == 0 {
             return Ok(String::new());
         }
@@ -162,15 +172,17 @@ pub mod windows {
         }
         let bytes = unsafe { std::slice::from_raw_parts(blob, size as usize) };
         let mut words = Vec::with_capacity(bytes.len() / 2);
-        for pair in bytes.chunks_exact(2) {
-            words.push(u16::from_le_bytes([pair[0], pair[1]]));
+        let mut rest = bytes;
+        while let [lo, hi, tail @ ..] = rest {
+            words.push(u16::from_le_bytes([*lo, *hi]));
+            rest = tail;
         }
-        match String::from_utf16(&words) {
+        let result = String::from_utf16(&words);
+        // Временный буфер с паролем затирается на всех путях выхода.
+        wipe_words(&mut words);
+        match result {
             Ok(secret) => Ok(secret),
-            Err(_) => {
-                words.iter_mut().for_each(|w| *w = 0);
-                Err(invalid_secret("неверная кодировка UTF-16"))
-            }
+            Err(_) => Err(invalid_secret("неверная кодировка UTF-16")),
         }
     }
 
@@ -205,12 +217,13 @@ pub mod windows {
             let mut target = wide(key);
             let mut user = wide("bratsk");
             let mut blob: Vec<u16> = secret.encode_utf16().collect();
-            let size = u32::try_from(blob.len()).ok().and_then(|n| n.checked_mul(2)).ok_or_else(|| {
-                io::Error::new(
+            let Some(size) = u32::try_from(blob.len()).ok().and_then(|n| n.checked_mul(2)) else {
+                wipe_words(&mut blob);
+                return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "пароль слишком длинный для диспетчера учётных данных",
-                )
-            })?;
+                ));
+            };
             let cred = CREDENTIALW {
                 Type: CRED_TYPE_GENERIC,
                 TargetName: target.as_mut_ptr(),
@@ -222,7 +235,7 @@ pub mod windows {
             };
             let ok = unsafe { CredWriteW(&cred, 0) };
             // Затираем копию пароля в памяти.
-            blob.iter_mut().for_each(|w| *w = 0);
+            wipe_words(&mut blob);
             if ok == 0 {
                 let code = unsafe { GetLastError() };
                 return Err(os_error("запись пароля в диспетчер учётных данных", code));
