@@ -825,6 +825,18 @@ mod recovery_tests {
         );
     }
 
+    fn assert_cached_flags(
+        app: &RecoveryApp,
+        ctx: &egui::Context,
+        marker: bool,
+        backup: bool,
+        context: &str,
+    ) {
+        let flags = app.cached_flags(ctx);
+        assert_eq!(flags.marker, marker, "{context}: неверный кэш маркера");
+        assert_eq!(flags.backup, backup, "{context}: неверный кэш резервной копии");
+    }
+
     #[test]
     fn recovery_ui_warns_and_requires_single_explicit_confirmation_without_autostart() {
         let dir = TempDir::new("confirm");
@@ -1301,5 +1313,170 @@ mod recovery_tests {
         wrapped.delete("Bratsk/office").unwrap();
         assert_eq!(store.value("Bratsk/office"), None);
         assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+    }
+
+    #[test]
+    fn cached_recovery_flags_between_frames_and_stale_pending_refusal_refresh_after_action() {
+        let dir = TempDir::new("cache-stale-pending");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("маркер должен требовать восстановления");
+        let secrets_before = store.snapshot();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Восстановить после прерванного сохранения из резервной копии"), "{screen}");
+        assert_cached_flags(&app, &ctx, true, true, "первый кадр с маркером");
+
+        // Внешнее изменение после первого кадра: маркер исчез. Обычные кадры
+        // обязаны читать только кэш и не обращаться к ФС заново.
+        fs::remove_file(pending_path(&path)).unwrap();
+        let files_after_external = dir_snapshot(dir.path());
+        let output = render(&mut app, &ctx, Vec::new());
+        let cached_screen = normalize(&ui_text(&output));
+        assert!(
+            cached_screen.contains("Маркер: найден · резервная копия: найдена"),
+            "кадр не должен перечитывать файлы: {cached_screen}"
+        );
+        assert!(
+            cached_screen.contains("Восстановить после прерванного сохранения из резервной копии"),
+            "{cached_screen}"
+        );
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "кадр не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "кадр не должен менять секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+        assert_cached_flags(&app, &ctx, true, true, "кадр после внешнего удаления маркера");
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        assert_cached_flags(&app, &ctx, true, true, "экран подтверждения использует кэш");
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(!app.resolved, "устаревшее действие не должно считаться выполненным");
+        assert!(app.confirm.is_none());
+        assert_stopped(&app);
+        let notice = app.notice.clone().expect("отказ по устаревшему состоянию должен показываться");
+        assert!(notice.contains("Действие не выполнено"), "{notice}");
+        assert!(notice.contains(&pending_path(&path).display().to_string()), "{notice}");
+        assert!(notice.contains("не найден"), "{notice}");
+        assert!(notice.contains("файлы не изменены"), "{notice}");
+        assert_no_secret_in_text(&notice, "отказ по исчезнувшему маркеру");
+        assert_cached_flags(&app, &ctx, false, true, "отказ по исчезнувшему маркеру обновляет кэш");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "отказ не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "отказ не должен менять секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Действие не выполнено"), "{screen}");
+        assert!(screen.contains("Маркер: не найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Восстановить из резервной копии"), "{screen}");
+        assert!(!screen.contains("Восстановить после прерванного сохранения"), "{screen}");
+        assert_no_secret_in_text(&screen, "экран после отказа по устаревшему маркеру");
+    }
+
+    #[test]
+    fn cached_backup_flag_between_frames_and_stale_restore_refusal_refresh_after_action() {
+        let dir = TempDir::new("cache-stale-backup");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        let corrupt = b"this is not valid toml {{{{";
+        fs::write(&path, corrupt).unwrap();
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("повреждённый файл даёт ошибку");
+        let secrets_before = store.snapshot();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Маркер: не найден · резервная копия: найдена"), "{screen}");
+        assert!(screen.contains("Восстановить из резервной копии"), "{screen}");
+        assert_cached_flags(&app, &ctx, false, true, "первый кадр с резервной копией");
+
+        // Внешнее удаление резервной копии после первого кадра.
+        fs::remove_file(backup_path(&path)).unwrap();
+        let files_after_external = dir_snapshot(dir.path());
+        assert_no_secret_in_dir(dir.path(), "после внешнего удаления резервной копии");
+        let output = render(&mut app, &ctx, Vec::new());
+        let cached_screen = normalize(&ui_text(&output));
+        assert!(
+            cached_screen.contains("Маркер: не найден · резервная копия: найдена"),
+            "кадр не должен перечитывать файлы: {cached_screen}"
+        );
+        assert!(cached_screen.contains("Восстановить из резервной копии"), "{cached_screen}");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "кадр не должен менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "кадр не должен менять секреты");
+        assert_cached_flags(&app, &ctx, false, true, "кадр после внешнего удаления резервной копии");
+
+        click_label(&mut app, &ctx, "Восстановить из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RestoreBackup)));
+        assert_cached_flags(&app, &ctx, false, true, "экран подтверждения использует кэш");
+
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(!app.resolved, "устаревшее действие не должно считаться выполненным");
+        assert!(app.confirm.is_none());
+        assert_stopped(&app);
+        let notice = app.notice.clone().expect("отказ по устаревшему состоянию должен показываться");
+        assert!(notice.contains("Действие не выполнено"), "{notice}");
+        assert!(notice.contains(&backup_path(&path).display().to_string()), "{notice}");
+        assert!(notice.contains("не найдена"), "{notice}");
+        assert!(notice.contains("файлы не изменены"), "{notice}");
+        assert_no_secret_in_text(&notice, "отказ по исчезнувшей резервной копии");
+        assert_cached_flags(&app, &ctx, false, false, "отказ по исчезнувшей резервной копии обновляет кэш");
+        assert_eq!(fs::read(&path).unwrap(), corrupt, "повреждённый файл не должен меняться");
+        assert_eq!(dir_snapshot(dir.path()), files_after_external, "отказ не должен менять файлы");
+        assert!(!corrupt_backup_path(&path).exists(), "отказ не должен создавать .corrupt");
+        assert_eq!(store.snapshot(), secrets_before, "отказ не должен менять секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Действие не выполнено"), "{screen}");
+        assert!(screen.contains("Маркер: не найден · резервная копия: не найдена"), "{screen}");
+        assert!(screen.contains("Восстановление из копии недоступно"), "{screen}");
+        assert!(!screen.contains("Восстановить из резервной копии"), "{screen}");
+        assert_no_secret_in_text(&screen, "экран после отказа по устаревшей резервной копии");
+    }
+
+    #[test]
+    fn cached_flags_are_refreshed_after_successful_recovery_action() {
+        let dir = TempDir::new("cache-refresh-success");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("маркер должен требовать восстановления");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        let _ = render(&mut app, &ctx, Vec::new());
+        assert_cached_flags(&app, &ctx, true, true, "исходный кадр");
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        click_label(&mut app, &ctx, "Подтвердить восстановление");
+        assert!(app.resolved, "восстановление должно завершиться: {:?}", app.notice);
+        assert_cached_flags(&app, &ctx, false, true, "после успешного действия кэш должен снять маркер");
+        assert!(!pending_path(&path).exists(), "маркер должен быть снят");
     }
 }

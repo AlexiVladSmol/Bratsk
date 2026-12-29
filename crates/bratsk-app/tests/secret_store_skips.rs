@@ -703,6 +703,82 @@ fn restored_settings_skip_store_on_next_nonsecret_save() {
 }
 
 #[test]
+fn external_store_update_after_successful_save_survives_nonsecret_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    seed_two_profiles(&path, &store);
+
+    let mut loaded = load_known(&path, &store);
+    loaded.profiles[0].password = Some(NEW_OFFICE_SECRET.into());
+    loaded.save(&path, &store, &[]).unwrap();
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE_SECRET));
+    store.clear_log();
+
+    // Внешнее изменение после успешного сохранения и обновления снимка.
+    store.put("Bratsk/home", EXTERNAL_SECRET);
+    loaded.listen = "127.0.0.1:19078".parse().unwrap();
+    loaded.save(&path, &store, &[]).unwrap();
+
+    assert_secret_untouched(&store, "внешнее изменение после успешного сохранения");
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(NEW_OFFICE_SECRET));
+    assert_eq!(
+        store.value("Bratsk/home").as_deref(),
+        Some(EXTERNAL_SECRET),
+        "внешнее изменение неизменённого профиля должно сохраниться"
+    );
+
+    let reloaded = Settings::load(&path, &store).unwrap();
+    assert_eq!(reloaded.listen.port(), 19078);
+    assert_eq!(reloaded.profiles[0].password.as_deref(), Some(NEW_OFFICE_SECRET));
+    assert_eq!(reloaded.profiles[1].password.as_deref(), Some(EXTERNAL_SECRET));
+}
+
+#[test]
+fn secret_baseline_fingerprints_do_not_leak_in_serialization_or_debug() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    seed_two_profiles(&path, &store);
+    let loaded = load_known(&path, &store);
+
+    let baseline_debug = format!("{:?}", loaded.secret_baseline);
+    assert_eq!(
+        baseline_debug, "SecretBaseline { entries: 2 }",
+        "Debug снимка должен показывать только число записей, без отпечатков и ключей"
+    );
+    for forbidden in ["hasher", "h1", "h2", "Bratsk/", OFFICE_SECRET, HOME_SECRET] {
+        assert!(
+            !baseline_debug.contains(forbidden),
+            "утечка «{forbidden}» в Debug SecretBaseline: {baseline_debug}"
+        );
+    }
+
+    let debug = format!("{:?}", loaded);
+    for secret in [OFFICE_SECRET, HOME_SECRET] {
+        assert!(!debug.contains(secret), "секрет попал в Debug Settings: {debug}");
+    }
+    for forbidden in ["hasher: ", "h1: ", "h2: ", "entries: {"] {
+        assert!(!debug.contains(forbidden), "отпечаток попал в Debug Settings: {debug}");
+    }
+
+    let saved_text = fs::read_to_string(&path).unwrap();
+    let mut without_passwords = loaded.clone();
+    for p in &mut without_passwords.profiles {
+        p.password = None;
+    }
+    let serialized = toml::to_string_pretty(&without_passwords).unwrap();
+    for text in [&saved_text, &serialized] {
+        for forbidden in ["secret_baseline", "SecretBaseline", "entries", "hasher", "h1", "h2"] {
+            assert!(!text.contains(forbidden), "служебный снимок попал в сериализацию ({forbidden}): {text}");
+        }
+        for secret in [OFFICE_SECRET, HOME_SECRET] {
+            assert!(!text.contains(secret), "секрет попал в сериализацию: {text}");
+        }
+    }
+}
+
+#[test]
 fn recovered_pending_settings_skip_store_on_next_nonsecret_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.toml");
