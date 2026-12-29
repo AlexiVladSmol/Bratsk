@@ -1198,3 +1198,151 @@ async fn tls_split_counts_application_bytes_without_extra_record_header() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn tls_split_cancel_counts_application_bytes_without_extra_header() {
+    bounded(async {
+        let hello = tls_client_hello();
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                logs.clear();
+                let upstream = spawn_upstream(upstream_kind).await;
+                let (seen_tx, seen_rx) = oneshot::channel();
+                let origin_hello = hello.clone();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin_addr = listener.local_addr().unwrap();
+                let origin_task = tokio::spawn(async move {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    let (h1, b1) = read_tls_record(&mut s).await;
+                    let (h2, b2) = read_tls_record(&mut s).await;
+                    assert_eq!(h1[0], 0x16, "первая запись не TLS");
+                    assert_eq!(h2[0], 0x16, "вторая запись не TLS");
+                    assert_eq!(
+                        [b1.as_slice(), b2.as_slice()].concat(),
+                        origin_hello[5..],
+                        "разделённый ClientHello искажён"
+                    );
+                    let _ = seen_tx.send(());
+                    let mut drain = Vec::new();
+                    let _ = s.read_to_end(&mut drain).await;
+                });
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+                let mut c = open_tunnel(h.local, origin_addr, inbound).await;
+                c.write_all(&hello).await.unwrap();
+                tokio::time::timeout(STEP, seen_rx).await.expect("origin не получил обе TLS-записи").unwrap();
+                wait_active(&h.stats, 1).await;
+                h.stop().await;
+                tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+
+                assert_exact_counts(h.stats.snapshot(), hello.len(), 0, 0);
+                let warns = logs.warnings();
+                assert!(
+                    warns.is_empty(),
+                    "отмена TLS-разделения ({upstream_kind:?}/{inbound:?}) не должна быть ошибкой: {warns:?}"
+                );
+                drop(c);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tls_split_reset_counts_application_bytes_and_stays_visible() {
+    bounded(async {
+        let hello = tls_client_hello();
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                logs.clear();
+                let (seen_tx, seen_rx) = oneshot::channel();
+                let upstream_hello = hello.clone();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let upstream_addr = listener.local_addr().unwrap();
+                let kind = upstream_kind.profile_kind();
+                let upstream_task = tokio::spawn(async move {
+                    let (s, _) = listener.accept().await.unwrap();
+                    let mut s = accept_mock_tunnel(s, kind).await;
+                    let (h1, b1) = read_tls_record(&mut s).await;
+                    let (h2, b2) = read_tls_record(&mut s).await;
+                    assert_eq!(h1[0], 0x16, "первая запись не TLS");
+                    assert_eq!(h2[0], 0x16, "вторая запись не TLS");
+                    assert_eq!(
+                        [b1.as_slice(), b2.as_slice()].concat(),
+                        upstream_hello[5..],
+                        "разделённый ClientHello искажён"
+                    );
+                    let _ = seen_tx.send(());
+                    reset_tcp(s);
+                });
+                let mut h = start_local(kind, upstream_addr).await;
+                let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+                let mut c = open_tunnel(h.local, target, inbound).await;
+                c.write_all(&hello).await.unwrap();
+                tokio::time::timeout(STEP, seen_rx)
+                    .await
+                    .expect("upstream не получил обе TLS-записи")
+                    .unwrap();
+                tokio::time::timeout(STEP, upstream_task).await.unwrap().unwrap();
+                wait_active(&h.stats, 0).await;
+
+                assert_exact_counts(h.stats.snapshot(), hello.len(), 0, 1);
+                assert!(
+                    !logs.warnings().is_empty(),
+                    "сброс после TLS-разделения ({upstream_kind:?}/{inbound:?}) должен быть виден"
+                );
+                drop(c);
+                h.stop().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn short_non_split_transfer_does_not_subtract_header_length() {
+    bounded(async {
+        const UP: &[u8] = b"abc";
+        const DOWN: &[u8] = b"de";
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                logs.clear();
+                let upstream = spawn_upstream(upstream_kind).await;
+                let (origin, origin_task) = origin_server_first(UP, DOWN).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+                let mut c = open_tunnel(h.local, origin, inbound).await;
+                let mut down = vec![0u8; DOWN.len()];
+                tokio::time::timeout(STEP, c.read_exact(&mut down))
+                    .await
+                    .expect("чтение короткого ответа")
+                    .unwrap();
+                assert_eq!(down, DOWN);
+                c.write_all(UP).await.unwrap();
+                c.shutdown().await.unwrap();
+                let mut eof = Vec::new();
+                tokio::time::timeout(STEP, c.read_to_end(&mut eof))
+                    .await
+                    .expect("EOF после короткого закрытия")
+                    .unwrap();
+                assert!(eof.is_empty());
+                tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+                wait_active(&h.stats, 0).await;
+
+                assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+                assert!(
+                    logs.warnings().is_empty(),
+                    "короткий неразделённый поток ({upstream_kind:?}/{inbound:?}): {:?}",
+                    logs.warnings()
+                );
+                drop(c);
+                h.stop().await;
+            }
+        }
+    })
+    .await;
+}

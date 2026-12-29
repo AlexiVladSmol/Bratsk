@@ -223,6 +223,9 @@ fn word(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::task::Waker;
+
     use super::*;
 
     fn hello() -> Vec<u8> {
@@ -318,5 +321,216 @@ mod tests {
         capture.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail, b"suffix");
         assert_eq!(forwarder.await.unwrap(), 8);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        Error,
+        Pending,
+    }
+
+    struct ScriptedWriter {
+        written: Vec<u8>,
+        max_chunk: usize,
+        accept_limit: Option<usize>,
+        stop: Stop,
+    }
+
+    impl ScriptedWriter {
+        fn new(max_chunk: usize) -> Self {
+            Self { written: Vec::new(), max_chunk, accept_limit: None, stop: Stop::Error }
+        }
+
+        fn limited(max_chunk: usize, accept_limit: usize, stop: Stop) -> Self {
+            Self { written: Vec::new(), max_chunk, accept_limit: Some(accept_limit), stop }
+        }
+    }
+
+    impl AsyncWrite for ScriptedWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.as_mut().get_mut();
+            let mut limit = this.max_chunk;
+            if let Some(max) = this.accept_limit {
+                if this.written.len() >= max {
+                    return match this.stop {
+                        Stop::Error => Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "инъекция ошибки записи",
+                        ))),
+                        Stop::Pending => Poll::Pending,
+                    };
+                }
+                limit = limit.min(max - this.written.len());
+            }
+            let n = buf.len().min(limit);
+            if n == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            this.written.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_to_pending<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+        let mut cx = Context::from_waker(Waker::noop());
+        fut.as_mut().poll(&mut cx)
+    }
+
+    fn expected_application_bytes(first_len: usize, accepted: usize) -> u64 {
+        if accepted <= first_len {
+            accepted as u64
+        } else {
+            (first_len + (accepted - first_len).saturating_sub(RECORD_HEADER_LEN as usize)) as u64
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_writes_split_count_application_bytes_without_synthetic_header() {
+        let input = hello();
+        let (first, second) = split(&input).unwrap();
+        let expected = [first.as_slice(), second.as_slice()].concat();
+        assert_eq!(expected.len(), input.len() + RECORD_HEADER_LEN as usize);
+        for max_chunk in [1usize, 2, 3, 5, 7] {
+            let mut writer = ScriptedWriter::new(max_chunk);
+            let mut reader = input.as_slice();
+            let mut report = Vec::new();
+            let count = {
+                let mut record = |n: u64| report.push(n);
+                forward_with_report(&mut reader, &mut writer, &mut record).await.unwrap()
+            };
+            assert_eq!(count, input.len() as u64, "max_chunk={max_chunk}");
+            assert_eq!(report.iter().sum::<u64>(), input.len() as u64, "max_chunk={max_chunk}");
+            assert_eq!(writer.written, expected, "max_chunk={max_chunk}");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_writes_without_split_do_not_subtract_header() {
+        let cases: [&[u8]; 4] = [b"ab", b"abc", b"GET / HTTP/1.1\r\n\r\n", &[0x16, 3, 3, 0, 1, 2]];
+        for input in cases {
+            for max_chunk in [1usize, 2, 3] {
+                let mut writer = ScriptedWriter::new(max_chunk);
+                let mut reader = input;
+                let mut report = Vec::new();
+                let count = {
+                    let mut record = |n: u64| report.push(n);
+                    forward_with_report(&mut reader, &mut writer, &mut record).await.unwrap()
+                };
+                assert_eq!(count, input.len() as u64, "max_chunk={max_chunk}");
+                assert_eq!(report.iter().sum::<u64>(), input.len() as u64, "max_chunk={max_chunk}");
+                assert_eq!(writer.written, input, "max_chunk={max_chunk}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_write_errors_never_count_synthetic_header() {
+        let input = hello();
+        let (first, second) = split(&input).unwrap();
+        let first_len = first.len();
+        let output = [first.as_slice(), second.as_slice()].concat();
+        let output_len = output.len();
+        let cases = [
+            (2usize, 2usize),
+            (3, first_len),
+            (1, first_len + 4),
+            (4, first_len + 8),
+            (3, first_len + 5),
+            (5, first_len + 12),
+        ];
+        for (max_chunk, accept_limit) in cases {
+            assert!(accept_limit < output_len);
+            let mut writer = ScriptedWriter::limited(max_chunk, accept_limit, Stop::Error);
+            let mut reader = input.as_slice();
+            let mut report = Vec::new();
+            let err = {
+                let mut record = |n: u64| report.push(n);
+                forward_with_report(&mut reader, &mut writer, &mut record).await.unwrap_err()
+            };
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(writer.written, output[..accept_limit]);
+            assert_eq!(report.iter().sum::<u64>(), expected_application_bytes(first_len, accept_limit));
+        }
+
+        let mut with_tail = input.clone();
+        with_tail.extend_from_slice(b"trailing-after-hello");
+        let tail_accept = 4usize;
+        let accept_limit = output_len + tail_accept;
+        let mut writer = ScriptedWriter::limited(3, accept_limit, Stop::Error);
+        let mut reader = with_tail.as_slice();
+        let mut report = Vec::new();
+        let err = {
+            let mut record = |n: u64| report.push(n);
+            forward_with_report(&mut reader, &mut writer, &mut record).await.unwrap_err()
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        let mut expected = output.clone();
+        expected.extend_from_slice(&with_tail[input.len()..input.len() + tail_accept]);
+        assert_eq!(writer.written, expected);
+        assert_eq!(
+            report.iter().sum::<u64>(),
+            expected_application_bytes(first_len, output_len) + tail_accept as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_writes_never_count_synthetic_header() {
+        let input = hello();
+        let (first, second) = split(&input).unwrap();
+        let first_len = first.len();
+        let output = [first.as_slice(), second.as_slice()].concat();
+        let output_len = output.len();
+        let cases = [
+            (2usize, 2usize),
+            (3, first_len),
+            (1, first_len + 4),
+            (4, first_len + 8),
+            (3, first_len + 5),
+            (5, first_len + 12),
+        ];
+        for (max_chunk, accept_limit) in cases {
+            assert!(accept_limit < output_len);
+            let mut writer = ScriptedWriter::limited(max_chunk, accept_limit, Stop::Pending);
+            let mut reader = input.as_slice();
+            let mut report = Vec::new();
+            let outcome = {
+                let mut record = |n: u64| report.push(n);
+                let mut fut = Box::pin(forward_with_report(&mut reader, &mut writer, &mut record));
+                poll_to_pending(fut.as_mut())
+            };
+            assert!(matches!(outcome, Poll::Pending), "max_chunk={max_chunk}, limit={accept_limit}");
+            assert_eq!(writer.written, output[..accept_limit]);
+            assert_eq!(report.iter().sum::<u64>(), expected_application_bytes(first_len, accept_limit));
+        }
+
+        let mut with_tail = input.clone();
+        with_tail.extend_from_slice(b"trailing-after-hello");
+        let tail_accept = 4usize;
+        let accept_limit = output_len + tail_accept;
+        let mut writer = ScriptedWriter::limited(3, accept_limit, Stop::Pending);
+        let mut reader = with_tail.as_slice();
+        let mut report = Vec::new();
+        let outcome = {
+            let mut record = |n: u64| report.push(n);
+            let mut fut = Box::pin(forward_with_report(&mut reader, &mut writer, &mut record));
+            poll_to_pending(fut.as_mut())
+        };
+        assert!(matches!(outcome, Poll::Pending));
+        let mut expected = output.clone();
+        expected.extend_from_slice(&with_tail[input.len()..input.len() + tail_accept]);
+        assert_eq!(writer.written, expected);
+        assert_eq!(report.iter().sum::<u64>(), input.len() as u64 + tail_accept as u64);
     }
 }

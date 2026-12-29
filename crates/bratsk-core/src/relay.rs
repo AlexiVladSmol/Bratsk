@@ -339,3 +339,278 @@ where
     let mut client = CountedStream::new(client, stats, Direction::Down);
     relay_tunnel_inner(&mut client, server, Some(stats)).await
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::task::Waker;
+
+    use super::*;
+
+    const HELLO_LEN: usize = 79;
+    const FIRST_LEN: usize = 70;
+    const SPLIT_LEN: usize = 84;
+    const SYNTHETIC_HEADER: usize = 5;
+
+    fn client_hello() -> Vec<u8> {
+        let host = b"video.example.test";
+        let mut payload = vec![3, 3];
+        payload.extend_from_slice(&[0; 32]);
+        payload.extend_from_slice(&[0, 0, 2, 0x13, 1, 1, 0]);
+        payload.extend_from_slice(&((host.len() + 9) as u16).to_be_bytes());
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(&((host.len() + 5) as u16).to_be_bytes());
+        payload.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        payload.extend_from_slice(host);
+        let mut body = vec![1, 0, 0, payload.len() as u8];
+        body.extend_from_slice(&payload);
+        let mut record = vec![0x16, 3, 1];
+        record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        record.extend_from_slice(&body);
+        record
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        Error,
+        Pending,
+    }
+
+    struct MockStream {
+        read: Vec<u8>,
+        read_pos: usize,
+        written: Vec<u8>,
+        max_chunk: usize,
+        accept_limit: Option<usize>,
+        stop: Stop,
+        shutdown_error: bool,
+    }
+
+    impl MockStream {
+        fn new(read: &[u8]) -> Self {
+            Self {
+                read: read.to_vec(),
+                read_pos: 0,
+                written: Vec::new(),
+                max_chunk: usize::MAX,
+                accept_limit: None,
+                stop: Stop::Error,
+                shutdown_error: false,
+            }
+        }
+
+        fn limited(read: &[u8], max_chunk: usize, accept_limit: usize, stop: Stop) -> Self {
+            Self { accept_limit: Some(accept_limit), max_chunk, stop, ..Self::new(read) }
+        }
+    }
+
+    impl AsyncRead for MockStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.as_mut().get_mut();
+            if this.read_pos >= this.read.len() {
+                return Poll::Ready(Ok(()));
+            }
+            let n = (this.read.len() - this.read_pos).min(buf.remaining());
+            buf.put_slice(&this.read[this.read_pos..this.read_pos + n]);
+            this.read_pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for MockStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.as_mut().get_mut();
+            let limit = match this.accept_limit {
+                Some(max) => {
+                    if this.written.len() >= max {
+                        return match this.stop {
+                            Stop::Error => Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "инъекция ошибки записи",
+                            ))),
+                            Stop::Pending => Poll::Pending,
+                        };
+                    }
+                    this.max_chunk.min(max - this.written.len())
+                }
+                None => this.max_chunk,
+            };
+            let n = buf.len().min(limit);
+            if n == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            this.written.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.as_mut().get_mut().shutdown_error {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "ошибка shutdown")))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    fn poll_to_pending<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+        let mut cx = Context::from_waker(Waker::noop());
+        fut.as_mut().poll(&mut cx)
+    }
+
+    fn expected_up_bytes(accepted: usize) -> u64 {
+        if accepted <= FIRST_LEN {
+            accepted as u64
+        } else {
+            (FIRST_LEN + (accepted - FIRST_LEN).saturating_sub(SYNTHETIC_HEADER)) as u64
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_tunnel_with_stats_counts_split_hello_excluding_synthetic_header() {
+        let input = client_hello();
+        assert_eq!(input.len(), HELLO_LEN);
+        let down = b"down-response";
+        for max_chunk in [1usize, 2, 3, 5, 7] {
+            let mut client = MockStream::new(&input);
+            client.max_chunk = 2;
+            let mut server = MockStream::new(down);
+            server.max_chunk = max_chunk;
+            let stats = Stats::default();
+            let (up, down_count) = relay_tunnel_with_stats(&mut client, &mut server, &stats).await.unwrap();
+            assert_eq!(up, HELLO_LEN as u64, "max_chunk={max_chunk}");
+            assert_eq!(down_count, down.len() as u64, "max_chunk={max_chunk}");
+            assert_eq!(stats.bytes_up.load(Ordering::Relaxed), HELLO_LEN as u64);
+            assert_eq!(stats.bytes_down.load(Ordering::Relaxed), down.len() as u64);
+            assert_eq!(client.written, down);
+            assert_eq!(server.written.len(), SPLIT_LEN, "max_chunk={max_chunk}");
+            let first_len = 5 + u16::from_be_bytes([server.written[3], server.written[4]]) as usize;
+            assert_eq!(first_len, FIRST_LEN);
+            assert_eq!(&server.written[FIRST_LEN..FIRST_LEN + 5], &[0x16, 3, 1, 0, 9]);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_tunnel_without_split_does_not_subtract_bytes() {
+        let cases: [&[u8]; 4] = [b"ab", b"abc", b"GET / HTTP/1.1\r\n\r\n", &[0x16, 3, 3, 0, 1, 2]];
+        for input in cases {
+            for max_chunk in [1usize, 2, 3] {
+                let mut client = MockStream::new(input);
+                let mut server = MockStream::new(b"");
+                server.max_chunk = max_chunk;
+                let stats = Stats::default();
+                let (up, down) = relay_tunnel_with_stats(&mut client, &mut server, &stats).await.unwrap();
+                assert_eq!(up, input.len() as u64, "max_chunk={max_chunk}");
+                assert_eq!(down, 0);
+                assert_eq!(stats.bytes_up.load(Ordering::Relaxed), input.len() as u64);
+                assert_eq!(stats.bytes_down.load(Ordering::Relaxed), 0);
+                assert_eq!(server.written, input);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_write_error_keeps_only_delivered_application_bytes() {
+        let input = client_hello();
+        let cases = [
+            (2usize, 2usize),
+            (3, FIRST_LEN),
+            (1, FIRST_LEN + 4),
+            (4, FIRST_LEN + 8),
+            (3, FIRST_LEN + 5),
+            (5, FIRST_LEN + 12),
+        ];
+        for (max_chunk, accept_limit) in cases {
+            assert!(accept_limit < SPLIT_LEN);
+            let mut client = MockStream::new(&input);
+            let mut server = MockStream::limited(&[], max_chunk, accept_limit, Stop::Error);
+            let stats = Stats::default();
+            let err = relay_tunnel_with_stats(&mut client, &mut server, &stats).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(server.written.len(), accept_limit);
+            assert_eq!(stats.bytes_up.load(Ordering::Relaxed), expected_up_bytes(accept_limit));
+            assert_eq!(stats.bytes_down.load(Ordering::Relaxed), 0);
+        }
+
+        let mut with_tail = input.clone();
+        with_tail.extend_from_slice(b"trailing-after-hello");
+        let tail_accept = 4usize;
+        let accept_limit = SPLIT_LEN + tail_accept;
+        let mut client = MockStream::new(&with_tail);
+        let mut server = MockStream::limited(&[], 3, accept_limit, Stop::Error);
+        let stats = Stats::default();
+        let err = relay_tunnel_with_stats(&mut client, &mut server, &stats).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(server.written.len(), accept_limit);
+        assert_eq!(stats.bytes_up.load(Ordering::Relaxed), HELLO_LEN as u64 + tail_accept as u64);
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_writes_keep_only_delivered_application_bytes() {
+        let input = client_hello();
+        let cases = [
+            (2usize, 2usize),
+            (3, FIRST_LEN),
+            (1, FIRST_LEN + 4),
+            (4, FIRST_LEN + 8),
+            (3, FIRST_LEN + 5),
+            (5, FIRST_LEN + 12),
+        ];
+        for (max_chunk, accept_limit) in cases {
+            assert!(accept_limit < SPLIT_LEN);
+            let mut client = MockStream::new(&input);
+            let mut server = MockStream::limited(&[], max_chunk, accept_limit, Stop::Pending);
+            let stats = Stats::default();
+            let outcome = {
+                let mut fut = Box::pin(relay_tunnel_with_stats(&mut client, &mut server, &stats));
+                poll_to_pending(fut.as_mut())
+            };
+            assert!(matches!(outcome, Poll::Pending), "max_chunk={max_chunk}, limit={accept_limit}");
+            assert_eq!(server.written.len(), accept_limit);
+            assert_eq!(stats.bytes_up.load(Ordering::Relaxed), expected_up_bytes(accept_limit));
+            assert_eq!(stats.bytes_down.load(Ordering::Relaxed), 0);
+        }
+
+        let mut with_tail = input.clone();
+        with_tail.extend_from_slice(b"trailing-after-hello");
+        let tail_accept = 4usize;
+        let accept_limit = SPLIT_LEN + tail_accept;
+        let mut client = MockStream::new(&with_tail);
+        let mut server = MockStream::limited(&[], 3, accept_limit, Stop::Pending);
+        let stats = Stats::default();
+        let outcome = {
+            let mut fut = Box::pin(relay_tunnel_with_stats(&mut client, &mut server, &stats));
+            poll_to_pending(fut.as_mut())
+        };
+        assert!(matches!(outcome, Poll::Pending));
+        assert_eq!(server.written.len(), accept_limit);
+        assert_eq!(stats.bytes_up.load(Ordering::Relaxed), HELLO_LEN as u64 + tail_accept as u64);
+    }
+
+    #[tokio::test]
+    async fn shutdown_error_after_split_stays_non_fatal_and_keeps_application_counts() {
+        let input = client_hello();
+        let mut client = MockStream::new(&input);
+        let mut server = MockStream::new(&[]);
+        server.shutdown_error = true;
+        let stats = Stats::default();
+        let (up, down) = relay_tunnel_with_stats(&mut client, &mut server, &stats).await.unwrap();
+        assert_eq!(up, HELLO_LEN as u64);
+        assert_eq!(down, 0);
+        assert_eq!(stats.bytes_up.load(Ordering::Relaxed), HELLO_LEN as u64);
+        assert_eq!(server.written.len(), SPLIT_LEN);
+    }
+}
