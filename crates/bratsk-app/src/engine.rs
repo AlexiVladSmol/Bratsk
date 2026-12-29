@@ -110,6 +110,13 @@ impl Engine {
         self.shared.state.lock().unwrap().status.clone()
     }
 
+    /// Номер последнего запрошенного запуска. Увеличивается при каждом новом
+    /// `start()`, позволяя GUI отличить новый сеанс выхода от повторных
+    /// событий завершения того же сеанса.
+    pub fn run_generation(&self) -> u64 {
+        self.shared.state.lock().unwrap().next_id
+    }
+
     pub fn stats(&self) -> Option<StatsSnapshot> {
         self.shared.state.lock().unwrap().stats.as_ref().map(|s| s.snapshot())
     }
@@ -117,7 +124,7 @@ impl Engine {
     /// Откат изменений, оставшихся после аварийного завершения (вызывать при старте приложения).
     pub fn recover(&self) -> Result<Option<RecoveryReport>, JournalError> {
         let (changes, report) = SystemChanges::begin(&self.state_dir, self.ops.clone())?;
-        drop(changes);
+        changes.keep_journal_for_recovery();
         Ok(report)
     }
 
@@ -653,5 +660,193 @@ mod tests {
         assert_eq!(ops.state.lock().unwrap().clone(), original);
         assert!(e.stats().is_none(), "статистика не должна публиковаться без Running");
         assert!(!dir.path().join("journal.json").exists());
+    }
+
+    struct RecordingOps {
+        state: Mutex<SystemProxyState>,
+        writes: Mutex<Vec<SystemProxyState>>,
+        fail_writes: Mutex<Vec<SystemProxyState>>,
+    }
+
+    impl RecordingOps {
+        fn new(initial: SystemProxyState) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(initial),
+                writes: Mutex::new(Vec::new()),
+                fail_writes: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn current(&self) -> SystemProxyState {
+            self.state.lock().unwrap().clone()
+        }
+
+        fn writes(&self) -> Vec<SystemProxyState> {
+            self.writes.lock().unwrap().clone()
+        }
+
+        fn fail_next_write(&self, expected: SystemProxyState) {
+            self.fail_writes.lock().unwrap().push(expected);
+        }
+    }
+
+    impl SystemOps for RecordingOps {
+        fn read_system_proxy(&self) -> io::Result<SystemProxyState> {
+            Ok(self.current())
+        }
+
+        fn write_system_proxy(&self, s: &SystemProxyState) -> io::Result<()> {
+            self.writes.lock().unwrap().push(s.clone());
+            let failed = {
+                let mut fails = self.fail_writes.lock().unwrap();
+                match fails.iter().position(|expected| expected == s) {
+                    Some(pos) => {
+                        fails.remove(pos);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if failed {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "синтетический отказ восстановления",
+                ));
+            }
+            *self.state.lock().unwrap() = s.clone();
+            Ok(())
+        }
+
+        fn add_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn delete_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn remove_tun_adapter(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn full_prior_proxy() -> SystemProxyState {
+        SystemProxyState {
+            enabled: true,
+            server: Some("corp-proxy.test:8080".into()),
+            bypass: Some("<local>;*.corp.invalid".into()),
+            auto_config_url: Some("http://wpad.invalid/proxy.pac".into()),
+            ..Default::default()
+        }
+    }
+
+    fn installed_proxy() -> SystemProxyState {
+        SystemProxyState {
+            enabled: true,
+            server: Some("127.0.0.1:18080".into()),
+            bypass: Some("<local>".into()),
+            ..Default::default()
+        }
+    }
+
+    fn wait_status(e: &Engine, pred: impl Fn(&Status) -> bool, timeout: Duration) -> Status {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let s = e.status();
+            if pred(&s) {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "не дождались статуса за {timeout:?}, сейчас {s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `recover()` при ошибке отката оставляет журнал и делает ровно одну
+    /// попытку за вызов; следующий вызов/запуск восстанавливает прежний прокси.
+    #[test]
+    fn recover_retries_failed_rollback_once_per_call_and_keeps_journal() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prior = full_prior_proxy();
+        let ops = RecordingOps::new(prior.clone());
+        {
+            let (mut changes, rec) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+            assert!(rec.is_none());
+            changes.set_system_proxy(&installed_proxy()).unwrap();
+            changes.keep_journal_for_recovery();
+        }
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(dir.path().join("journal.json").exists());
+
+        let mut e = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops.clone());
+        e.protect = false;
+        ops.fail_next_write(prior.clone());
+
+        let first = e.recover().unwrap().expect("журнал прошлого сеанса должен быть найден");
+        assert!(!first.is_clean());
+        assert!(first.undone.is_empty());
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(ops.current(), installed, "неудачная попытка не меняет систему");
+        assert!(dir.path().join("journal.json").exists(), "журнал сохраняется для повтора");
+        assert_eq!(ops.writes().len(), 2, "установка и ровно одна неудачная попытка восстановления");
+
+        let second = e.recover().unwrap().expect("журнал должен сохраниться после ошибки");
+        assert!(second.is_clean(), "{:?}", second.failed);
+        assert_eq!(second.undone.len(), 1);
+        assert_eq!(ops.current(), prior);
+        assert!(!dir.path().join("journal.json").exists());
+        assert_eq!(ops.writes().len(), 3, "после ошибки требуется одна успешная попытка");
+
+        let after = ops.writes();
+        assert!(e.recover().unwrap().is_none());
+        assert_eq!(ops.current(), prior);
+        assert_eq!(ops.writes(), after, "повторный recover идемпотентен");
+    }
+
+    /// Ошибка отката при штатном shutdown видна как Status::Failed, а не
+    /// Stopped; повторный shutdown не повторяет откат, recover восстанавливает.
+    #[test]
+    fn shutdown_failed_restore_is_failed_and_recover_restores_once() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prior = full_prior_proxy();
+        let ops = RecordingOps::new(prior.clone());
+        let mut e = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops.clone());
+        e.protect = false;
+
+        e.start(&test_settings()).unwrap();
+        wait_status(&e, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(dir.path().join("journal.json").exists());
+
+        ops.fail_next_write(prior.clone());
+        assert_eq!(e.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        let failed_status = e.status();
+        match &failed_status {
+            Status::Failed(message) => assert!(!message.is_empty()),
+            other => panic!("ошибка отката должна быть отлична от Stopped/Stopping: {other:?}"),
+        }
+        assert_eq!(ops.current(), installed);
+        assert!(dir.path().join("journal.json").exists());
+        let after_failure = ops.writes();
+        assert_eq!(after_failure.len(), 2);
+
+        assert_eq!(e.shutdown(Duration::from_secs(1)), ShutdownOutcome::Completed);
+        assert_eq!(e.status(), failed_status);
+        assert_eq!(ops.writes(), after_failure);
+
+        let report = e.recover().unwrap().expect("журнал должен остаться для восстановления");
+        assert!(report.is_clean(), "{:?}", report.failed);
+        assert_eq!(report.undone.len(), 1);
+        assert_eq!(ops.current(), prior);
+        assert!(!dir.path().join("journal.json").exists());
+        assert_eq!(ops.writes().last(), Some(&prior));
+
+        let after_recover = ops.writes();
+        assert!(e.recover().unwrap().is_none());
+        assert_eq!(ops.current(), prior);
+        assert_eq!(ops.writes(), after_recover);
     }
 }
