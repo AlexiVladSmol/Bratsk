@@ -189,23 +189,31 @@ async fn check_upstream_head(total_len: usize, split_last: usize, payload: &[u8]
     join_ok(proxy_task, "скриптовый HTTP-прокси").await;
 }
 
-async fn read_head_bytes<S: AsyncReadExt + Unpin>(s: &mut S) -> Option<Vec<u8>> {
+async fn read_head_bytes<S: AsyncReadExt + Unpin>(s: &mut S) -> std::io::Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
     let mut b = [0u8; 1];
     loop {
-        let n = tokio::time::timeout(STEP, s.read(&mut b))
-            .await
-            .expect("таймаут чтения заголовка ответа")
-            .unwrap();
+        let n = tokio::time::timeout(STEP, s.read(&mut b)).await.expect("таймаут чтения заголовка ответа")?;
         if n == 0 {
-            return if buf.is_empty() { None } else { Some(buf) };
+            return Ok(if buf.is_empty() { None } else { Some(buf) });
         }
         buf.push(b[0]);
         if buf.ends_with(b"\r\n\r\n") {
-            return Some(buf);
+            return Ok(Some(buf));
         }
         assert!(buf.len() <= 256 * 1024, "слишком длинный ответ локального прокси");
     }
+}
+
+/// Windows может вернуть ConnectionAborted/ConnectionReset, если прокси
+/// закрыл соединение, пока в сокете ещё оставались байты отклонённого запроса.
+fn is_expected_connection_close(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+    )
 }
 
 struct LocalHarness {
@@ -368,7 +376,10 @@ async fn inbound_head_length_boundary_preserves_rest() {
                 }
                 c.write_all(chunk).await.unwrap();
             }
-            let resp = read_head_bytes(&mut c).await.expect("локальный прокси закрыл соединение без ответа");
+            let resp = read_head_bytes(&mut c)
+                .await
+                .expect("чтение ответа локального прокси")
+                .expect("локальный прокси закрыл соединение без ответа");
             let text = String::from_utf8_lossy(&resp);
             assert!(text.starts_with("HTTP/1.1 200"), "заголовок {total} байт отклонён: {text:?}");
 
@@ -388,6 +399,8 @@ async fn inbound_head_length_boundary_preserves_rest() {
         }
 
         // Выше предела на байт: явный отказ до обращения к upstream, не 200.
+        // Прокси может закрыть соединение сразу после первых 64 КиБ, поэтому
+        // запись хвоста и чтение ответа вправе завершиться обрывом соединения.
         let too_long = INBOUND_HEAD_LIMIT + 1;
         let head = inbound_connect_head(echo, too_long);
         let chunks = split_head_chunks(&head, 1, &payload);
@@ -396,11 +409,22 @@ async fn inbound_head_length_boundary_preserves_rest() {
             if i > 0 {
                 tokio::time::sleep(SPLIT_DELAY).await;
             }
-            c.write_all(chunk).await.unwrap();
+            if let Err(e) = c.write_all(chunk).await {
+                assert!(
+                    is_expected_connection_close(&e),
+                    "запись запроса выше лимита: неожиданная ошибка {e}"
+                );
+                break;
+            }
         }
-        if let Some(resp) = read_head_bytes(&mut c).await {
-            let text = String::from_utf8_lossy(&resp);
-            assert!(!text.starts_with("HTTP/1.1 200"), "заголовок {too_long} байт принят: {text:?}");
+        match read_head_bytes(&mut c).await {
+            Ok(Some(resp)) => {
+                let text = String::from_utf8_lossy(&resp);
+                assert!(!text.starts_with("HTTP/1.1 200"), "заголовок {too_long} байт принят: {text:?}");
+            }
+            Ok(None) => {}
+            Err(e) if is_expected_connection_close(&e) => {}
+            Err(e) => panic!("чтение ответа на заголовок {too_long} байт: {e}"),
         }
         assert_eq!(seen.lock().unwrap().len(), accepted, "запрос выше лимита длины дошёл до upstream");
         drop(c);
@@ -422,7 +446,10 @@ async fn inbound_header_fields_limit_is_128() {
         let req = inbound_connect_with_fields(echo, INBOUND_FIELD_LIMIT);
         let mut c = TcpStream::connect(local.addr).await.unwrap();
         c.write_all(&req).await.unwrap();
-        let resp = read_head_bytes(&mut c).await.expect("локальный прокси закрыл соединение без ответа");
+        let resp = read_head_bytes(&mut c)
+            .await
+            .expect("чтение ответа локального прокси")
+            .expect("локальный прокси закрыл соединение без ответа");
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 200"), "{} полей отклонено: {text:?}", INBOUND_FIELD_LIMIT);
         assert_echo(&mut c, b"fields-128").await;
@@ -433,7 +460,10 @@ async fn inbound_header_fields_limit_is_128() {
         let req = inbound_connect_with_fields(echo, INBOUND_FIELD_LIMIT + 1);
         let mut c = TcpStream::connect(local.addr).await.unwrap();
         c.write_all(&req).await.unwrap();
-        let resp = read_head_bytes(&mut c).await.expect("нет явного ответа на 129 полей");
+        let resp = read_head_bytes(&mut c)
+            .await
+            .expect("чтение ответа на 129 полей")
+            .expect("нет явного ответа на 129 полей");
         let text = String::from_utf8_lossy(&resp);
         assert!(
             text.starts_with("HTTP/1.1 400"),
