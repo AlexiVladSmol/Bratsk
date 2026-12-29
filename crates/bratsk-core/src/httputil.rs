@@ -1,6 +1,36 @@
+use std::io;
+
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::error::{Error, Result};
+use crate::error::Error;
+
+/// Ошибка чтения HTTP-заголовка.
+#[derive(Debug)]
+pub(crate) enum ReadHeadError {
+    Io(io::Error),
+    TooLong { limit: usize },
+    ClosedEmpty,
+    ClosedMid,
+}
+
+impl From<io::Error> for ReadHeadError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<ReadHeadError> for Error {
+    fn from(e: ReadHeadError) -> Self {
+        match e {
+            ReadHeadError::Io(e) => Error::Io(e),
+            ReadHeadError::TooLong { limit } => {
+                Error::Protocol(format!("HTTP-заголовок длиннее {limit} байт"))
+            }
+            ReadHeadError::ClosedEmpty => Error::Protocol("соединение закрыто до получения ответа".into()),
+            ReadHeadError::ClosedMid => Error::Protocol("соединение закрыто посреди HTTP-заголовка".into()),
+        }
+    }
+}
 
 /// Читает HTTP-заголовок до `\r\n\r\n`.
 /// Возвращает (заголовок включая разделитель, байты, прочитанные сверх него).
@@ -9,30 +39,26 @@ use crate::error::{Error, Result};
 pub(crate) async fn read_head<S: AsyncRead + Unpin + ?Sized>(
     s: &mut S,
     limit: usize,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+) -> std::result::Result<(Vec<u8>, Vec<u8>), ReadHeadError> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     loop {
         let n = s.read(&mut chunk).await?;
         if n == 0 {
-            return Err(Error::Protocol(if buf.is_empty() {
-                "соединение закрыто до получения ответа".into()
-            } else {
-                "соединение закрыто посреди HTTP-заголовка".into()
-            }));
+            return Err(if buf.is_empty() { ReadHeadError::ClosedEmpty } else { ReadHeadError::ClosedMid });
         }
         let search_from = buf.len().saturating_sub(3);
         buf.extend_from_slice(&chunk[..n]);
         if let Some(i) = find(&buf[search_from..], b"\r\n\r\n") {
             let end = search_from + i + 4;
             if end > limit {
-                return Err(Error::Protocol(format!("HTTP-заголовок длиннее {limit} байт")));
+                return Err(ReadHeadError::TooLong { limit });
             }
             let rest = buf.split_off(end);
             return Ok((buf, rest));
         }
         if buf.len() >= limit {
-            return Err(Error::Protocol(format!("HTTP-заголовок длиннее {limit} байт")));
+            return Err(ReadHeadError::TooLong { limit });
         }
     }
 }

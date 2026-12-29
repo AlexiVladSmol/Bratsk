@@ -16,7 +16,7 @@ use tracing::info;
 use super::{log_closed, CLIENT_HANDSHAKE_TIMEOUT};
 use crate::config::ProxyKind;
 use crate::error::{Error, Result};
-use crate::httputil::{is_hop_header, read_head};
+use crate::httputil::{is_hop_header, read_head, ReadHeadError};
 use crate::relay::{relay, relay_tunnel, Stats};
 use crate::target::TargetAddr;
 use crate::upstream::Upstream;
@@ -26,9 +26,22 @@ const MAX_HEAD: usize = 64 * 1024;
 const MAX_HEADER_FIELDS: usize = 128;
 
 pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, stats: &Stats) -> Result<()> {
-    let (head, rest) = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, read_head(&mut c, MAX_HEAD))
-        .await
-        .map_err(|_| Error::Timeout("HTTP-запрос от клиента"))??;
+    let (head, rest) = match tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, read_head(&mut c, MAX_HEAD)).await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(ReadHeadError::TooLong { limit })) => {
+            respond(
+                &mut c,
+                431,
+                "Request Header Fields Too Large",
+                &format!("HTTP-заголовок длиннее {limit} байт"),
+            )
+            .await;
+            return Err(Error::Protocol(format!("HTTP-заголовок длиннее {limit} байт")));
+        }
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err(Error::Timeout("HTTP-запрос от клиента")),
+    };
 
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADER_FIELDS];
     let mut req = httparse::Request::new(&mut headers);
