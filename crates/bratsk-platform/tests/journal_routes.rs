@@ -29,7 +29,11 @@ fn serial() -> MutexGuard<'static, ()> {
 
 /// Искусственно запрещает обновление/удаление `journal.json`, сохраняя уже
 /// записанный файл читаемым. На Unix каталог становится недоступен для
-/// создания/удаления файлов, на Windows — только сам файл журнала.
+/// создания/удаления файлов. На Windows атрибут «только чтение» не мешает
+/// `fs::remove_file` (std удаляет такой файл через POSIX-удаление), поэтому
+/// на месте журнала временно создаётся непустой каталог: его нельзя удалить
+/// как файл и на него нельзя заменить временный файл; исходный журнал
+/// возвращается на место при снятии блокировки.
 struct JournalWriteBlock {
     #[cfg(unix)]
     dir: PathBuf,
@@ -38,7 +42,7 @@ struct JournalWriteBlock {
     #[cfg(windows)]
     journal_path: PathBuf,
     #[cfg(windows)]
-    file_permissions: Option<fs::Permissions>,
+    saved_journal: Option<PathBuf>,
 }
 
 impl JournalWriteBlock {
@@ -54,19 +58,16 @@ impl JournalWriteBlock {
         #[cfg(windows)]
         {
             let journal_path = dir.join("journal.json");
-            let file_permissions = match fs::metadata(&journal_path) {
-                Ok(metadata) => {
-                    let permissions = metadata.permissions();
-                    let mut readonly = permissions.clone();
-                    readonly.set_readonly(true);
-                    fs::set_permissions(&journal_path, readonly)
-                        .expect("не удалось закрыть журнал на запись");
-                    Some(permissions)
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => panic!("не удалось прочитать атрибуты журнала: {e}"),
+            let saved_journal = if journal_path.exists() {
+                let saved = dir.join("journal.json.blocked");
+                fs::rename(&journal_path, &saved).expect("не удалось временно убрать журнал");
+                Some(saved)
+            } else {
+                None
             };
-            Self { journal_path, file_permissions }
+            fs::create_dir(&journal_path).expect("не удалось занять путь журнала каталогом");
+            fs::write(journal_path.join("blocker"), b"").expect("не удалось заполнить блокировщик");
+            Self { journal_path, saved_journal }
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -83,8 +84,11 @@ impl Drop for JournalWriteBlock {
             let _ = fs::set_permissions(&self.dir, permissions);
         }
         #[cfg(windows)]
-        if let Some(permissions) = self.file_permissions.take() {
-            let _ = fs::set_permissions(&self.journal_path, permissions);
+        {
+            let _ = fs::remove_dir_all(&self.journal_path);
+            if let Some(saved) = self.saved_journal.take() {
+                let _ = fs::rename(saved, &self.journal_path);
+            }
         }
     }
 }
