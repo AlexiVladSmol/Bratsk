@@ -145,7 +145,66 @@ DBUS_CODES = {
 SUMMARY_KINDS = ("create", "replace", "read", "delete", "search")
 SUMMARY_COUNTERS = ("planned", "executed", "succeeded", "failed", "skipped")
 CHECK_VALUE_STATES = {"absent", "previous", "expected", "other", "unknown"}
-CHECK_MATCH_PATTERNS = re.compile(r"^(?:[0-9]+|unknown)$")
+ASCII_NUMBER = re.compile(r"^[0-9]{1,20}$")
+CHECK_MATCH_PATTERNS = re.compile(r"^(?:[0-9]{1,20}|unknown)$")
+KNOWN_FAILURE_STEPS = {
+    "cleanup_delete_a",
+    "cleanup_delete_b",
+    "cleanup_verify_absent",
+    "create",
+    "create_a",
+    "create_b",
+    "create_keep",
+    "cycles_invalid",
+    "delete",
+    "delete_a",
+    "delete_a_again",
+    "delete_b",
+    "delete_keep",
+    "fault_invalid",
+    "get_a_absent",
+    "get_absent",
+    "locked_delete",
+    "locked_get",
+    "locked_get_leak",
+    "locked_set",
+    "no_default_delete",
+    "no_default_get",
+    "no_default_set",
+    "none",
+    "persistent",
+    "precondition_a",
+    "precondition_b",
+    "provider_connect",
+    "provider_default",
+    "provider_delete_default",
+    "provider_lock",
+    "provider_locked_check",
+    "provider_search",
+    "provider_unlock",
+    "read_a",
+    "read_b",
+    "read_b_absent",
+    "read_keep",
+    "repeat_connect",
+    "repeat_default",
+    "repeat_unlock",
+    "replace_a",
+    "search_a",
+    "search_b",
+    "simulated_after_write",
+    "simulated_before_write",
+    "unavailable_delete",
+    "unavailable_get",
+    "unavailable_set",
+    "unknown_phase",
+    "verify_a",
+    "verify_a_preserved",
+    "verify_b",
+    "verify_b_absent",
+    "verify_search_a",
+    "verify_search_b",
+}
 
 # Runtime state used only by main(); pure helpers never read it.
 ROOT = None
@@ -240,12 +299,12 @@ def validate_event(fields, expected_phase=None):
         if not SAFE_TOKEN.fullmatch(fields[field]):
             errors.append("unsafe_" + field)
     for field in ("series", "operation", "duration_ms"):
-        if not fields[field].isdigit():
+        if not ASCII_NUMBER.fullmatch(fields[field]):
             errors.append("invalid_" + field)
-    if fields.get("event") and not SAFE_TOKEN.fullmatch(fields["event"]):
+    if fields.get("event") != "secret_store" and "unsafe_event" not in errors:
         errors.append("unsafe_event")
     phase = fields.get("phase", "")
-    if phase not in KNOWN_PHASES and phase != "unknown":
+    if phase not in AGREED_PHASES and phase != "unknown":
         errors.append("invalid_phase")
     if expected_phase in AGREED_PHASES and phase != expected_phase:
         errors.append("phase_mismatch")
@@ -285,13 +344,13 @@ def parse_summary_line(line):
         return None
     if fields["category"] not in {"ok", "error", "data-loss", "isolation", "precondition"}:
         return None
-    if not SAFE_TOKEN.fullmatch(fields["failure_step"]):
+    if fields["failure_step"] not in KNOWN_FAILURE_STEPS:
         return None
     for kind in SUMMARY_KINDS:
         values = {}
         for counter in SUMMARY_COUNTERS:
             raw = fields[f"{counter}_{kind}"]
-            if not raw.isdigit():
+            if not ASCII_NUMBER.fullmatch(raw):
                 return None
             values[counter] = int(raw)
         if values["executed"] > values["planned"]:
@@ -302,7 +361,7 @@ def parse_summary_line(line):
             return None
     for field in ("duplicates", "restart_mismatch"):
         value = fields[field]
-        if value not in {"unknown", "not_checked"} and not value.isdigit():
+        if value not in {"unknown", "not_checked"} and not ASCII_NUMBER.fullmatch(value):
             return None
     return fields
 
@@ -463,6 +522,10 @@ def analyze_child_output(
     errors = [f"leak_{label}" for label in leak_labels]
     safe_lines = []
 
+    def add_safe_line(text):
+        if not find_leaks(text, markers):
+            safe_lines.append(text)
+
     for raw_line in combined.splitlines():
         line = raw_line.strip()
         if not line:
@@ -473,7 +536,7 @@ def analyze_child_output(
                 errors.append("invalid_summary")
             else:
                 analysis.summaries.append(summary)
-                safe_lines.append(render_summary(summary))
+                add_safe_line(render_summary(summary))
             continue
         if line.startswith("BRATSK_WALLET_CHECK"):
             check = parse_check_line(line)
@@ -481,7 +544,7 @@ def analyze_child_output(
                 errors.append("invalid_check")
             else:
                 analysis.checks.append(check)
-                safe_lines.append(render_check(check))
+                add_safe_line(render_check(check))
             continue
         event = parse_event_line(line)
         if event is not None:
@@ -493,7 +556,7 @@ def analyze_child_output(
                 errors.extend(event_errors)
             else:
                 analysis.events.append(event)
-                safe_lines.append(render_event(event))
+                add_safe_line(render_event(event))
             continue
         if looks_like_event_line(line):
             errors.append("malformed_event" if expect_diagnostics else "unexpected_diagnostics")
@@ -501,13 +564,12 @@ def analyze_child_output(
         # All other child, harness, panic or daemon-derived lines are ignored.
 
     failed_summary = next((item for item in analysis.summaries if item["status"] == "failed"), None)
-    if timed_out:
-        analysis.functional_ok = False
-        analysis.primary_reason = "timeout"
-    elif returncode != 0:
+    if timed_out or returncode != 0:
         analysis.functional_ok = False
         if failed_summary is not None:
             analysis.primary_reason = failed_summary["category"] + ":" + failed_summary["failure_step"]
+        elif timed_out:
+            analysis.primary_reason = "timeout"
         else:
             analysis.primary_reason = "exit"
     elif failed_summary is not None:
@@ -541,14 +603,14 @@ def analyze_child_output(
     functional = "ok" if analysis.functional_ok else "failed"
     diagnostics = "ok" if analysis.diagnostics_ok else "failed"
     status = "ok" if analysis.status_ok else "failed"
-    safe_lines.append(
+    add_safe_line(
         f"BRATSK_WALLET_RESULT phase={phase} functional={functional} diagnostics={diagnostics} status={status}"
     )
     if not analysis.functional_ok:
-        safe_lines.append(f"BRATSK_WALLET_FAILURE phase={phase} primary={analysis.primary_reason}")
+        add_safe_line(f"BRATSK_WALLET_FAILURE phase={phase} primary={analysis.primary_reason}")
     if analysis.errors:
         codes = ",".join(analysis.errors)
-        safe_lines.append(f"BRATSK_WALLET_DIAGNOSTICS_ERRORS phase={phase} codes={codes}")
+        add_safe_line(f"BRATSK_WALLET_DIAGNOSTICS_ERRORS phase={phase} codes={codes}")
     analysis.output_lines = safe_lines
     return analysis
 
@@ -599,10 +661,21 @@ def build_markers():
     return markers
 
 
-def bounded_wait(predicate, timeout, interval=0.1, *, clock=time.monotonic, sleep=time.sleep, on_error=()):
+def bounded_wait(
+    predicate,
+    timeout,
+    interval=0.1,
+    *,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    on_error=(),
+    before_poll=None,
+):
     deadline = clock() + max(0.0, timeout)
     while True:
         try:
+            if before_poll is not None:
+                before_poll()
             result = predicate()
             if result:
                 return result
@@ -729,11 +802,22 @@ def require_service_owner():
         raise SafeFailure("owner_changed")
 
 
+def pump_glib_main_context():
+    if GLib is None:
+        return
+    context = GLib.MainContext.default()
+    if context is None:
+        return
+    while context.pending():
+        context.iteration(False)
+
+
 def wait_for(predicate, description, timeout=20):
     result = bounded_wait(
         predicate,
         timeout,
         on_error=(GLib.Error,) if GLib is not None else (),
+        before_poll=pump_glib_main_context,
     )
     if not result:
         raise SafeFailure("timeout", description)
@@ -931,7 +1015,7 @@ def analyze_files(argv):
         print("BRATSK_WALLET_RESULT phase=unknown functional=failed diagnostics=failed status=failed", flush=True)
         return 2
     phase, returncode_text, stdout_path, stderr_path = argv[1:]
-    if not SAFE_TOKEN.fullmatch(phase):
+    if not SAFE_TOKEN.fullmatch(phase) or (phase not in KNOWN_PHASES and phase != "unknown"):
         print("BRATSK_WALLET_RESULT phase=unknown functional=failed diagnostics=failed status=failed", flush=True)
         print("BRATSK_WALLET_DIAGNOSTICS_ERRORS phase=unknown codes=invalid_phase", flush=True)
         return 2
@@ -960,6 +1044,7 @@ def analyze_files(argv):
         stderr,
         expect,
         build_markers(),
+        timed_out=returncode == 124,
     )
     for line in analysis.output_lines:
         print(line, flush=True)
@@ -994,7 +1079,7 @@ def main(argv=None):
             print("FAIL wallet session: unsafe XDG path", file=sys.stderr)
             return 2
     BIN, PHASE = arguments[1], arguments[2]
-    if not SAFE_TOKEN.fullmatch(PHASE):
+    if not SAFE_TOKEN.fullmatch(PHASE) or (PHASE not in KNOWN_PHASES and PHASE != "unknown"):
         print("FAIL wallet session: invalid phase", file=sys.stderr)
         return 2
     DAEMON = os.environ["BRATSK_KWALLET_DAEMON"]

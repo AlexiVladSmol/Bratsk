@@ -31,8 +31,8 @@ if [[ $# -gt 1 ]]; then
   exit 2
 fi
 if [[ $# -eq 1 ]]; then
-  BIN="$(realpath "$1")"
-  [[ -x "$BIN" ]] || { echo 'FAIL Secret Service configuration: test binary is not executable' >&2; exit 2; }
+  BIN="$(realpath "$1" 2>/dev/null || true)"
+  [[ -n "$BIN" && -x "$BIN" ]] || { echo 'FAIL Secret Service configuration: test binary is not executable' >&2; exit 2; }
   if [[ "$diagnostics" == "1" && "${KWALLET_TEST_DIAGNOSTIC_BUILD:-1}" != "0" ]]; then
     export KWALLET_TEST_EXPECT_DIAGNOSTICS=1
   else

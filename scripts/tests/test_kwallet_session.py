@@ -90,6 +90,16 @@ class EventTests(unittest.TestCase):
         parsed = ks.parse_event_line(event_line(phase="unknown"))
         self.assertEqual(ks.validate_event(parsed, "unavailable"), [])
         self.assertIn("phase_mismatch", ks.validate_event(parsed, "write"))
+        parsed = ks.parse_event_line(event_line(phase="delete"))
+        self.assertIn("invalid_phase", ks.validate_event(parsed, "delete"))
+
+    def test_validator_rejects_wrong_event_name_and_non_ascii_numbers(self):
+        parsed = ks.parse_event_line(event_line(event="SAFE_MARKER_ABC"))
+        self.assertIn("unsafe_event", ks.validate_event(parsed, "write"))
+        for field in ("series", "operation", "duration_ms"):
+            with self.subTest(field=field):
+                parsed = ks.parse_event_line(event_line(**{field: "²"}))
+                self.assertIn("invalid_" + field, ks.validate_event(parsed, "write"))
 
 
 class SummaryTests(unittest.TestCase):
@@ -130,6 +140,13 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(ks.parse_check_line(check_line(profile="C")))
         self.assertIsNone(ks.parse_check_line(check_line(value="leaked")))
         self.assertIsNone(ks.parse_check_line(check_line(matches="two")))
+
+    def test_summary_rejects_unknown_failure_step_and_non_ascii_digits(self):
+        self.assertIsNone(ks.parse_summary_line(summary_line(failure_step="SAFE_MARKER_ABC")))
+        self.assertIsNone(ks.parse_summary_line(summary_line(planned_create="²")))
+        self.assertIsNone(ks.parse_summary_line(summary_line(duplicates="١٢٣")))
+        parsed = ks.parse_summary_line(summary_line(failure_step="verify_a_preserved"))
+        self.assertIsNotNone(parsed)
 
 
 class AnalyzerTests(unittest.TestCase):
@@ -272,6 +289,33 @@ class AnalyzerTests(unittest.TestCase):
         )
         self.assertEqual(analysis.primary_reason, "timeout")
         self.assertNotIn("Bratsk/тест-синтетика", "\n".join(analysis.output_lines))
+
+    def test_markers_in_parsed_fields_are_rejected_and_never_emitted(self):
+        markers = self.markers + [("external", "SAFE_MARKER_ABC"), ("value", "²")]
+        cases = [
+            (
+                "write-stress",
+                1,
+                summary_line(
+                    phase="write-stress",
+                    status="failed",
+                    category="error",
+                    failure_step="SAFE_MARKER_ABC",
+                ),
+                "",
+            ),
+            ("write", 0, summary_line(), event_line(event="SAFE_MARKER_ABC")),
+            ("write", 0, summary_line(), event_line(duration_ms="²")),
+        ]
+        for phase, returncode, stdout, stderr in cases:
+            with self.subTest(phase=phase, stream=stderr[:16]):
+                analysis = ks.analyze_child_output(
+                    phase, returncode, stdout, stderr, True, markers
+                )
+                self.assertFalse(analysis.status_ok)
+                report = "\n".join(analysis.output_lines)
+                self.assertNotIn("SAFE_MARKER_ABC", report)
+                self.assertNotIn("²", report)
 
 
 class PhaseContractTests(unittest.TestCase):
@@ -498,6 +542,61 @@ class ReportAndLifecycleTests(unittest.TestCase):
         self.assertEqual(stuck.terminated, 1)
         self.assertEqual(stuck.killed, 1)
 
+    def test_bounded_wait_runs_before_poll_hook(self):
+        now = [0.0]
+        state = {"pumped": 0, "result": None}
+
+        def clock():
+            return now[0]
+
+        def sleep(seconds):
+            now[0] += max(seconds, 0.01)
+
+        def before_poll():
+            state["pumped"] += 1
+            if state["pumped"] >= 2:
+                state["result"] = "ready"
+
+        result = ks.bounded_wait(
+            lambda: state["result"],
+            1.0,
+            interval=0.01,
+            clock=clock,
+            sleep=sleep,
+            before_poll=before_poll,
+        )
+        self.assertEqual(result, "ready")
+        self.assertEqual(state["pumped"], 2)
+
+    def test_wait_for_pumps_glib_main_context(self):
+        state = {"events": [], "result": None}
+
+        class FakeError(Exception):
+            pass
+
+        class FakeContext:
+            def pending(self):
+                return bool(state["events"])
+
+            def iteration(self, _blocking):
+                state["events"].pop(0)()
+
+        class FakeMainContext:
+            @staticmethod
+            def default():
+                return FakeContext()
+
+        class FakeGLib:
+            Error = FakeError
+            MainContext = FakeMainContext
+
+        def on_idle():
+            state["result"] = "ready"
+
+        state["events"].append(on_idle)
+        with mock.patch.object(ks, "GLib", FakeGLib):
+            self.assertEqual(ks.wait_for(lambda: state["result"], "pumped", timeout=0.5), "ready")
+
     def test_bounded_wait_limits_polling_and_survives_errors(self):
         now = [0.0]
         slept = []
@@ -555,6 +654,27 @@ class ReportAndLifecycleTests(unittest.TestCase):
             self.assertIn("BRATSK_WALLET_SUMMARY", report)
             self.assertNotIn("raw daemon stderr line", report)
             self.assertNotIn("raw marker", report)
+
+    def test_analyze_cli_timeout_is_sanitized(self):
+        with tempfile.TemporaryDirectory(prefix="bratsk-kwallet-analyze-") as directory:
+            work = Path(directory)
+            stdout = work / "out"
+            stderr = work / "err"
+            stdout.write_text("", encoding="utf-8")
+            stderr.write_text("timeout with Bratsk/тест-cli\n", encoding="utf-8")
+            env = {
+                "KWALLET_TEST_EXPECT_DIAGNOSTICS": "1",
+                "BRATSK_SECRET_TEST_KEY": "Bratsk/тест-cli",
+            }
+            output = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(output):
+                rc = ks.analyze_files(
+                    ["--analyze", "write-stress", "124", str(stdout), str(stderr)]
+                )
+            report = output.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn("BRATSK_WALLET_FAILURE phase=write-stress primary=timeout", report)
+            self.assertNotIn("Bratsk/тест-cli", report)
 
 
 if __name__ == "__main__":
