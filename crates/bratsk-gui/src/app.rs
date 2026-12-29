@@ -440,6 +440,7 @@ impl BratskApp {
                     .as_ref()
                     .and_then(|name| self.settings.secret_load_errors.get(name));
                 let can_start = !active
+                    && !self.shutdown.close_requested()
                     && self.settings.active().is_some()
                     && mode_error.is_none()
                     && secret_error.is_none();
@@ -449,20 +450,28 @@ impl BratskApp {
                         egui::Button::new(RichText::new("Старт").size(15.0).color(Color32::WHITE))
                             .fill(if can_start { GREEN } else { GRAY }),
                     )
-                    .on_disabled_hover_text(
-                        mode_error
-                            .or(secret_error.map(String::as_str))
-                            .unwrap_or("Выберите профиль подключения"),
-                    );
+                    .on_disabled_hover_text(mode_error.or(secret_error.map(String::as_str)).unwrap_or_else(
+                        || {
+                            if self.shutdown.close_requested() {
+                                "Приложение завершает работу"
+                            } else {
+                                "Выберите профиль подключения"
+                            }
+                        },
+                    ));
                 if start.clicked() {
-                    if self.form_dirty() {
-                        self.notify(
-                            "В профиле есть несохранённые изменения — запуск с сохранённой версией",
-                            false,
-                        );
-                    }
-                    if let Err(e) = self.engine.start(&self.settings) {
-                        self.notify(e, true);
+                    if self.shutdown.close_requested() {
+                        self.notify("Приложение завершает работу — запуск отменён", true);
+                    } else {
+                        if self.form_dirty() {
+                            self.notify(
+                                "В профиле есть несохранённые изменения — запуск с сохранённой версией",
+                                false,
+                            );
+                        }
+                        if let Err(e) = self.engine.start(&self.settings) {
+                            self.notify(e, true);
+                        }
                     }
                 }
             });

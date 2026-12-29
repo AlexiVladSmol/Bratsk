@@ -154,27 +154,52 @@ fn main() -> eframe::Result {
 async fn watch_shutdown_signals(engine: Arc<Engine>, shutdown: Arc<app::ShutdownController>) {
     use tokio::signal::unix::{signal, SignalKind};
     let mut sigint = match signal(SignalKind::interrupt()) {
-        Ok(s) => s,
+        Ok(s) => Some(s),
         Err(e) => {
             warn!("не удалось установить обработчик SIGINT: {e}");
-            return;
+            None
         }
     };
     let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(s) => s,
+        Ok(s) => Some(s),
         Err(e) => {
             warn!("не удалось установить обработчик SIGTERM: {e}");
-            return;
+            None
         }
     };
+    if sigint.is_none() && sigterm.is_none() {
+        warn!("обработчики SIGINT и SIGTERM недоступны — завершение по сигналу не отслеживается");
+        return;
+    }
     let mut rollback_started = false;
     loop {
         let (name, alive) = tokio::select! {
-            r = sigint.recv() => ("SIGINT", r.is_some()),
-            r = sigterm.recv() => ("SIGTERM", r.is_some()),
+            r = async {
+                match sigint.as_mut() {
+                    Some(signal) => ("SIGINT", signal.recv().await.is_some()),
+                    None => std::future::pending().await,
+                }
+            } => r,
+            r = async {
+                match sigterm.as_mut() {
+                    Some(signal) => ("SIGTERM", signal.recv().await.is_some()),
+                    None => std::future::pending().await,
+                }
+            } => r,
         };
         if !alive {
-            break;
+            // Закрытый поток больше не опрашиваем: иначе select сразу
+            // возвращал бы None и превращался в busy loop. Ждём оставшийся
+            // сигнал, а при отсутствии обоих выходим.
+            if name == "SIGINT" {
+                sigint = None;
+            } else {
+                sigterm = None;
+            }
+            if sigint.is_none() && sigterm.is_none() {
+                break;
+            }
+            continue;
         }
         info!("получен {name}: остановка Bratsk и закрытие окна");
         engine.stop();

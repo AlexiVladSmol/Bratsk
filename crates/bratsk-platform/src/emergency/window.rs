@@ -50,12 +50,26 @@ static CALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Пока объект жив, окно получает сообщения завершения сеанса. При
 /// `WM_NCDESTROY` или разрушении хранителя подкласс снимается, а callback
 /// освобождается; повторное снятие безопасно.
+///
+/// # Контракт потока-владельца Win32
+///
+/// Объект создаётся (`install`) и разрушается (`Drop`) строго в потоке-владельце
+/// окна `hwnd` — том же потоке, где создано окно (UI-потоке `eframe`/`winit`):
+/// `SetWindowSubclass` и `RemoveWindowSubclass` из comctl32 требуют вызова из
+/// потока-владельца окна. Хранитель нельзя создавать в одном потоке и
+/// разрушать в другом до уничтожения окна; вызывающий код обязан удерживать
+/// его до возврата цикла событий в UI-потоке. При `WM_NCDESTROY` подкласс
+/// снимается в самом UI-потоке, поэтому последующий `Drop` уже не обращается к
+/// `RemoveWindowSubclass`.
 pub struct SessionShutdownHook {
     hwnd: usize,
 }
 
 impl SessionShutdownHook {
     /// Ставит обработчик на окно, полученное через `raw-window-handle 0.6`.
+    ///
+    /// Должен вызываться в потоке-владельце окна (см. контракт потока-владельца
+    /// у [`SessionShutdownHook`]).
     pub fn install<W>(window: &W, callback: impl Fn() + Send + Sync + 'static) -> io::Result<Self>
     where
         W: HasWindowHandle + ?Sized,
