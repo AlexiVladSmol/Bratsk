@@ -79,9 +79,7 @@ struct ExitState {
     report: ReportState,
 }
 
-/// Единый замок состояния выхода. Метод `lock` в тестовых сборках сохраняет
-/// прежний доступ к сроку выхода (`*deadline = Some(...)`), не вводя
-/// отдельный замок только для дедлайна.
+/// Единый замок состояния выхода.
 struct ExitBudget {
     state: Mutex<ExitState>,
 }
@@ -93,35 +91,6 @@ impl ExitBudget {
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ExitState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    #[cfg(test)]
-    fn lock(&self) -> std::sync::LockResult<DeadlineGuard<'_>> {
-        self.state
-            .lock()
-            .map(|state| DeadlineGuard { state })
-            .map_err(|e| std::sync::PoisonError::new(DeadlineGuard { state: e.into_inner() }))
-    }
-}
-
-#[cfg(test)]
-struct DeadlineGuard<'a> {
-    state: std::sync::MutexGuard<'a, ExitState>,
-}
-
-#[cfg(test)]
-impl std::ops::Deref for DeadlineGuard<'_> {
-    type Target = Option<Instant>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.state.deadline
-    }
-}
-
-#[cfg(test)]
-impl std::ops::DerefMut for DeadlineGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.state.deadline
     }
 }
 
