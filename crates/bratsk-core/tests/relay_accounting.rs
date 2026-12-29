@@ -1181,10 +1181,18 @@ async fn tls_shutdown_error_on_empty_tunnel_stays_non_fatal() {
                 tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
                 tls.flush().await.unwrap();
                 // Пустой туннель: прикладных байтов нет, сразу чистый close_notify.
-                tls.shutdown().await.unwrap();
+                // Отправляем только TLS alert, не закрывая TCP-запись: иначе
+                // на Windows shutdown(SD_SEND) до abortive close может не дать
+                // ошибки при последующем завершающем shutdown прокси.
+                {
+                    let (_tcp, conn) = tls.get_mut();
+                    conn.send_close_notify();
+                }
+                tls.flush().await.unwrap();
                 let _ = release_rx.await;
-                // После того как прокси увидел EOF, сбрасываем TCP: завершающий
-                // shutdown записи прокси должен получить ошибку при 0 переданных байт.
+                // После того как прокси увидел EOF, сбрасываем ещё открытый TCP:
+                // завершающий shutdown записи прокси должен получить ошибку при
+                // 0 переданных байт.
                 let (tcp, _) = tls.get_mut();
                 tcp.set_zero_linger().unwrap();
                 drop(tls);
@@ -1223,11 +1231,12 @@ async fn tls_shutdown_error_on_empty_tunnel_stays_non_fatal() {
                 warns.is_empty(),
                 "ошибка shutdown пустого туннеля ({inbound:?}) не должна считаться сбоем: {warns:?}"
             );
+            let events = logs.session_events();
             assert!(
-                logs.session_events().iter().any(|e| {
+                events.iter().any(|e| {
                     e.level == Level::DEBUG && e.message.contains("ошибка завершения записи после 0 Б")
                 }),
-                "ошибка завершения пустого туннеля ({inbound:?}) должна попасть в DEBUG как 0 Б"
+                "ошибка завершения пустого туннеля ({inbound:?}) должна попасть в DEBUG как 0 Б: {events:?}"
             );
             drop(c);
             h.stop().await;
