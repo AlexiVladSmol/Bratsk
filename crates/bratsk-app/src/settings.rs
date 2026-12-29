@@ -1,10 +1,16 @@
 //! Настройки приложения (`settings.toml`). Пароли в файл не пишутся — они в [`SecretStore`].
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
-use std::io;
+use std::hash::BuildHasher;
+use std::io::{self, Write};
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use bratsk_core::ProxyProfile;
 use serde::{Deserialize, Serialize};
@@ -52,7 +58,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
@@ -72,6 +78,98 @@ pub struct Settings {
     /// Ошибки чтения секретов: блокируют сохранение, чтобы не стереть непрочитанные пароли.
     #[serde(skip)]
     pub secret_load_errors: BTreeMap<String, String>,
+    /// Ошибка чтения или разбора файла настроек: блокирует перезапись файла,
+    /// чтобы не затереть повреждённый оригинал без явного действия пользователя.
+    #[serde(skip)]
+    pub file_load_error: Option<String>,
+    /// Отпечатки значений секретов, которые заведомо синхронизированы с
+    /// хранилищем после загрузки или успешного сохранения. Сами пароли здесь
+    /// не хранятся; снимок нужен только чтобы не обращаться к хранилищу при
+    /// сохранении несекретных полей и обновляется после успешной записи.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub secret_baseline: SecretBaseline,
+}
+
+impl PartialEq for Settings {
+    fn eq(&self, other: &Self) -> bool {
+        self.listen == other.listen
+            && self.bypass == other.bypass
+            && self.mode == other.mode
+            && self.active_profile == other.active_profile
+            && self.check_target == other.check_target
+            && self.profiles == other.profiles
+            && self.secret_load_errors == other.secret_load_errors
+            && self.file_load_error == other.file_load_error
+    }
+}
+
+impl Eq for Settings {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SecretFingerprint {
+    h1: u64,
+    h2: u64,
+}
+
+/// Служебный снимок отпечатков уже сохранённых секретов (без открытых
+/// значений). Не сериализуется и не входит в сравнение [`Settings`].
+#[doc(hidden)]
+pub struct SecretBaseline {
+    hasher: RandomState,
+    entries: Mutex<BTreeMap<String, SecretFingerprint>>,
+}
+
+impl SecretBaseline {
+    fn new() -> Self {
+        Self { hasher: RandomState::new(), entries: Mutex::new(BTreeMap::new()) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, SecretFingerprint>> {
+        self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn fingerprint(&self, value: Option<&str>) -> SecretFingerprint {
+        SecretFingerprint { h1: self.hasher.hash_one((0u8, value)), h2: self.hasher.hash_one((1u8, value)) }
+    }
+
+    fn record(&self, key: String, value: Option<&str>) {
+        let fingerprint = self.fingerprint(value);
+        self.lock().insert(key, fingerprint);
+    }
+
+    fn remove(&self, key: &str) {
+        self.lock().remove(key);
+    }
+
+    fn matches(&self, key: &str, want: Option<&str>) -> bool {
+        self.lock().get(key).is_some_and(|known| *known == self.fingerprint(want))
+    }
+
+    fn replace_from(&self, desired: &BTreeMap<String, Option<String>>) {
+        let entries =
+            desired.iter().map(|(key, want)| (key.clone(), self.fingerprint(want.as_deref()))).collect();
+        *self.lock() = entries;
+    }
+}
+
+impl Default for SecretBaseline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for SecretBaseline {
+    fn clone(&self) -> Self {
+        let entries = self.lock().clone();
+        Self { hasher: self.hasher.clone(), entries: Mutex::new(entries) }
+    }
+}
+
+impl fmt::Debug for SecretBaseline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretBaseline").field("entries", &self.lock().len()).finish()
+    }
 }
 
 fn default_listen() -> SocketAddr {
@@ -98,8 +196,642 @@ impl Default for Settings {
             check_target: default_check_target(),
             profiles: Vec::new(),
             secret_load_errors: BTreeMap::new(),
+            file_load_error: None,
+            secret_baseline: SecretBaseline::new(),
         }
     }
+}
+
+/// Файловые операции, которые выполняет загрузка и сохранение настроек.
+///
+/// Типаж выделен, чтобы проверять отказы записи, синхронизации, замены файла
+/// и отката подменной реализацией без изменения реальной файловой системы.
+pub trait SettingsFs {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()>;
+    fn read_file(&self, path: &Path) -> io::Result<Vec<u8>>;
+    fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()>;
+    fn sync_file(&self, path: &Path) -> io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+}
+
+/// Реальная файловая система для [`SettingsFs`].
+pub struct RealFs;
+
+impl SettingsFs for RealFs {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)
+    }
+
+    fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
+    fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(data)?;
+        file.flush()
+    }
+
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        if path.is_dir() {
+            #[cfg(unix)]
+            {
+                return fs::File::open(path)?.sync_all();
+            }
+            #[cfg(not(unix))]
+            {
+                return Ok(());
+            }
+        }
+        fs::OpenOptions::new().write(true).open(path)?.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            fs::File::open(dir)?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Временный файл рядом с `settings.toml` (до синхронизации и замены).
+fn temp_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.tmp")
+}
+
+/// Временный файл для атомарного обновления резервной копии `.bak`.
+fn temp_backup_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.bak.tmp")
+}
+
+/// Временный файл для атомарного обновления маркера `.pending`.
+fn temp_pending_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.pending.tmp")
+}
+
+/// Временный файл для атомарной записи восстановленного `settings.toml`.
+/// Не совпадает с `temp_path`, чтобы до завершения восстановления сохранить
+/// временный файл незавершённого сохранения для проверки ключей маркера.
+fn restore_temp_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.restore.tmp")
+}
+
+/// Резервная копия предыдущих настроек без паролей (`settings.toml.bak`).
+pub fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.bak")
+}
+
+/// Копия повреждённого файла, сохраняемая при явном сбросе (`settings.toml.corrupt`).
+pub fn corrupt_backup_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.corrupt")
+}
+
+/// Долговечный маркер незавершённого сохранения (`settings.toml.pending`).
+/// Содержит только имена задействованных ключей хранилища, без паролей.
+pub fn pending_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.pending")
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingMarker {
+    version: u32,
+    #[serde(default)]
+    secret_keys: Vec<String>,
+}
+
+enum PendingState {
+    Absent,
+    Present(Vec<String>),
+    Invalid(String),
+}
+
+impl PendingState {
+    fn is_present(&self) -> bool {
+        !matches!(self, PendingState::Absent)
+    }
+}
+
+fn read_pending_state(fs: &dyn SettingsFs, path: &Path) -> PendingState {
+    let marker = pending_path(path);
+    let bytes = match fs.read_file(&marker) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return PendingState::Absent,
+        Err(e) => {
+            return PendingState::Invalid(format!("не удалось прочитать маркер {}: {e}", marker.display()));
+        }
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return PendingState::Invalid(format!("маркер {} не является корректным UTF-8", marker.display()));
+    };
+    match toml::from_str::<PendingMarker>(&text) {
+        Ok(m) if m.version == 1 => PendingState::Present(m.secret_keys),
+        Ok(_) => PendingState::Invalid(format!("неподдерживаемая версия маркера {}", marker.display())),
+        Err(e) => PendingState::Invalid(format!(
+            "маркер {} повреждён: {}",
+            marker.display(),
+            describe_toml_error(&text, &e)
+        )),
+    }
+}
+
+fn encode_pending_marker(keys: &[String]) -> io::Result<Vec<u8>> {
+    let marker = PendingMarker { version: 1, secret_keys: keys.to_vec() };
+    toml::to_string(&marker)
+        .map(String::into_bytes)
+        .map_err(|_| io::Error::other("не удалось сериализовать маркер незавершённого сохранения"))
+}
+
+fn pending_load_error(path: &Path, pending: &PendingState) -> String {
+    let marker = pending_path(path);
+    let detail = match pending {
+        PendingState::Invalid(reason) => format!(" ({reason})"),
+        _ => String::new(),
+    };
+    format!(
+        "обнаружен маркер незавершённого сохранения настроек {}{}: файл настроек и пароли могли \
+         обновиться не полностью; автосохранение и запуск заблокированы до явного восстановления — \
+         восстановите настройки из {} или выполните явный сброс (текущий файл будет сохранён в {}); \
+         резервная копия не содержит паролей",
+        marker.display(),
+        detail,
+        backup_path(path).display(),
+        corrupt_backup_path(path).display()
+    )
+}
+
+fn clear_pending_marker(fs: &dyn SettingsFs, path: &Path) -> io::Result<()> {
+    let marker = pending_path(path);
+    fs.remove_file(&marker)?;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs.sync_dir(dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_recovery_temp(fs: &dyn SettingsFs, path: &Path) {
+    let tmp = temp_path(path);
+    if let Err(e) = fs.remove_file(&tmp) {
+        warn!("не удалось удалить временный файл настроек {}: {e}", tmp.display());
+    }
+}
+
+/// Возвращает прежнюю резервную копию после неудачной подготовки сохранения.
+fn restore_previous_backup(
+    fs: &dyn SettingsFs,
+    path: &Path,
+    bak: &Path,
+    previous: Option<&Vec<u8>>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let bak_tmp = temp_backup_path(path);
+    match previous {
+        Some(data) => {
+            if let Err(e) = fs.write_file(&bak_tmp, data) {
+                failures.push(format!("восстановление прежней резервной копии {}: {e}", bak.display()));
+                let _ = fs.remove_file(&bak_tmp);
+                return failures;
+            }
+            if let Err(e) = fs.sync_file(&bak_tmp) {
+                failures.push(format!("синхронизация прежней резервной копии {}: {e}", bak.display()));
+                let _ = fs.remove_file(&bak_tmp);
+                return failures;
+            }
+            if let Err(e) = fs.rename(&bak_tmp, bak) {
+                failures.push(format!("замена прежней резервной копии {}: {e}", bak.display()));
+                let _ = fs.remove_file(&bak_tmp);
+                return failures;
+            }
+        }
+        None => {
+            if let Err(e) = fs.remove_file(bak) {
+                failures.push(format!("удаление новой резервной копии {}: {e}", bak.display()));
+            }
+        }
+    }
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            if let Err(e) = fs.sync_dir(dir) {
+                failures.push(format!("синхронизация каталога после возврата резервной копии: {e}"));
+            }
+        }
+    }
+    failures
+}
+
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            RealFs.sync_dir(dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn move_to_corrupt(path: &Path) -> io::Result<()> {
+    let corrupt = corrupt_backup_path(path);
+    if !path.exists() {
+        return Ok(());
+    }
+    if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("не удалось сохранить копию текущего файла {}: путь не является файлом", path.display()),
+        ));
+    }
+    match fs::rename(path, &corrupt) {
+        Ok(()) => sync_parent_dir(path),
+        Err(first_err) if first_err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(first_err) => {
+            if !corrupt.is_file() {
+                return Err(io::Error::new(
+                    first_err.kind(),
+                    format!("не удалось сохранить копию текущего файла {}: {first_err}", path.display()),
+                ));
+            }
+            replace_corrupt_preserving_previous(path, &corrupt, first_err)
+        }
+    }
+}
+
+/// Пытается заменить `.corrupt`, не удаляя прежнюю копию до успешной замены.
+/// Прямой `rename` на Unix атомарно заменяет существующий файл; если целевой
+/// файл занят (например, на Windows), прежняя копия сначала переносится под
+/// уникальное временное имя и возвращается обратно при отказе замены.
+fn replace_corrupt_preserving_previous(path: &Path, corrupt: &Path, first_err: io::Error) -> io::Result<()> {
+    let parent = corrupt.parent().unwrap_or_else(|| Path::new(""));
+    let name = corrupt.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut aside: Option<PathBuf> = None;
+    for attempt in 0..100u32 {
+        let file_name = format!(".{name}.prev.{}.{attempt}", std::process::id());
+        let candidate =
+            if parent.as_os_str().is_empty() { PathBuf::from(file_name) } else { parent.join(file_name) };
+        if candidate.exists() {
+            continue;
+        }
+        match fs::rename(corrupt, &candidate) {
+            Ok(()) => {
+                aside = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(io::Error::new(
+                    first_err.kind(),
+                    format!(
+                        "не удалось сохранить копию текущего файла {}: {first_err}; \
+                         прежняя копия {} не изменена ({e})",
+                        path.display(),
+                        corrupt.display()
+                    ),
+                ));
+            }
+        }
+    }
+    if aside.is_none() && corrupt.exists() {
+        return Err(io::Error::new(
+            first_err.kind(),
+            format!(
+                "не удалось сохранить копию текущего файла {}: {first_err}; \
+                 прежняя копия {} не изменена",
+                path.display(),
+                corrupt.display()
+            ),
+        ));
+    }
+    match fs::rename(path, corrupt) {
+        Ok(()) => {
+            if let Some(aside) = aside {
+                let _ = fs::remove_file(&aside);
+            }
+            sync_parent_dir(path)
+        }
+        Err(second_err) => {
+            let mut restore_failure = None;
+            if let Some(aside) = aside {
+                if let Err(e) = fs::rename(&aside, corrupt) {
+                    restore_failure = Some(format!(
+                        "не удалось вернуть прежнюю копию {} из {}: {e}",
+                        corrupt.display(),
+                        aside.display()
+                    ));
+                }
+            }
+            let mut msg =
+                format!("не удалось сохранить копию текущего файла {}: {second_err}", path.display());
+            match restore_failure {
+                Some(failure) => {
+                    msg.push_str("; ");
+                    msg.push_str(&failure);
+                }
+                None => msg.push_str("; прежняя копия сохранена"),
+            }
+            Err(io::Error::new(second_err.kind(), msg))
+        }
+    }
+}
+
+fn collect_profile_keys(settings: &Settings, out: &mut BTreeSet<String>) {
+    for profile in &settings.profiles {
+        out.insert(profile_key(&profile.name));
+    }
+}
+
+fn add_profile_keys_from_file(fs: &dyn SettingsFs, path: &Path, out: &mut BTreeSet<String>) {
+    let Ok(bytes) = fs.read_file(path) else {
+        return;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    let Ok(settings) = toml::from_str::<Settings>(&text) else {
+        return;
+    };
+    collect_profile_keys(&settings, out);
+}
+
+/// Сохраняет профили текущего файла во временный файл `.tmp`, если его ещё
+/// нет. Это нужно для идемпотентного повтора восстановления: после переноса
+/// текущего файла в `.corrupt` ключи новых профилей из маркера должны
+/// подтверждаться файлами текущего цикла, а не старой копией `.corrupt`.
+/// Пароли в снимок не попадают. Возвращает `true`, если файл был создан.
+fn preserve_confirmation_temp(fs: &dyn SettingsFs, path: &Path) -> io::Result<bool> {
+    let tmp = temp_path(path);
+    match fs.read_file(&tmp) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("не удалось прочитать временный файл {}: {e}", tmp.display()),
+            ));
+        }
+    }
+    let bytes = match fs.read_file(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("не удалось прочитать текущий файл {}: {e}", path.display()),
+            ));
+        }
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(false);
+    };
+    let Ok(mut settings) = toml::from_str::<Settings>(&text) else {
+        return Ok(false);
+    };
+    for p in &mut settings.profiles {
+        p.password = None;
+    }
+    settings.secret_load_errors.clear();
+    settings.file_load_error = None;
+    let data = toml::to_string_pretty(&settings).map(String::into_bytes).map_err(|_| {
+        io::Error::other("не удалось сохранить подтверждение профилей для повторного восстановления")
+    })?;
+    fs.write_file(&tmp, &data)?;
+    fs.sync_file(&tmp)?;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs.sync_dir(dir)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Проверяет весь набор ключей маркера до любых изменений: каждый ключ должен
+/// принадлежать пространству имён приложения и подтверждаться профилем из
+/// актуальных файлов текущего цикла сохранения: файла настроек, резервной
+/// копии или временного файла. Устаревшая копия `.corrupt` не учитывается,
+/// чтобы старый сброс не подтвердил удаление пароля отсутствующего профиля.
+/// Это пропускает штатные добавление, удаление и переименование профилей, но
+/// не позволяет маркеру удалить посторонний секрет. Сообщение об отказе не
+/// содержит имён ключей и значений.
+fn verify_pending_keys_confirmed(
+    fs: &dyn SettingsFs,
+    path: &Path,
+    backup_settings: Option<&Settings>,
+    keys: &[String],
+) -> io::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut confirmed = BTreeSet::new();
+    if let Some(settings) = backup_settings {
+        collect_profile_keys(settings, &mut confirmed);
+    }
+    add_profile_keys_from_file(fs, path, &mut confirmed);
+    add_profile_keys_from_file(fs, &temp_path(path), &mut confirmed);
+    if keys.iter().all(|key| confirmed.contains(key)) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "маркер незавершённого сохранения {} содержит ключи, не подтверждённые профилями приложения; \
+             удаление паролей и изменение файлов отменены; проверьте файл настроек {} и резервную копию {} \
+             либо выполните явный сброс с сохранением текущего файла в {}",
+            pending_path(path).display(),
+            path.display(),
+            backup_path(path).display(),
+            corrupt_backup_path(path).display()
+        ),
+    ))
+}
+
+fn clear_pending_secrets(secrets: &dyn SecretStore, keys: &[String]) -> io::Result<()> {
+    for key in keys {
+        secrets.delete(key).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("не удалось удалить пароль «{}» при явном восстановлении: {e}", display_key(key)),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn write_restored_text(path: &Path, text: &str) -> io::Result<()> {
+    let fs = RealFs;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs.create_dir_all(dir)?;
+        }
+    }
+    let tmp = restore_temp_path(path);
+    let res = (|| -> io::Result<()> {
+        fs.write_file(&tmp, text.as_bytes())?;
+        fs.sync_file(&tmp)?;
+        fs.rename(&tmp, path)?;
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs.sync_dir(dir)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs.remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Описывает ошибку TOML без цитирования содержимого файла: в строке может
+/// оказаться пароль, а секреты не должны попадать в сообщения об ошибках.
+fn describe_toml_error(text: &str, e: &toml::de::Error) -> String {
+    match e.span() {
+        Some(span) => {
+            let start = span.start.min(text.len());
+            let prefix = text.get(..start).unwrap_or("");
+            let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+            let col = prefix.rsplit('\n').next().map(|s| s.chars().count()).unwrap_or(0) + 1;
+            format!("ошибка разбора TOML в строке {line}, столбце {col}")
+        }
+        None => "ошибка разбора TOML".into(),
+    }
+}
+
+/// Имя профиля из ключа хранилища для сообщений об ошибках (без секрета).
+fn display_key(key: &str) -> &str {
+    key.strip_prefix("Bratsk/").unwrap_or(key)
+}
+
+enum SecretChange {
+    Set { key: String, old: Option<String>, new: String },
+    Delete { key: String, old: String },
+}
+
+fn rollback_sets(secrets: &dyn SecretStore, applied: &[(String, Option<String>)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (key, old) in applied.iter().rev() {
+        let res = match old {
+            Some(value) => secrets.set(key, value),
+            None => secrets.delete(key),
+        };
+        if let Err(e) = res {
+            failures.push(format!("пароль «{}»: {e}", display_key(key)));
+        }
+    }
+    failures
+}
+
+fn rollback_deletes(secrets: &dyn SecretStore, applied: &[(String, String)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (key, old) in applied.iter().rev() {
+        if let Err(e) = secrets.set(key, old) {
+            failures.push(format!("пароль «{}»: {e}", display_key(key)));
+        }
+    }
+    failures
+}
+
+/// Возвращает прежний файл настроек после частично выполненного сохранения.
+fn rollback_file(fs: &dyn SettingsFs, path: &Path, old_bytes: &Option<Vec<u8>>, tmp: &Path) -> Vec<String> {
+    let mut failures = Vec::new();
+    match old_bytes {
+        Some(old) => {
+            if let Err(e) = fs.write_file(tmp, old) {
+                failures.push(format!("восстановление файла настроек: {e}"));
+                let _ = fs.remove_file(tmp);
+                return failures;
+            }
+            if let Err(e) = fs.sync_file(tmp) {
+                failures.push(format!("синхронизация восстановленного файла: {e}"));
+            }
+            match fs.rename(tmp, path) {
+                Ok(()) => {}
+                Err(e) => {
+                    failures.push(format!("замена файла настроек при откате: {e}"));
+                    let _ = fs.remove_file(tmp);
+                    return failures;
+                }
+            }
+        }
+        None => {
+            if let Err(e) = fs.remove_file(path) {
+                failures.push(format!("удаление нового файла настроек при откате: {e}"));
+            }
+        }
+    }
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            if let Err(e) = fs.sync_dir(dir) {
+                failures.push(format!("синхронизация каталога при откате: {e}"));
+            }
+        }
+    }
+    failures
+}
+
+fn save_failure(primary: String, rollback_failures: Vec<String>, path: &Path, bak: &Path) -> io::Error {
+    if rollback_failures.is_empty() {
+        io::Error::other(format!(
+            "не удалось сохранить настройки: {primary}; прежние настройки и пароли восстановлены"
+        ))
+    } else {
+        io::Error::other(format!(
+            "неустранимая ошибка сохранения настроек: {primary}; откат выполнен не полностью: {}; \
+             проверьте файл {} и резервную копию {} (пароли в резервную копию не записываются)",
+            rollback_failures.join("; "),
+            path.display(),
+            bak.display()
+        ))
+    }
+}
+
+/// Сериализует прежние настройки для резервной копии без паролей.
+fn sanitize_for_backup(bytes: &[u8], path: &Path) -> io::Result<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("файл настроек {} не является корректным UTF-8", path.display()),
+        )
+    })?;
+    let mut old: Settings = toml::from_str(text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {}", path.display(), describe_toml_error(text, &e)),
+        )
+    })?;
+    for p in &mut old.profiles {
+        p.password = None;
+    }
+    toml::to_string_pretty(&old)
+        .map(String::into_bytes)
+        .map_err(|_| io::Error::other("не удалось сериализовать резервную копию настроек"))
 }
 
 impl Settings {
@@ -113,62 +845,645 @@ impl Settings {
     }
 
     /// Загружает настройки и подставляет пароли из хранилища.
-    /// Нет файла — настройки по умолчанию.
+    ///
+    /// Нет файла — настройки по умолчанию. Повреждённый файл не изменяется:
+    /// возвращаются настройки по умолчанию с ошибкой в [`Settings::file_load_error`],
+    /// а сохранение блокируется до явного сброса или восстановления.
     pub fn load(path: &Path, secrets: &dyn SecretStore) -> io::Result<Self> {
-        let mut s: Settings = match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))
-            })?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
-            Err(e) => return Err(e),
+        Self::load_with(path, secrets, &RealFs)
+    }
+
+    /// То же, что [`Settings::load`], но с подменяемой файловой системой.
+    pub fn load_with(path: &Path, secrets: &dyn SecretStore, fs: &dyn SettingsFs) -> io::Result<Self> {
+        let pending = read_pending_state(fs, path);
+        let pending_present = pending.is_present();
+        let bytes = match fs.read_file(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut s = Settings::default();
+                if pending_present {
+                    let msg = pending_load_error(path, &pending);
+                    warn!("незавершённое сохранение настроек: {msg}");
+                    s.file_load_error = Some(msg);
+                }
+                return Ok(s);
+            }
+            Err(e) => {
+                let msg = format!("{}: {e}", path.display());
+                warn!("не удалось прочитать настройки: {msg}");
+                let mut s = Settings { file_load_error: Some(msg), ..Settings::default() };
+                if pending_present {
+                    let pending_msg = pending_load_error(path, &pending);
+                    warn!("незавершённое сохранение настроек: {pending_msg}");
+                    if let Some(existing) = &mut s.file_load_error {
+                        existing.push_str("; ");
+                        existing.push_str(&pending_msg);
+                    }
+                }
+                return Ok(s);
+            }
         };
+        let Ok(text) = String::from_utf8(bytes) else {
+            let mut msg = format!("{}: файл не является корректным UTF-8", path.display());
+            if pending_present {
+                msg.push_str("; ");
+                msg.push_str(&pending_load_error(path, &pending));
+            }
+            warn!("файл настроек повреждён: {msg}");
+            return Ok(Settings { file_load_error: Some(msg), ..Settings::default() });
+        };
+        let mut s: Settings = match toml::from_str(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                let mut msg = format!("{}: {}", path.display(), describe_toml_error(&text, &e));
+                if pending_present {
+                    msg.push_str("; ");
+                    msg.push_str(&pending_load_error(path, &pending));
+                }
+                warn!("файл настроек повреждён: {msg}");
+                return Ok(Settings { file_load_error: Some(msg), ..Settings::default() });
+            }
+        };
+        s.file_load_error = if pending_present {
+            let msg = pending_load_error(path, &pending);
+            warn!("незавершённое сохранение настроек: {msg}");
+            Some(msg)
+        } else {
+            None
+        };
+        s.secret_load_errors.clear();
+        s.secret_baseline = SecretBaseline::new();
         for p in &mut s.profiles {
+            let key = profile_key(&p.name);
+            let affected = match &pending {
+                PendingState::Present(keys) => keys.iter().any(|k| k == &key),
+                PendingState::Invalid(_) => true,
+                PendingState::Absent => false,
+            };
             if p.password.is_some() {
                 // Пароль вписан в файл вручную — при следующем сохранении уедет в хранилище.
-                continue;
-            }
-            match secrets.get(&profile_key(&p.name)) {
-                Ok(pw) => p.password = pw,
-                Err(e) => {
-                    warn!("профиль «{}»: {e}", p.name);
-                    s.secret_load_errors.insert(p.name.clone(), e.to_string());
+                s.secret_baseline.remove(&key);
+            } else if affected {
+                let err = "незавершённое сохранение настроек: пароль не загружен до явного восстановления"
+                    .to_string();
+                warn!("профиль «{}»: {err}", p.name);
+                s.secret_load_errors.insert(p.name.clone(), err);
+                s.secret_baseline.remove(&key);
+            } else {
+                match secrets.get(&key) {
+                    Ok(pw) => {
+                        // Отпечаток допустим только для значения, которое
+                        // сохранение считает уже согласованным (пустая строка
+                        // будет удалена как отсутствие пароля).
+                        let normalized = pw.as_deref().filter(|v| !v.is_empty());
+                        if normalized == pw.as_deref() {
+                            s.secret_baseline.record(key.clone(), normalized);
+                        } else {
+                            s.secret_baseline.remove(&key);
+                        }
+                        p.password = pw;
+                    }
+                    Err(e) => {
+                        warn!("профиль «{}»: {e}", p.name);
+                        s.secret_load_errors.insert(p.name.clone(), e.to_string());
+                        s.secret_baseline.remove(&key);
+                    }
                 }
+            }
+            if pending_present {
+                s.secret_load_errors.entry(p.name.clone()).or_insert_with(|| {
+                    "незавершённое сохранение настроек: запуск и сохранение заблокированы до явного восстановления".to_string()
+                });
             }
         }
         Ok(s)
     }
 
+    /// Явный сброс повреждённого файла настроек или незавершённого сохранения:
+    /// переносит оригинал в [`corrupt_backup_path`] (данные не удаляются),
+    /// удаляет временный файл и маркер незавершённого сохранения и возвращает
+    /// настройки по умолчанию, готовые к сохранению. Без явного вызова оригинала
+    /// не трогается.
+    pub fn reset_corrupt(path: &Path) -> io::Result<Self> {
+        move_to_corrupt(path)?;
+        let fs = RealFs;
+        fs.remove_file(&temp_path(path))?;
+        fs.remove_file(&temp_backup_path(path))?;
+        fs.remove_file(&temp_pending_path(path))?;
+        fs.remove_file(&restore_temp_path(path))?;
+        fs.remove_file(&pending_path(path))?;
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs.sync_dir(dir)?;
+            }
+        }
+        Ok(Settings::default())
+    }
+
+    /// Явное восстановление настроек из резервной копии `.bak` (без паролей).
+    /// Текущий файл при наличии сохраняется как `.corrupt`; пароли подтягиваются
+    /// из хранилища. Если обнаружен маркер незавершённого сохранения, сначала
+    /// завершается запись и замена файла, а затем удаляются пароли затронутых
+    /// профилей (резервный TOML их не восстанавливает) и снимается маркер.
+    pub fn restore_backup(path: &Path, secrets: &dyn SecretStore) -> io::Result<Self> {
+        let bak = backup_path(path);
+        let fs = RealFs;
+        let bytes = fs.read_file(&bak).map_err(|e| {
+            io::Error::new(e.kind(), format!("не удалось прочитать резервную копию {}: {e}", bak.display()))
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("резервная копия {} не является корректным UTF-8", bak.display()),
+            )
+        })?;
+        let backup_settings: Settings = toml::from_str(&text).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {}", bak.display(), describe_toml_error(&text, &e)),
+            )
+        })?;
+        let pending_keys = match read_pending_state(&fs, path) {
+            PendingState::Absent => None,
+            PendingState::Present(keys) => {
+                verify_pending_keys_confirmed(&fs, path, Some(&backup_settings), &keys)?;
+                Some(keys)
+            }
+            PendingState::Invalid(reason) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{reason}; выполните явный сброс с сохранением в {}",
+                        corrupt_backup_path(path).display()
+                    ),
+                ));
+            }
+        };
+        let created_tmp = if pending_keys.is_some() {
+            preserve_confirmation_temp(&fs, path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "не удалось восстановить настройки из {}: {e}; текущий файл не изменён",
+                        bak.display()
+                    ),
+                )
+            })?
+        } else {
+            false
+        };
+        let current_bytes = fs.read_file(path).ok();
+        let same_as_backup = current_bytes.as_deref() == Some(text.as_bytes());
+        let should_move_to_corrupt = !same_as_backup || !corrupt_backup_path(path).exists();
+        if should_move_to_corrupt {
+            if let Err(e) = move_to_corrupt(path) {
+                if created_tmp && path.exists() {
+                    let _ = fs.remove_file(&temp_path(path));
+                }
+                return Err(e);
+            }
+        }
+        if let Err(e) = write_restored_text(path, &text) {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "не удалось восстановить настройки из {}: {e}; исходный файл сохранён в {}",
+                    bak.display(),
+                    corrupt_backup_path(path).display()
+                ),
+            ));
+        }
+        if let Some(keys) = &pending_keys {
+            clear_pending_secrets(secrets, keys)?;
+            clear_pending_marker(&fs, path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "настройки восстановлены, но не удалось удалить маркер {}: {e}",
+                        pending_path(path).display()
+                    ),
+                )
+            })?;
+        }
+        cleanup_recovery_temp(&fs, path);
+        Settings::load(path, secrets)
+    }
+
+    /// Явное восстановление после прерванного сохранения по маркеру
+    /// [`pending_path`]: восстанавливает прежний TOML из `.bak` либо возвращает
+    /// отсутствие файла (настройки по умолчанию), сохраняя текущий файл в
+    /// `.corrupt`, затем удаляет из хранилища пароли задействованных профилей
+    /// (их значения могли не совпасть с файлом) и только после этого снимает
+    /// маркер. Повторный вызов после сбоя во время самого восстановления
+    /// безопасен.
+    pub fn recover_pending(path: &Path, secrets: &dyn SecretStore) -> io::Result<Self> {
+        let fs = RealFs;
+        let pending = read_pending_state(&fs, path);
+        let keys = match pending {
+            PendingState::Absent => {
+                return Err(io::Error::other(format!(
+                    "незавершённое сохранение настроек не найдено: нет маркера {}",
+                    pending_path(path).display()
+                )));
+            }
+            PendingState::Invalid(reason) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{reason}; выполните явный сброс с сохранением в {}",
+                        corrupt_backup_path(path).display()
+                    ),
+                ));
+            }
+            PendingState::Present(keys) => keys,
+        };
+        let bak = backup_path(path);
+        let backup = match fs.read_file(&bak) {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("резервная копия {} не является корректным UTF-8", bak.display()),
+                    )
+                })?;
+                let settings = toml::from_str::<Settings>(&text).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: {}", bak.display(), describe_toml_error(&text, &e)),
+                    )
+                })?;
+                Some((text, settings))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("не удалось прочитать резервную копию {}: {e}", bak.display()),
+                ));
+            }
+        };
+        verify_pending_keys_confirmed(&fs, path, backup.as_ref().map(|(_, s)| s), &keys)?;
+        let created_tmp = preserve_confirmation_temp(&fs, path)
+            .map_err(|e| io::Error::new(e.kind(), format!("не удалось восстановить настройки: {e}")))?;
+        match backup {
+            Some((text, _)) => {
+                let same = fs.read_file(path).map(|b| b == text.as_bytes()).unwrap_or(false);
+                if !same {
+                    if let Err(e) = move_to_corrupt(path) {
+                        if created_tmp && path.exists() {
+                            let _ = fs.remove_file(&temp_path(path));
+                        }
+                        return Err(e);
+                    }
+                }
+                if let Err(e) = write_restored_text(path, &text) {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "не удалось восстановить настройки из {}: {e}; исходный файл сохранён в {}",
+                            bak.display(),
+                            corrupt_backup_path(path).display()
+                        ),
+                    ));
+                }
+            }
+            None => {
+                if let Err(e) = move_to_corrupt(path) {
+                    if created_tmp && path.exists() {
+                        let _ = fs.remove_file(&temp_path(path));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        clear_pending_secrets(secrets, &keys)?;
+        clear_pending_marker(&fs, path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "настройки восстановлены, но не удалось удалить маркер {}: {e}",
+                    pending_path(path).display()
+                ),
+            )
+        })?;
+        cleanup_recovery_temp(&fs, path);
+        Settings::load(path, secrets)
+    }
+
     /// Сохраняет настройки: пароли — в хранилище, остальное — в файл
     /// (атомарно). `removed` — имена удалённых/переименованных профилей,
     /// чьи пароли надо стереть.
+    ///
+    /// Сначала готовится и синхронизируется временный файл и резервная копия,
+    /// затем применяются только изменившиеся секреты, заменяется файл и только
+    /// после этого удаляются пароли удалённых профилей. При отказе выполненные
+    /// шаги откатываются; если откат не удался, ошибка содержит явный путь к
+    /// резервной копии.
     pub fn save(&self, path: &Path, secrets: &dyn SecretStore, removed: &[String]) -> io::Result<()> {
+        self.save_with(path, secrets, removed, &RealFs)
+    }
+
+    /// То же, что [`Settings::save`], но с подменяемой файловой системой.
+    pub fn save_with(
+        &self,
+        path: &Path,
+        secrets: &dyn SecretStore,
+        removed: &[String],
+        fs: &dyn SettingsFs,
+    ) -> io::Result<()> {
+        if let Some(err) = &self.file_load_error {
+            return Err(io::Error::other(format!(
+                "Файл настроек повреждён и защищён от перезаписи ({err}). Исправьте файл {} или \
+                 выполните явный сброс: оригинал будет сохранён в {}.",
+                path.display(),
+                corrupt_backup_path(path).display()
+            )));
+        }
         if !self.secret_load_errors.is_empty() {
             return Err(io::Error::other("Не все пароли удалось загрузить. Разблокируйте хранилище и перезапустите Bratsk перед сохранением настроек."));
         }
+        if let PendingState::Present(_) | PendingState::Invalid(_) = read_pending_state(fs, path) {
+            return Err(io::Error::other(format!(
+                "Обнаружено незавершённое сохранение настроек (маркер {}). Выполните явное \
+                 восстановление из {} или сброс с сохранением в {} перед повторным сохранением.",
+                pending_path(path).display(),
+                backup_path(path).display(),
+                corrupt_backup_path(path).display()
+            )));
+        }
+
+        let tmp = temp_path(path);
+        let bak = backup_path(path);
+        let bak_tmp = temp_backup_path(path);
+        let marker = pending_path(path);
+        let marker_tmp = temp_pending_path(path);
+
+        // Прежний файл нужен для резервной копии (без паролей) и для отката.
+        let old_bytes = match fs.read_file(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("не удалось прочитать прежние настройки {}: {e}", path.display()),
+                ));
+            }
+        };
+        let backup_bytes = match &old_bytes {
+            Some(bytes) => Some(sanitize_for_backup(bytes, path)?),
+            None => None,
+        };
+        let previous_bak = if backup_bytes.is_some() {
+            match fs.read_file(&bak) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("не удалось прочитать прежнюю резервную копию {}: {e}", bak.display()),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        // Новый файл настроек никогда не содержит паролей.
         let mut on_disk = self.clone();
         for p in &mut on_disk.profiles {
-            let key = profile_key(&p.name);
-            match p.password.take() {
-                Some(pw) if !pw.is_empty() => secrets.set(&key, &pw)?,
-                _ => secrets.delete(&key)?,
+            p.password = None;
+        }
+        let new_bytes = toml::to_string_pretty(&on_disk)
+            .map(String::into_bytes)
+            .map_err(|_| io::Error::other("не удалось сериализовать настройки"))?;
+
+        // План изменений секретов: только изменившиеся ключи. Совпадение с
+        // известным снимком проверяется отдельно по каждому ключу, поэтому
+        // изменение, добавление или удаление одного профиля не читает пароли
+        // неизменённых профилей. Для неизвестных, удалённых и изменившихся
+        // ключей актуальное значение читается из хранилища для отката.
+        let mut desired: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for p in &self.profiles {
+            let password = p.password.as_deref().filter(|v| !v.is_empty()).map(str::to_owned);
+            desired.insert(profile_key(&p.name), password);
+        }
+        let mut removed_keys = BTreeSet::new();
+        for name in removed {
+            if !self.profiles.iter().any(|p| &p.name == name) {
+                let key = profile_key(name);
+                desired.entry(key.clone()).or_insert(None);
+                removed_keys.insert(key);
             }
         }
+        let mut sets = Vec::new();
+        let mut deletes = Vec::new();
+        for (key, want) in &desired {
+            if !removed_keys.contains(key) && self.secret_baseline.matches(key, want.as_deref()) {
+                continue;
+            }
+            let current = secrets.get(key).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("не удалось прочитать пароль «{}» из хранилища: {e}", display_key(key)),
+                )
+            })?;
+            if &current == want {
+                continue;
+            }
+            match want {
+                Some(new) => {
+                    sets.push(SecretChange::Set { key: key.clone(), old: current, new: new.clone() })
+                }
+                None => {
+                    if let Some(old) = current {
+                        deletes.push(SecretChange::Delete { key: key.clone(), old });
+                    }
+                }
+            }
+        }
+
         if !secrets.persistent() && self.profiles.iter().any(|p| p.password.is_some()) {
             warn!("пароли на этой ОС пока не сохраняются между запусками");
         }
-        let text = toml::to_string_pretty(&on_disk).map_err(io::Error::other)?;
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, path)?;
-        // Старый пароль удаляется только после сохранения нового профиля и файла.
-        for name in removed {
-            if !self.profiles.iter().any(|p| &p.name == name) {
-                secrets.delete(&profile_key(name))?;
+
+        let mut affected_keys: Vec<String> = Vec::new();
+        for change in &sets {
+            if let SecretChange::Set { key, .. } = change {
+                affected_keys.push(key.clone());
             }
         }
+        for change in &deletes {
+            if let SecretChange::Delete { key, .. } = change {
+                affected_keys.push(key.clone());
+            }
+        }
+        affected_keys.sort();
+        affected_keys.dedup();
+        let marker_bytes =
+            if affected_keys.is_empty() { None } else { Some(encode_pending_marker(&affected_keys)?) };
+
+        // Подготовка: временный файл, резервная копия и долговечный маркер
+        // синхронизируются до замены и до первой мутации хранилища секретов.
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs.create_dir_all(dir)?;
+            }
+        }
+        // Подготовка: временный файл, временные копии резервной копии и маркера
+        // синхронизируются, затем `.pending` и `.bak` атомарно заменяются через
+        // `rename` до замены основного файла и до первой мутации хранилища.
+        let mut marker_created = false;
+        let mut bak_replaced = false;
+        let prepare = (|| -> io::Result<()> {
+            fs.write_file(&tmp, &new_bytes)?;
+            fs.sync_file(&tmp)?;
+            if let Some(data) = &backup_bytes {
+                fs.write_file(&bak_tmp, data)?;
+                fs.sync_file(&bak_tmp)?;
+            }
+            if let Some(data) = &marker_bytes {
+                fs.write_file(&marker_tmp, data)?;
+                fs.sync_file(&marker_tmp)?;
+            }
+            if marker_bytes.is_some() {
+                fs.rename(&marker_tmp, &marker)?;
+                marker_created = true;
+            }
+            if backup_bytes.is_some() {
+                fs.rename(&bak_tmp, &bak)?;
+                bak_replaced = true;
+            }
+            if marker_bytes.is_some() || backup_bytes.is_some() {
+                if let Some(dir) = path.parent() {
+                    if !dir.as_os_str().is_empty() {
+                        fs.sync_dir(dir)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = prepare {
+            let _ = fs.remove_file(&tmp);
+            let _ = fs.remove_file(&bak_tmp);
+            let _ = fs.remove_file(&marker_tmp);
+            let mut failures = Vec::new();
+            if marker_created {
+                if let Err(e) = clear_pending_marker(fs, path) {
+                    failures.push(format!("удаление маркера незавершённого сохранения: {e}"));
+                }
+            }
+            if bak_replaced {
+                failures.extend(restore_previous_backup(fs, path, &bak, previous_bak.as_ref()));
+            }
+            let mut message = format!(
+                "не удалось подготовить файл настроек {}: {e}; прежние настройки не изменены",
+                path.display()
+            );
+            if !failures.is_empty() {
+                message.push_str("; не удалось вернуть служебные файлы: ");
+                message.push_str(&failures.join("; "));
+            }
+            return Err(io::Error::new(e.kind(), message));
+        }
+
+        // Применение новых паролей до замены файла, чтобы при сбое старый файл
+        // оставался рабочим; удаления выполняются только после замены файла.
+        let mut applied_sets: Vec<(String, Option<String>)> = Vec::new();
+        for change in &sets {
+            let SecretChange::Set { key, old, new } = change else {
+                continue;
+            };
+            if let Err(e) = secrets.set(key, new) {
+                let mut failures = rollback_sets(secrets, &applied_sets);
+                let _ = fs.remove_file(&tmp);
+                if failures.is_empty() && marker_bytes.is_some() {
+                    if let Err(e) = clear_pending_marker(fs, path) {
+                        failures.push(format!("удаление маркера незавершённого сохранения: {e}"));
+                    }
+                }
+                return Err(save_failure(
+                    format!("не удалось записать пароль «{}»: {e}", display_key(key)),
+                    failures,
+                    path,
+                    &bak,
+                ));
+            }
+            applied_sets.push((key.clone(), old.clone()));
+        }
+
+        if let Err(e) = fs.rename(&tmp, path) {
+            let mut failures = rollback_sets(secrets, &applied_sets);
+            let _ = fs.remove_file(&tmp);
+            if failures.is_empty() && marker_bytes.is_some() {
+                if let Err(e) = clear_pending_marker(fs, path) {
+                    failures.push(format!("удаление маркера незавершённого сохранения: {e}"));
+                }
+            }
+            return Err(save_failure(
+                format!("не удалось заменить файл настроек {}: {e}", path.display()),
+                failures,
+                path,
+                &bak,
+            ));
+        }
+
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                if let Err(e) = fs.sync_dir(dir) {
+                    let mut failures = rollback_sets(secrets, &applied_sets);
+                    failures.extend(rollback_file(fs, path, &old_bytes, &tmp));
+                    if failures.is_empty() && marker_bytes.is_some() {
+                        if let Err(e) = clear_pending_marker(fs, path) {
+                            failures.push(format!("удаление маркера незавершённого сохранения: {e}"));
+                        }
+                    }
+                    return Err(save_failure(
+                        format!("не удалось синхронизировать каталог настроек {}: {e}", dir.display()),
+                        failures,
+                        path,
+                        &bak,
+                    ));
+                }
+            }
+        }
+
+        // Старый пароль удаляется только после сохранения нового профиля и файла.
+        let mut applied_deletes: Vec<(String, String)> = Vec::new();
+        for change in &deletes {
+            let SecretChange::Delete { key, old } = change else {
+                continue;
+            };
+            if let Err(e) = secrets.delete(key) {
+                let mut failures = rollback_deletes(secrets, &applied_deletes);
+                failures.extend(rollback_sets(secrets, &applied_sets));
+                failures.extend(rollback_file(fs, path, &old_bytes, &tmp));
+                if failures.is_empty() && marker_bytes.is_some() {
+                    if let Err(e) = clear_pending_marker(fs, path) {
+                        failures.push(format!("удаление маркера незавершённого сохранения: {e}"));
+                    }
+                }
+                return Err(save_failure(
+                    format!("не удалось удалить пароль «{}»: {e}", display_key(key)),
+                    failures,
+                    path,
+                    &bak,
+                ));
+            }
+            applied_deletes.push((key.clone(), old.clone()));
+        }
+
+        if marker_bytes.is_some() {
+            clear_pending_marker(fs, path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "настройки сохранены, но не удалось удалить маркер незавершённого сохранения {}: {e}",
+                        marker.display()
+                    ),
+                )
+            })?;
+        }
+        self.secret_baseline.replace_from(&desired);
         Ok(())
     }
 }

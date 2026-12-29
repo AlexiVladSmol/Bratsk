@@ -6,12 +6,13 @@
 mod http;
 mod socks;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
@@ -23,14 +24,52 @@ use crate::upstream::Upstream;
 /// Сколько ждём от локального клиента запрос (CONNECT / SOCKS5-рукопожатие).
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Максимум одновременно обслуживаемых подключений на один экземпляр прокси.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+
+/// Проверяет, разрешено ли слушать локальный прокси на `addr`.
+///
+/// По умолчанию разрешены только loopback-адреса (127.0.0.0/8 и ::1).
+/// Wildcard (0.0.0.0, ::) и внешние адреса требуют явного `allow_external`.
+pub fn check_listen_policy(addr: SocketAddr, allow_external: bool) -> Result<()> {
+    if allow_external || addr.ip().is_loopback() {
+        return Ok(());
+    }
+    Err(Error::Config(format!(
+        "адрес локального прокси {addr} доступен другим устройствам: \
+         без явного разрешения разрешены только локальные адреса (127.0.0.1 или ::1)"
+    )))
+}
+
+/// Адрес, который следует указать в настройках системного прокси для `listen`.
+///
+/// Для wildcard берётся loopback того же семейства с сохранением порта:
+/// `0.0.0.0:port` → `127.0.0.1:port`, `[::]:port` → `[::1]:port`.
+/// Остальные адреса (включая явно разрешённые внешние) не меняются.
+pub fn system_proxy_addr(listen: SocketAddr) -> SocketAddr {
+    let ip = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, listen.port())
+}
+
 pub struct LocalProxy {
     upstream: Arc<Upstream>,
     stats: Arc<Stats>,
+    max_connections: usize,
 }
 
 impl LocalProxy {
     pub fn new(upstream: Arc<Upstream>) -> Self {
-        Self { upstream, stats: Arc::new(Stats::default()) }
+        Self::with_max_connections(upstream, MAX_CONCURRENT_CONNECTIONS)
+    }
+
+    /// Создать прокси с заданным лимитом одновременных подключений
+    /// (для тестов; рабочий лимит — [`MAX_CONCURRENT_CONNECTIONS`]).
+    pub fn with_max_connections(upstream: Arc<Upstream>, max_connections: usize) -> Self {
+        Self { upstream, stats: Arc::new(Stats::default()), max_connections }
     }
 
     pub fn stats(&self) -> Arc<Stats> {
@@ -52,6 +91,7 @@ impl LocalProxy {
             warn!("{w}");
         }
 
+        let limit = Arc::new(Semaphore::new(self.max_connections));
         let tracker = TaskTracker::new();
         loop {
             let (sock, peer) = tokio::select! {
@@ -66,10 +106,21 @@ impl LocalProxy {
                     }
                 },
             };
+            // Слот берём без ожидания: при исчерпании лимита новое подключение
+            // сразу закрывается и не ставится в очередь.
+            let Ok(permit) = limit.clone().try_acquire_owned() else {
+                debug!(
+                    "{peer}: отклонено — достигнут лимит {} одновременных подключений",
+                    self.max_connections
+                );
+                drop(sock);
+                continue;
+            };
             let up = self.upstream.clone();
             let stats = self.stats.clone();
             let token = shutdown.clone();
             tracker.spawn(async move {
+                let _permit = permit;
                 stats.active.fetch_add(1, Ordering::Relaxed);
                 stats.total.fetch_add(1, Ordering::Relaxed);
                 tokio::select! {

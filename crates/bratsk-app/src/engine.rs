@@ -1,9 +1,17 @@
 //! Движок: запуск и остановка проксирования в фоне.
 //!
 //! Окно вызывает `start()`/`stop()` и раз в полсекунды читает `status()` и
-//! `stats()`. Вся работа идёт в задачах tokio; изменения системы проходят
-//! через журнал [`SystemChanges`] и откатываются при остановке, ошибке или
-//! панике (а после аварии — при следующем запуске, см. `recover()`).
+//! `stats()`. Вся работа идёт в задачах tokio; блокирующие операции ОС и
+//! чтение файла CA вынесены в пул blocking-задач, чтобы не занимать рабочие
+//! потоки Tokio. Изменения системы проходят через журнал [`SystemChanges`] и
+//! откатываются этой же задачей запуска при остановке, ошибке или отмене
+//! (а после аварии — при следующем запуске, см. `recover()`).
+//!
+//! Состояние, отмена и статистика одного запуска принадлежат записи
+//! [`ActiveRun`] с уникальным номером: старый запуск не может изменить
+//! состояние или статистику нового. `shutdown(timeout)` задаёт единый бюджет
+//! ожидания завершения задачи вместе с откатом; по истечении срока задача
+//! продолжает работу, статус остаётся `Stopping`, и ожидание можно повторить.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,15 +19,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bratsk_core::dialer::{Dialer, DirectDialer};
-use bratsk_core::inbound::LocalProxy;
+use bratsk_core::inbound::{check_listen_policy, system_proxy_addr, LocalProxy};
 use bratsk_core::relay::{Stats, StatsSnapshot};
 use bratsk_core::{ProxyProfile, TargetAddr, Upstream};
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemChanges, SystemOps, SystemProxyState};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -46,11 +53,35 @@ impl Status {
     }
 }
 
+/// Исход ожидания [`Engine::shutdown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// Задача запуска завершилась, откат (если требовался) выполнен.
+    Completed,
+    /// За отведённый срок задача не завершилась. Она продолжает работу в
+    /// фоне, статус остаётся `Stopping`, а повторный `shutdown` снова ждёт
+    /// завершения той же задачи.
+    TimedOut,
+}
+
+/// Состояние текущего (или последнего) запуска.
+struct ActiveRun {
+    id: u64,
+    cancel: CancellationToken,
+    /// `true` выставляется, когда задача запуска полностью завершилась
+    /// (включая откат системных изменений).
+    done: watch::Sender<bool>,
+}
+
+struct State {
+    status: Status,
+    stats: Option<Arc<Stats>>,
+    next_id: u64,
+    active: Option<ActiveRun>,
+}
+
 struct Shared {
-    status: Mutex<Status>,
-    stats: Mutex<Option<Arc<Stats>>>,
-    cancel: Mutex<Option<CancellationToken>>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    state: Mutex<State>,
 }
 
 pub struct Engine {
@@ -67,10 +98,7 @@ impl Engine {
         Self {
             rt,
             shared: Arc::new(Shared {
-                status: Mutex::new(Status::Stopped),
-                stats: Mutex::new(None),
-                cancel: Mutex::new(None),
-                task: Mutex::new(None),
+                state: Mutex::new(State { status: Status::Stopped, stats: None, next_id: 0, active: None }),
             }),
             state_dir,
             ops,
@@ -79,66 +107,125 @@ impl Engine {
     }
 
     pub fn status(&self) -> Status {
-        self.shared.status.lock().unwrap().clone()
+        self.shared.state.lock().unwrap().status.clone()
+    }
+
+    /// Номер последнего запрошенного запуска. Увеличивается при каждом новом
+    /// `start()`, позволяя GUI отличить новый сеанс выхода от повторных
+    /// событий завершения того же сеанса.
+    pub fn run_generation(&self) -> u64 {
+        self.shared.state.lock().unwrap().next_id
     }
 
     pub fn stats(&self) -> Option<StatsSnapshot> {
-        self.shared.stats.lock().unwrap().as_ref().map(|s| s.snapshot())
+        self.shared.state.lock().unwrap().stats.as_ref().map(|s| s.snapshot())
     }
 
     /// Откат изменений, оставшихся после аварийного завершения (вызывать при старте приложения).
     pub fn recover(&self) -> Result<Option<RecoveryReport>, JournalError> {
         let (changes, report) = SystemChanges::begin(&self.state_dir, self.ops.clone())?;
-        drop(changes);
+        changes.keep_journal_for_recovery();
         Ok(report)
     }
 
     /// Запуск с профилем `settings.active()`.
+    ///
+    /// По умолчанию разрешены только loopback-адреса: внешний адрес или
+    /// wildcard отклоняются до открытия слушателя и изменения системных
+    /// настроек. Для явно разрешённого внешнего доступа используйте
+    /// [`Engine::start_with_external_access`].
     pub fn start(&self, settings: &Settings) -> Result<(), String> {
+        self.start_with_policy(settings, false)
+    }
+
+    /// Запуск с явным разовым разрешением на внешний адрес или wildcard.
+    ///
+    /// Согласие не сохраняется: каждый запуск с таким адресом требует нового
+    /// явного разрешения. Во всём остальном поведение совпадает с [`Engine::start`].
+    pub fn start_with_external_access(&self, settings: &Settings) -> Result<(), String> {
+        self.start_with_policy(settings, true)
+    }
+
+    fn start_with_policy(&self, settings: &Settings, allow_external: bool) -> Result<(), String> {
         let profile = settings.active().cloned().ok_or("не выбран профиль подключения")?;
         profile.validate().map_err(|e| e.to_string())?;
         if !settings.mode.available() {
             return Err(format!("режим «{}» появится на следующих этапах", settings.mode.label()));
         }
-        {
-            let mut st = self.shared.status.lock().unwrap();
-            if st.is_active() {
-                return Err("уже запущено".into());
-            }
-            *st = Status::Starting;
-        }
         let token = CancellationToken::new();
-        *self.shared.cancel.lock().unwrap() = Some(token.clone());
+        let (done_tx, _) = watch::channel(false);
+        let mut st = self.shared.state.lock().unwrap();
+        if st.status.is_active() || st.active.is_some() {
+            return Err("уже запущено".into());
+        }
+        // Общая политика адресов до открытия слушателя и изменений ОС.
+        check_listen_policy(settings.listen, allow_external).map_err(|e| e.to_string())?;
+        let id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1);
+        st.status = Status::Starting;
+        st.stats = None;
+        st.active = Some(ActiveRun { id, cancel: token.clone(), done: done_tx.clone() });
         let job = Job {
             shared: self.shared.clone(),
+            id,
             profile,
             listen: settings.listen,
+            allow_external,
             bypass: settings.bypass.clone(),
             mode: settings.mode,
             state_dir: self.state_dir.clone(),
             ops: self.ops.clone(),
             protect: self.protect,
         };
-        let handle = self.rt.spawn(job.run(token));
-        *self.shared.task.lock().unwrap() = Some(handle);
+        self.rt.spawn(job.run(token, done_tx));
         Ok(())
     }
 
     pub fn stop(&self) {
-        if let Some(t) = self.shared.cancel.lock().unwrap().take() {
-            let mut st = self.shared.status.lock().unwrap();
-            if st.is_active() {
-                *st = Status::Stopping;
-            }
-            t.cancel();
+        let mut st = self.shared.state.lock().unwrap();
+        let Some(cancel) = st.active.as_ref().map(|r| r.cancel.clone()) else { return };
+        if st.status.is_active() {
+            st.status = Status::Stopping;
         }
+        cancel.cancel();
     }
 
     /// Остановка с ожиданием отката (закрытие окна). Нельзя вызывать из задачи tokio.
-    pub fn shutdown(&self, timeout: Duration) {
+    ///
+    /// Ожидание ограничено общим бюджетом `timeout`: в него входит и текущая
+    /// блокирующая операция, и откат. При истечении срока задача не теряется —
+    /// статус остаётся `Stopping`, а повторный вызов продолжает ожидание.
+    pub fn shutdown(&self, timeout: Duration) -> ShutdownOutcome {
         self.stop();
-        if let Some(task) = self.shared.task.lock().unwrap().take() {
-            let _ = self.rt.block_on(async { tokio::time::timeout(timeout, task).await });
+        let mut done = {
+            let st = self.shared.state.lock().unwrap();
+            match st.active.as_ref() {
+                Some(run) => run.done.subscribe(),
+                None => return ShutdownOutcome::Completed,
+            }
+        };
+        let waited = self.rt.block_on(async move {
+            tokio::time::timeout(timeout, async move {
+                loop {
+                    if *done.borrow_and_update() {
+                        return;
+                    }
+                    if done.changed().await.is_err() {
+                        return;
+                    }
+                }
+            })
+            .await
+        });
+        match waited {
+            Ok(()) => ShutdownOutcome::Completed,
+            Err(_) => {
+                warn!(
+                    "остановка не завершилась за {:?}; восстановление продолжается, статус остаётся Stopping",
+                    timeout
+                );
+                ShutdownOutcome::TimedOut
+            }
         }
     }
 
@@ -154,7 +241,11 @@ impl Engine {
             let res = async {
                 let target = TargetAddr::parse(&target, Some(443)).map_err(|e| e.to_string())?;
                 let dialer = make_dialer(protect, &[&profile]).await;
-                let up = Upstream::new(profile.clone(), dialer).map_err(|e| e.to_string())?;
+                let check_profile = profile.clone();
+                let up = tokio::task::spawn_blocking(move || Upstream::new(check_profile, dialer))
+                    .await
+                    .map_err(|e| format!("не удалось подготовить подключение: {e}"))?
+                    .map_err(|e| e.to_string())?;
                 up.probe(&target).await.map_err(|e| e.to_string())
             }
             .await;
@@ -172,7 +263,13 @@ impl Engine {
 /// имена прокси разрешаются заранее.
 pub async fn make_dialer(protect: bool, profiles: &[&ProxyProfile]) -> Arc<dyn Dialer> {
     if protect {
-        if let Some(d) = bratsk_platform::protected_dialer() {
+        // Создание защищённого dialer может обращаться к таблице маршрутов ОС.
+        let protected =
+            tokio::task::spawn_blocking(bratsk_platform::protected_dialer).await.unwrap_or_else(|e| {
+                warn!("не удалось подготовить защищённый dialer: {e}");
+                None
+            });
+        if let Some(d) = protected {
             for p in profiles {
                 match d.pin_host(&p.host, p.port).await {
                     Ok(ips) => info!("прокси «{}»: {} → {:?}", p.name, p.host, ips),
@@ -187,8 +284,10 @@ pub async fn make_dialer(protect: bool, profiles: &[&ProxyProfile]) -> Arc<dyn D
 
 struct Job {
     shared: Arc<Shared>,
+    id: u64,
     profile: ProxyProfile,
     listen: SocketAddr,
+    allow_external: bool,
     bypass: String,
     mode: Mode,
     state_dir: PathBuf,
@@ -196,24 +295,107 @@ struct Job {
     protect: bool,
 }
 
-impl Job {
-    async fn run(self, token: CancellationToken) {
-        let shared = self.shared.clone();
-        let result = self.run_inner(token).await;
-        *shared.cancel.lock().unwrap() = None;
-        *shared.status.lock().unwrap() = match result {
-            Ok(()) => Status::Stopped,
-            Err(e) => {
-                error!("{e}");
-                Status::Failed(e)
+/// Страховка на случай паники задачи: освобождает запись запуска и будит
+/// ожидающих `shutdown`, чтобы незавершённая работа не потеряла управление.
+struct FinishGuard {
+    shared: Arc<Shared>,
+    id: u64,
+    done: watch::Sender<bool>,
+    armed: bool,
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.shared.state.lock().unwrap();
+            if st.active.as_ref().map(|r| r.id) == Some(self.id) {
+                st.active = None;
+                if st.status.is_active() {
+                    st.status = Status::Failed("задача запуска завершилась неожиданно".into());
+                }
             }
-        };
+        }
+        self.done.send_replace(true);
+    }
+}
+
+impl Job {
+    async fn run(self, token: CancellationToken, done: watch::Sender<bool>) {
+        let shared = self.shared.clone();
+        let id = self.id;
+        let mut guard = FinishGuard { shared: shared.clone(), id, done, armed: true };
+        let result = self.run_inner(token).await;
+        {
+            let mut st = shared.state.lock().unwrap();
+            if st.active.as_ref().map(|r| r.id) == Some(id) {
+                st.active = None;
+                st.status = match result {
+                    Ok(()) => Status::Stopped,
+                    Err(e) => {
+                        error!("{e}");
+                        Status::Failed(e)
+                    }
+                };
+            } else {
+                match result {
+                    Ok(()) => info!("завершён устаревший запуск"),
+                    Err(e) => warn!("устаревший запуск завершился с ошибкой: {e}"),
+                }
+            }
+        }
+        guard.armed = false;
+        drop(guard);
     }
 
     async fn run_inner(self, token: CancellationToken) -> Result<(), String> {
+        let mut changes = None;
+        let mut published = false;
+        let result = self.run_steps(&token, &mut changes, &mut published).await;
+        let cleanup = match changes {
+            Some(ch) => match rollback_changes(ch).await {
+                Ok(report) => rollback_warning(&report),
+                Err(e) => Some(e),
+            },
+            None => None,
+        };
+        let outcome = match (result, cleanup) {
+            (Ok(()), None) => Ok(()),
+            (Ok(()), Some(e)) => Err(e),
+            (Err(e), None) => Err(e),
+            (Err(e), Some(c)) => Err(format!("{e}; {c}")),
+        };
+        if published {
+            info!("остановлено");
+        }
+        outcome
+    }
+
+    async fn run_steps(
+        &self,
+        token: &CancellationToken,
+        changes: &mut Option<SystemChanges>,
+        published: &mut bool,
+    ) -> Result<(), String> {
         let name = self.profile.name.clone();
+        if token.is_cancelled() {
+            return Ok(());
+        }
+        check_listen_policy(self.listen, self.allow_external).map_err(|e| e.to_string())?;
         let dialer = make_dialer(self.protect, &[&self.profile]).await;
-        let upstream = Upstream::new(self.profile, dialer).map_err(|e| e.to_string())?;
+        if token.is_cancelled() {
+            return Ok(());
+        }
+
+        // Чтение файла CA и сборка TLS-конфигурации — не на рабочем потоке Tokio.
+        let profile = self.profile.clone();
+        let upstream = match tokio::task::spawn_blocking(move || Upstream::new(profile, dialer)).await {
+            Ok(res) => res.map_err(|e| e.to_string())?,
+            Err(e) => return Err(format!("не удалось подготовить подключение: {e}")),
+        };
+        if token.is_cancelled() {
+            return Ok(());
+        }
+
         let listener = TcpListener::bind(self.listen).await.map_err(|e| {
             format!(
                 "не удалось занять {}: {e} (порт занят другой программой или вторым Bratsk?)",
@@ -221,49 +403,450 @@ impl Job {
             )
         })?;
         let listen = listener.local_addr().map_err(|e| e.to_string())?;
+        if token.is_cancelled() {
+            return Ok(());
+        }
 
-        let mut changes = None;
         if self.mode == Mode::SystemProxy {
+            let dir = self.state_dir.clone();
+            let ops = self.ops.clone();
             let (mut ch, rec) =
-                SystemChanges::begin(&self.state_dir, self.ops.clone()).map_err(|e| match e {
-                    JournalError::AlreadyRunning(_) => "Bratsk уже запущен в другом окне".to_string(),
-                    e => e.to_string(),
-                })?;
+                match tokio::task::spawn_blocking(move || SystemChanges::begin(&dir, ops)).await {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
+                        return Err(match e {
+                            JournalError::AlreadyRunning(_) => "Bratsk уже запущен в другом окне".to_string(),
+                            e => e.to_string(),
+                        })
+                    }
+                    Err(e) => return Err(format!("не удалось открыть журнал изменений: {e}")),
+                };
             if let Some(r) = rec {
                 warn!("откатаны изменения прошлого сеанса: {:?}; ошибки: {:?}", r.undone, r.failed);
             }
-            let mut server = listen;
-            if server.ip().is_unspecified() {
-                server.set_ip([127, 0, 0, 1].into());
+            if token.is_cancelled() {
+                *changes = Some(ch);
+                return Ok(());
             }
-            ch.set_system_proxy(&SystemProxyState {
+            let server = system_proxy_addr(listen);
+            let state = SystemProxyState {
                 enabled: true,
                 server: Some(server.to_string()),
                 bypass: Some(self.bypass.clone()),
                 auto_config_url: None,
                 ..Default::default()
+            };
+            let (ch, res) = match tokio::task::spawn_blocking(move || {
+                let res = ch.set_system_proxy(&state);
+                (ch, res)
             })
-            .map_err(|e| format!("не удалось включить системный прокси: {e}"))?;
-            changes = Some(ch);
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return Err(format!("не удалось включить системный прокси: {e}")),
+            };
+            *changes = Some(ch);
+            res.map_err(|e| format!("не удалось включить системный прокси: {e}"))?;
+            if token.is_cancelled() {
+                // Поздняя установка прокси не остаётся: run_inner выполнит откат
+                // до публикации Running и завершения запуска.
+                return Ok(());
+            }
         }
 
         let proxy = LocalProxy::new(Arc::new(upstream));
-        *self.shared.stats.lock().unwrap() = Some(proxy.stats());
-        *self.shared.status.lock().unwrap() =
-            Status::Running { profile: name.clone(), listen, mode: self.mode, since: Instant::now() };
+        let running = {
+            let mut st = self.shared.state.lock().unwrap();
+            let current = st.active.as_ref().map(|r| r.id) == Some(self.id)
+                && st.status == Status::Starting
+                && !token.is_cancelled();
+            if current {
+                st.stats = Some(proxy.stats());
+                st.status =
+                    Status::Running { profile: name.clone(), listen, mode: self.mode, since: Instant::now() };
+            }
+            current
+        };
+        if !running {
+            return Ok(());
+        }
+        *published = true;
         info!("запущено: профиль «{name}», режим «{}», {listen}", self.mode.label());
 
-        let served = proxy.serve(listener, token).await;
+        let served = proxy.serve(listener, token.clone()).await;
+        served.map_err(|e| e.to_string())
+    }
+}
 
-        if let Some(ch) = changes {
-            let r = ch.rollback();
-            if r.is_clean() {
+async fn rollback_changes(changes: SystemChanges) -> Result<RecoveryReport, String> {
+    match tokio::task::spawn_blocking(move || changes.rollback()).await {
+        Ok(report) => {
+            if report.is_clean() {
                 info!("системные настройки восстановлены");
             } else {
-                warn!("не всё удалось откатить (повтор при следующем запуске): {:?}", r.failed);
+                warn!("не всё удалось откатить (повтор при следующем запуске): {:?}", report.failed);
+            }
+            Ok(report)
+        }
+        Err(e) => {
+            warn!("откат системных настроек прерван: {e}");
+            Err(format!("откат системных настроек прерван: {e}"))
+        }
+    }
+}
+
+fn rollback_warning(report: &RecoveryReport) -> Option<String> {
+    if report.is_clean() {
+        None
+    } else {
+        Some(format!("не всё удалось откатить (повтор при следующем запуске): {}", report.failed.join("; ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::Duration;
+
+    use bratsk_core::ProxyKind;
+    use bratsk_platform::{RouteSpec, SystemProxyState};
+
+    struct FakePublishOps {
+        original: SystemProxyState,
+        state: Mutex<SystemProxyState>,
+        writes: Mutex<Vec<SystemProxyState>>,
+        write_entered: Mutex<Option<Sender<()>>>,
+        write_release: Mutex<Option<Receiver<()>>>,
+        write_done: Mutex<Option<Sender<()>>>,
+    }
+
+    impl FakePublishOps {
+        fn new(
+            original: SystemProxyState,
+            entered: Sender<()>,
+            release: Receiver<()>,
+            done: Sender<()>,
+        ) -> Self {
+            Self {
+                state: Mutex::new(original.clone()),
+                original,
+                writes: Mutex::new(Vec::new()),
+                write_entered: Mutex::new(Some(entered)),
+                write_release: Mutex::new(Some(release)),
+                write_done: Mutex::new(Some(done)),
             }
         }
-        info!("остановлено");
-        served.map_err(|e| e.to_string())
+
+        fn writes(&self) -> Vec<SystemProxyState> {
+            self.writes.lock().unwrap().clone()
+        }
+    }
+
+    impl SystemOps for FakePublishOps {
+        fn read_system_proxy(&self) -> io::Result<SystemProxyState> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        fn write_system_proxy(&self, s: &SystemProxyState) -> io::Result<()> {
+            self.writes.lock().unwrap().push(s.clone());
+            let is_new = s != &self.original;
+            if is_new {
+                if let Some(tx) = self.write_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.write_release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            *self.state.lock().unwrap() = s.clone();
+            if is_new {
+                if let Some(tx) = self.write_done.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            Ok(())
+        }
+
+        fn add_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn delete_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn remove_tun_adapter(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_settings() -> Settings {
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::SystemProxy,
+            active_profile: Some("тест".into()),
+            profiles: vec![ProxyProfile {
+                name: "тест".into(),
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                tls: false,
+                tls_server_name: None,
+                tls_ca_file: None,
+            }],
+            ..Settings::default()
+        }
+    }
+
+    /// Отмена приходит после успешной записи системного прокси, но до
+    /// публикации Running: состояние удерживается тестом, поэтому Running не
+    /// может быть опубликован между записью и отменой.
+    #[test]
+    fn cancel_after_os_write_before_running_publication_rolls_back() {
+        let original = SystemProxyState {
+            enabled: true,
+            server: Some("corp-proxy.test:8080".into()),
+            bypass: Some("<local>".into()),
+            auto_config_url: None,
+            ..Default::default()
+        };
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let ops = Arc::new(FakePublishOps::new(original.clone(), entered_tx, release_rx, done_tx));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops.clone());
+        e.protect = false;
+
+        e.start(&test_settings()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("запись прокси должна начаться");
+        assert_eq!(e.status(), Status::Starting);
+
+        let mut st = e.shared.state.lock().unwrap();
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("запись прокси должна завершиться");
+        {
+            let run = st.active.as_ref().expect("активный запуск сохраняется");
+            assert_eq!(run.id, 0);
+            run.cancel.cancel();
+            st.status = Status::Stopping;
+        }
+        drop(st);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = e.status();
+            if !s.is_active() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "отменённый запуск не завершился: {s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(e.status(), Status::Stopped);
+        let writes = ops.writes();
+        assert!(writes.len() >= 2, "ожидалась запись нового прокси и откат: {writes:?}");
+        assert_ne!(writes[0], original);
+        assert_eq!(
+            writes.last().unwrap(),
+            &original,
+            "после отмены до Running обязан пройти откат: {writes:?}"
+        );
+        assert_eq!(ops.state.lock().unwrap().clone(), original);
+        assert!(e.stats().is_none(), "статистика не должна публиковаться без Running");
+        assert!(!dir.path().join("journal.json").exists());
+    }
+
+    struct RecordingOps {
+        state: Mutex<SystemProxyState>,
+        writes: Mutex<Vec<SystemProxyState>>,
+        fail_writes: Mutex<Vec<SystemProxyState>>,
+    }
+
+    impl RecordingOps {
+        fn new(initial: SystemProxyState) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(initial),
+                writes: Mutex::new(Vec::new()),
+                fail_writes: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn current(&self) -> SystemProxyState {
+            self.state.lock().unwrap().clone()
+        }
+
+        fn writes(&self) -> Vec<SystemProxyState> {
+            self.writes.lock().unwrap().clone()
+        }
+
+        fn fail_next_write(&self, expected: SystemProxyState) {
+            self.fail_writes.lock().unwrap().push(expected);
+        }
+    }
+
+    impl SystemOps for RecordingOps {
+        fn read_system_proxy(&self) -> io::Result<SystemProxyState> {
+            Ok(self.current())
+        }
+
+        fn write_system_proxy(&self, s: &SystemProxyState) -> io::Result<()> {
+            self.writes.lock().unwrap().push(s.clone());
+            let failed = {
+                let mut fails = self.fail_writes.lock().unwrap();
+                match fails.iter().position(|expected| expected == s) {
+                    Some(pos) => {
+                        fails.remove(pos);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if failed {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "синтетический отказ восстановления",
+                ));
+            }
+            *self.state.lock().unwrap() = s.clone();
+            Ok(())
+        }
+
+        fn add_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn delete_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn remove_tun_adapter(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn full_prior_proxy() -> SystemProxyState {
+        SystemProxyState {
+            enabled: true,
+            server: Some("corp-proxy.test:8080".into()),
+            bypass: Some("<local>;*.corp.invalid".into()),
+            auto_config_url: Some("http://wpad.invalid/proxy.pac".into()),
+            ..Default::default()
+        }
+    }
+
+    fn installed_proxy() -> SystemProxyState {
+        SystemProxyState {
+            enabled: true,
+            server: Some("127.0.0.1:18080".into()),
+            bypass: Some("<local>".into()),
+            ..Default::default()
+        }
+    }
+
+    fn wait_status(e: &Engine, pred: impl Fn(&Status) -> bool, timeout: Duration) -> Status {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let s = e.status();
+            if pred(&s) {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "не дождались статуса за {timeout:?}, сейчас {s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `recover()` при ошибке отката оставляет журнал и делает ровно одну
+    /// попытку за вызов; следующий вызов/запуск восстанавливает прежний прокси.
+    #[test]
+    fn recover_retries_failed_rollback_once_per_call_and_keeps_journal() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prior = full_prior_proxy();
+        let ops = RecordingOps::new(prior.clone());
+        {
+            let (mut changes, rec) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+            assert!(rec.is_none());
+            changes.set_system_proxy(&installed_proxy()).unwrap();
+            changes.keep_journal_for_recovery();
+        }
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(dir.path().join("journal.json").exists());
+
+        let mut e = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops.clone());
+        e.protect = false;
+        ops.fail_next_write(prior.clone());
+
+        let first = e.recover().unwrap().expect("журнал прошлого сеанса должен быть найден");
+        assert!(!first.is_clean());
+        assert!(first.undone.is_empty());
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(ops.current(), installed, "неудачная попытка не меняет систему");
+        assert!(dir.path().join("journal.json").exists(), "журнал сохраняется для повтора");
+        assert_eq!(ops.writes().len(), 2, "установка и ровно одна неудачная попытка восстановления");
+
+        let second = e.recover().unwrap().expect("журнал должен сохраниться после ошибки");
+        assert!(second.is_clean(), "{:?}", second.failed);
+        assert_eq!(second.undone.len(), 1);
+        assert_eq!(ops.current(), prior);
+        assert!(!dir.path().join("journal.json").exists());
+        assert_eq!(ops.writes().len(), 3, "после ошибки требуется одна успешная попытка");
+
+        let after = ops.writes();
+        assert!(e.recover().unwrap().is_none());
+        assert_eq!(ops.current(), prior);
+        assert_eq!(ops.writes(), after, "повторный recover идемпотентен");
+    }
+
+    /// Ошибка отката при штатном shutdown видна как Status::Failed, а не
+    /// Stopped; повторный shutdown не повторяет откат, recover восстанавливает.
+    #[test]
+    fn shutdown_failed_restore_is_failed_and_recover_restores_once() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prior = full_prior_proxy();
+        let ops = RecordingOps::new(prior.clone());
+        let mut e = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops.clone());
+        e.protect = false;
+
+        e.start(&test_settings()).unwrap();
+        wait_status(&e, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(dir.path().join("journal.json").exists());
+
+        ops.fail_next_write(prior.clone());
+        assert_eq!(e.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        let failed_status = e.status();
+        match &failed_status {
+            Status::Failed(message) => assert!(!message.is_empty()),
+            other => panic!("ошибка отката должна быть отлична от Stopped/Stopping: {other:?}"),
+        }
+        assert_eq!(ops.current(), installed);
+        assert!(dir.path().join("journal.json").exists());
+        let after_failure = ops.writes();
+        assert_eq!(after_failure.len(), 2);
+
+        assert_eq!(e.shutdown(Duration::from_secs(1)), ShutdownOutcome::Completed);
+        assert_eq!(e.status(), failed_status);
+        assert_eq!(ops.writes(), after_failure);
+
+        let report = e.recover().unwrap().expect("журнал должен остаться для восстановления");
+        assert!(report.is_clean(), "{:?}", report.failed);
+        assert_eq!(report.undone.len(), 1);
+        assert_eq!(ops.current(), prior);
+        assert!(!dir.path().join("journal.json").exists());
+        assert_eq!(ops.writes().last(), Some(&prior));
+
+        let after_recover = ops.writes();
+        assert!(e.recover().unwrap().is_none());
+        assert_eq!(ops.current(), prior);
+        assert_eq!(ops.writes(), after_recover);
     }
 }

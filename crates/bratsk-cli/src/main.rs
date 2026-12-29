@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use bratsk_core::dialer::{Dialer, DirectDialer};
-use bratsk_core::inbound::LocalProxy;
+use bratsk_core::inbound::{check_listen_policy, system_proxy_addr, LocalProxy};
 use bratsk_core::{Config, ProxyProfile, TargetAddr, Upstream};
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{emergency, RecoveryReport, SystemChanges, SystemProxyState};
@@ -43,6 +43,9 @@ enum Cmd {
         /// Не привязывать сокеты к физическому интерфейсу.
         #[arg(long)]
         no_protect: bool,
+        /// Явно разрешить внешние адреса и wildcard (0.0.0.0, ::) для локального прокси.
+        #[arg(long)]
+        allow_external: bool,
         /// Каталог журнала изменений (по умолчанию %LOCALAPPDATA%\Bratsk).
         #[arg(long)]
         state_dir: Option<PathBuf>,
@@ -87,8 +90,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     match Cli::parse().cmd {
-        Cmd::Run { config, profile, system_proxy, no_protect, state_dir } => {
-            run(config, profile, system_proxy, no_protect, state_dir).await
+        Cmd::Run { config, profile, system_proxy, no_protect, allow_external, state_dir } => {
+            run(config, profile, system_proxy, no_protect, allow_external, state_dir).await
         }
         Cmd::Check { config, profile, target, no_protect } => {
             check(config, profile, target, no_protect).await
@@ -134,9 +137,12 @@ async fn run(
     profile: Option<String>,
     system_proxy: bool,
     no_protect: bool,
+    allow_external: bool,
     state_dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let cfg = Config::load(&path)?;
+    // Проверяем до открытия слушателя и изменения системных настроек.
+    check_listen_policy(cfg.listen.addr, allow_external)?;
     let name = profile.unwrap_or_else(|| cfg.listen.profile.clone());
     let p = cfg.profile(&name)?.clone();
     let dialer = make_dialer(no_protect, &[&p]).await;
@@ -144,6 +150,7 @@ async fn run(
     let listener = TcpListener::bind(cfg.listen.addr)
         .await
         .with_context(|| format!("не удалось занять {}", cfg.listen.addr))?;
+    let listen = listener.local_addr().context("не удалось определить адрес локального прокси")?;
 
     if system_proxy {
         let dir = state_dir.unwrap_or_else(bratsk_platform::default_state_dir);
@@ -154,14 +161,11 @@ async fn run(
             r => r?,
         };
         report_recovery(rec);
-        let mut addr = cfg.listen.addr;
-        if addr.ip().is_unspecified() {
-            addr.set_ip([127, 0, 0, 1].into());
-        }
+        let server = system_proxy_addr(listen);
         changes
             .set_system_proxy(&SystemProxyState {
                 enabled: true,
-                server: Some(addr.to_string()),
+                server: Some(server.to_string()),
                 bypass: Some(cfg.listen.bypass.clone()),
                 // PAC-скрипт имеет приоритет над ручным прокси — на время работы отключаем.
                 auto_config_url: None,
