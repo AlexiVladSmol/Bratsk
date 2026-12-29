@@ -88,16 +88,38 @@ jobs:
               snapshot
             done
           }
+          monitor_pid=""
+          tail_pid=""
+          stop_process() {
+            local pid="${1:-}"
+            [[ -n "$pid" ]] || return 0
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          }
+          stop_tail() {
+            local pid="${tail_pid:-}"
+            tail_pid=""
+            stop_process "$pid"
+          }
+          cleanup_processes() {
+            local pid="${monitor_pid:-}"
+            monitor_pid=""
+            stop_process "$pid"
+            stop_tail
+          }
+          on_exit() {
+            local status=$?
+            trap - EXIT INT TERM
+            cleanup_processes
+            exit "$status"
+          }
+          trap on_exit EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
           monitor &
           monitor_pid=$!
-          cleanup_monitor() {
-            if [[ -n "${monitor_pid:-}" ]]; then
-              pkill -TERM -P "$monitor_pid" 2>/dev/null || true
-              kill "$monitor_pid" 2>/dev/null || true
-              wait "$monitor_pid" 2>/dev/null || true
-            fi
-          }
-          trap cleanup_monitor EXIT
 
           # Отдельная сессия (setsid) позволяет после таймаута найти и остановить
           # всех потомков тестов, включая процессы в своих группах процессов.
@@ -110,12 +132,13 @@ jobs:
             printf "%s\n" "$$" > "$sidfile"
             exec timeout --signal=TERM --kill-after=30s 20m \
               cargo test --workspace --locked -- --test-threads=1
-          ' _ "$sidfile" > "$log" 2>&1
+          ' _ "$sidfile" > "$log" 2>&1 &
+          test_pid=$!
+          wait "$test_pid"
           rc=$?
           set -e
           sleep 0.5
-          kill "$tail_pid" 2>/dev/null || true
-          wait "$tail_pid" 2>/dev/null || true
+          stop_tail
 
           sid=""
           if [[ -s "$sidfile" ]]; then
@@ -123,7 +146,7 @@ jobs:
           fi
           leftover_pids() {
             if [[ -n "$sid" ]]; then
-              ps -eo pid=,sid= | awk -v s="$sid" '$2 == s { print $1 }'
+              ps -eo pid=,sid=,stat= | awk -v s="$sid" '$2 == s && $3 !~ /^Z/ { print $1 }'
             fi
           }
           deadline=$((SECONDS + (rc == 0 ? 5 : 1)))
