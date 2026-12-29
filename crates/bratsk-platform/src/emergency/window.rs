@@ -249,3 +249,27 @@ unsafe extern "system" fn subclass_proc(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // Если `SessionShutdownHook` начнёт реализовывать `Send` или `Sync`,
+    // вывод типа маркера `_` станет неоднозначным и сборка тестов упадёт.
+    // Признаки проверяются отдельно, тип указан полным путём без импорта.
+    const _: fn() = || {
+        trait AmbiguousIfSend<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + ::core::marker::Send> AmbiguousIfSend<u8> for T {}
+        let _ = <crate::emergency::window::SessionShutdownHook as AmbiguousIfSend<_>>::check;
+    };
+
+    const _: fn() = || {
+        trait AmbiguousIfSync<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + ::core::marker::Sync> AmbiguousIfSync<u8> for T {}
+        let _ = <crate::emergency::window::SessionShutdownHook as AmbiguousIfSync<_>>::check;
+    };
+}
