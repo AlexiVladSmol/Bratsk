@@ -1452,7 +1452,7 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
-mod tests {
+mod shutdown_tests {
     use super::test_support::*;
     use super::*;
     use std::collections::HashMap;
@@ -1538,6 +1538,7 @@ mod tests {
             log_filter: LogFilter::Info,
             log_search: String::new(),
             notice: None,
+            pending_external_start: None,
         }
     }
 
@@ -2635,7 +2636,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod external_access_tests {
     //! B05 (#13): сценарии окна без запуска приложения.
     //!
     //! Проверяем только состояние окна и `Engine` с имитацией `SystemOps`:
@@ -2742,6 +2743,8 @@ mod tests {
     ) -> BratskApp {
         let mut engine = Engine::new(rt.handle().clone(), dir.join("state"), ops);
         engine.protect = false;
+        let engine = Arc::new(engine);
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
         let selected = settings
             .active_profile
             .as_ref()
@@ -2751,6 +2754,8 @@ mod tests {
         let secrets: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
         BratskApp {
             engine,
+            shutdown,
+            close_sent: false,
             settings,
             settings_path: dir.join("settings.toml"),
             secrets,
@@ -2791,6 +2796,42 @@ mod tests {
         }
     }
 
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn render_modal(
+        ctx: &egui::Context,
+        app: &mut BratskApp,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(input, |ctx| app.external_consent_modal(ctx));
+        out.textures_delta.clear();
+        out.shapes
+    }
+
     #[test]
     fn loopback_ipv4_and_ipv6_start_without_consent() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2811,7 +2852,7 @@ mod tests {
         let now = ops.state.lock().unwrap().clone();
         assert!(now.enabled, "системный прокси должен включаться");
         assert_eq!(now.server.as_deref(), Some(running.to_string().as_str()));
-        app.engine.shutdown(Duration::from_secs(5));
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
         assert_eq!(app.engine.status(), Status::Stopped);
         assert_eq!(*ops.state.lock().unwrap(), SystemProxyState::default(), "системный прокси восстановлен");
 
@@ -2840,7 +2881,8 @@ mod tests {
             Some(running.to_string().as_str()),
             "для [::1] системный прокси должен указывать на [::1]:port"
         );
-        app6.engine.shutdown(Duration::from_secs(5));
+        assert_eq!(app6.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(app6.engine.status(), Status::Stopped);
         assert_eq!(*ops6.state.lock().unwrap(), SystemProxyState::default());
     }
 
@@ -2994,5 +3036,185 @@ mod tests {
         assert!(ops.is_untouched());
         let (msg, is_error, _) = app.notice.clone().expect("должно быть уведомление");
         assert!(is_error && msg.contains("профиль"));
+    }
+
+    /// Регрессия #12+#13: после запроса закрытия `request_start` обязан
+    /// отклонить запуск для любого адреса, не создавать и не переносить
+    /// ожидающее согласие, не менять движок, настройки и системный прокси.
+    #[test]
+    fn request_start_after_close_request_rejects_addresses_without_consent_or_side_effects() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cases: Vec<(&str, SocketAddr)> = vec![
+            ("IPv4 loopback 127.0.0.1", (Ipv4Addr::LOCALHOST, 0).into()),
+            ("IPv6 loopback [::1]", (Ipv6Addr::LOCALHOST, 0).into()),
+            ("IPv4 wildcard 0.0.0.0", (Ipv4Addr::UNSPECIFIED, 0).into()),
+            ("IPv6 wildcard ::", (Ipv6Addr::UNSPECIFIED, 0).into()),
+            ("внешний IPv4 192.0.2.1", SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0)),
+            ("внешний IPv6 2001:db8::1", SocketAddr::new(IpAddr::V6("2001:db8::1".parse().unwrap()), 0)),
+        ];
+
+        for (label, listen) in cases {
+            let dir = TestDir::new("close-start");
+            let ops = Arc::new(FakeOps::default());
+            let initial = settings(listen, Mode::SystemProxy, &["тест", "второй"]);
+            let mut app = build_app(&rt, dir.path(), ops.clone(), initial.clone());
+            // Ранее выданное ожидающее согласие для другого адреса/профиля
+            // не должно перенестись на запуск после запроса закрытия.
+            app.pending_external_start = Some(ExternalStartRequest {
+                listen: (Ipv4Addr::UNSPECIFIED, 0).into(),
+                profile: "тест".into(),
+            });
+            app.shutdown.request_close();
+            assert!(app.shutdown.close_requested(), "{label}: запрос закрытия должен быть видим");
+
+            app.request_start();
+
+            assert!(
+                app.pending_external_start.is_none(),
+                "{label}: после запроса закрытия согласие не запрашивается и прежнее сбрасывается"
+            );
+            assert_eq!(app.engine.status(), Status::Stopped, "{label}: движок не должен запускаться");
+            assert_eq!(app.engine.run_generation(), 0, "{label}: поколение запусков не должно меняться");
+            assert!(ops.is_untouched(), "{label}: системный прокси не должен меняться");
+            assert_eq!(app.settings.listen, initial.listen, "{label}: адрес настроек не должен меняться");
+            assert!(
+                !app.settings_path.exists(),
+                "{label}: отклонённый запуск не должен сохранять настройки или согласие"
+            );
+            let (msg, is_error, _) =
+                app.notice.clone().expect("отклонение запуска при закрытии должно быть сообщено");
+            assert!(is_error && msg.contains("завершает работу"), "{label}: неожиданное уведомление: {msg}");
+        }
+    }
+
+    /// Регрессия #12+#13: если согласие на внешний доступ уже ожидалось,
+    /// запрос закрытия до подтверждения сбрасывает его; синтетический клик по
+    /// «Разрешить запуск» после закрытия ничего не запускает и не оставляет
+    /// побочных эффектов.
+    #[test]
+    fn confirming_external_consent_after_close_request_does_not_start() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("close-consent");
+        let ops = Arc::new(FakeOps::default());
+        let listen: SocketAddr = (Ipv4Addr::UNSPECIFIED, 0).into();
+        let mut app = build_app(&rt, dir.path(), ops.clone(), settings(listen, Mode::SystemProxy, &["тест"]));
+
+        app.request_start();
+        assert_eq!(app.pending_external_start, Some(ExternalStartRequest { listen, profile: "тест".into() }));
+
+        // Модальное окно открывается до запроса закрытия, поэтому кнопка
+        // подтверждения реально отрисована и её координаты известны.
+        let ctx = egui::Context::default();
+        // Первый проход создаёт область модального окна, второй рисует
+        // элементы с готовой геометрией и текстовыми примитивами.
+        let _ = render_modal(&ctx, &mut app, Vec::new());
+        let shapes = render_modal(&ctx, &mut app, Vec::new());
+        let center = find_text_center(&shapes, "Разрешить запуск")
+            .expect("в модальном окне должна быть кнопка подтверждения");
+        assert!(app.pending_external_start.is_some(), "до решения согласие остаётся ожидающим");
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        app.shutdown.request_close();
+        assert!(app.shutdown.close_requested());
+
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_modal(&ctx, &mut app, vec![egui::Event::PointerMoved(center)]);
+        let _ = render_modal(&ctx, &mut app, vec![pointer(true)]);
+        let _ = render_modal(&ctx, &mut app, vec![pointer(false)]);
+
+        assert!(app.pending_external_start.is_none(), "закрытие должно сбросить ожидающее согласие");
+        assert_eq!(app.engine.status(), Status::Stopped, "подтверждение после закрытия не запускает движок");
+        assert_eq!(app.engine.run_generation(), 0, "подтверждение после закрытия не должно запускать сеанс");
+        assert!(ops.is_untouched(), "подтверждение после закрытия не меняет системный прокси");
+        assert_eq!(app.settings.listen, listen, "адрес настроек не должен меняться");
+        assert!(!app.settings_path.exists(), "согласие не должно сохраняться на диск");
+        let (msg, is_error, _) =
+            app.notice.clone().expect("отмена подтверждения при закрытии должна быть сообщена");
+        assert!(
+            is_error && msg.contains("завершает работу"),
+            "неожиданное уведомление после закрытия: {msg}"
+        );
+    }
+
+    /// Регрессия #13: согласие для внешнего адреса и профиля не переносится
+    /// на другой профиль или адрес. Смена профиля сбрасывает старое ожидание,
+    /// новый запрос привязывается к новому профилю, а смена адреса на loopback
+    /// не использует прежнее внешнее согласие.
+    #[test]
+    fn pending_consent_is_not_transferred_between_addresses_and_profiles() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("no-transfer");
+        let ops = Arc::new(FakeOps::default());
+        let external = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0);
+        let mut app = build_app(
+            &rt,
+            dir.path(),
+            ops.clone(),
+            settings(external, Mode::SystemProxy, &["тест", "второй"]),
+        );
+
+        app.request_start();
+        assert_eq!(
+            app.pending_external_start,
+            Some(ExternalStartRequest { listen: external, profile: "тест".into() })
+        );
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        // Смена профиля при том же внешнем адресе сбрасывает старое согласие.
+        let ctx = egui::Context::default();
+        app.settings.active_profile = Some("второй".into());
+        app.external_consent_modal(&ctx);
+        assert!(
+            app.pending_external_start.is_none(),
+            "старое согласие не должно переноситься на новый профиль"
+        );
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+        let (msg, is_error, _) = app.notice.clone().expect("сброс согласия должен быть сообщён");
+        assert!(is_error && msg.contains("заново"), "неожиданное уведомление о смене профиля: {msg}");
+
+        // Новый запрос фиксирует уже новый профиль, а не прежний.
+        app.request_start();
+        assert_eq!(
+            app.pending_external_start,
+            Some(ExternalStartRequest { listen: external, profile: "второй".into() }),
+            "новый запрос согласия должен относиться к текущему профилю"
+        );
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        // Смена адреса на loopback не использует внешнее согласие: запуск идёт
+        // как обычный loopback без согласия и с текущим профилем.
+        app.settings.listen = "127.0.0.1:0".parse().unwrap();
+        app.request_start();
+        assert!(
+            app.pending_external_start.is_none(),
+            "для loopback согласие не требуется и старое не переносится"
+        );
+        let st = wait_status(&app, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        match st {
+            Status::Running { profile, listen, .. } => {
+                assert_eq!(profile, "второй", "должен использоваться текущий профиль");
+                assert_eq!(listen.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+            }
+            other => panic!("ожидали Running на loopback, получили {other:?}"),
+        }
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(
+            *ops.state.lock().unwrap() == SystemProxyState::default(),
+            "после остановки системный прокси должен быть восстановлен"
+        );
+        assert!(
+            !app.settings_path.exists(),
+            "смена адреса/профиля в памяти не должна писать настройки без сохранения"
+        );
     }
 }
