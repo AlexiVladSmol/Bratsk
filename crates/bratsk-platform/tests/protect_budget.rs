@@ -93,6 +93,7 @@ impl RouteTable for GatedTable {
 
 #[cfg(target_os = "linux")]
 struct StaticTable;
+#[cfg(target_os = "linux")]
 impl RouteTable for StaticTable {
     fn snapshot(&self) -> io::Result<Vec<RouteRow>> {
         Ok(physical_rows())
