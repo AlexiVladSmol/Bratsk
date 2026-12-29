@@ -95,14 +95,20 @@ jobs:
           fi
           if [[ "$build_status" -eq 0 ]]; then
             if [[ -n "$DIAG_BIN" ]]; then
-              BRATSK_KWALLET_DIAGNOSTICS=1 \
+              if BRATSK_KWALLET_DIAGNOSTICS=1 \
                 BRATSK_KWALLET_STRESS_CYCLES="${STRESS_CYCLES:-10}" \
                 KWALLET_STRESS_CYCLES="${STRESS_CYCLES:-10}" \
-                bash scripts/test-kwallet-linux.sh "$DIAG_BIN" > "$RAW" 2>&1
-              status=$?
+                bash scripts/test-kwallet-linux.sh "$DIAG_BIN" > "$RAW" 2>&1; then
+                status=0
+              else
+                status=$?
+              fi
             else
-              bash scripts/test-kwallet-linux.sh > "$RAW" 2>&1
-              status=$?
+              if bash scripts/test-kwallet-linux.sh > "$RAW" 2>&1; then
+                status=0
+              else
+                status=$?
+              fi
             fi
           else
             status="$build_status"
@@ -396,7 +402,15 @@ jobs:
           allowed_errors.update("missing_" + field for field in event_keys)
           for field in ("event", "kind", "stage", "category", "dbus_code", "phase"):
               allowed_errors.add("unsafe_" + field)
-          for field in ("series", "operation", "duration_ms"):
+          for field in (
+              "series",
+              "operation",
+              "duration_ms",
+              "kind",
+              "stage",
+              "category",
+              "dbus_code",
+          ):
               allowed_errors.add("invalid_" + field)
           for stage in ("get", "set", "delete"):
               allowed_errors.add("write_stage_" + stage)
