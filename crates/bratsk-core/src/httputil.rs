@@ -110,7 +110,7 @@ pub(crate) fn connection_options(headers: &[httparse::Header<'_>]) -> Vec<Vec<u8
 /// Проверяет, указано ли имя поля среди опций `Connection`.
 pub(crate) fn is_connection_option(name: &str, options: &[Vec<u8>]) -> bool {
     let name = name.as_bytes();
-    options.iter().any(|opt| opt.as_slice().eq_ignore_ascii_case(name))
+    options.iter().any(|opt| opt.eq_ignore_ascii_case(name))
 }
 
 /// Отбрасывает OWS (пробелы и табуляции) с краёв значения поля.

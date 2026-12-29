@@ -164,10 +164,10 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
 
     // Имена из всех Connection удаляем, но не даём им затронуть границы тела.
     let conn_options = connection_options(req.headers);
-    if conn_options.iter().any(|o| {
-        o.as_slice().eq_ignore_ascii_case(b"content-length")
-            || o.as_slice().eq_ignore_ascii_case(b"transfer-encoding")
-    }) {
+    if conn_options
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(b"content-length") || o.eq_ignore_ascii_case(b"transfer-encoding"))
+    {
         respond(&mut c, 400, "Bad Request", "Connection указывает поле границ тела").await;
         return Err(Error::Protocol("Connection указывает поле границ тела запроса".into()));
     }
