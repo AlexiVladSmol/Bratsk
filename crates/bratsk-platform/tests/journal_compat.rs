@@ -83,6 +83,7 @@ struct FakeState {
     proxy: SystemProxyState,
     routes: BTreeSet<String>,
     delete_calls: Vec<String>,
+    fail_next_proxy_write: bool,
     block_journal_on_already_exists: Option<PathBuf>,
     journal_block: Option<JournalWriteBlock>,
 }
@@ -110,6 +111,10 @@ impl FakeOps {
         self.lock().routes.insert(route.to_string());
     }
 
+    fn fail_next_proxy_write(&self) {
+        self.lock().fail_next_proxy_write = true;
+    }
+
     fn block_journal_on_already_exists(&self, dir: &Path) {
         self.lock().block_journal_on_already_exists = Some(dir.to_path_buf());
     }
@@ -134,7 +139,15 @@ impl SystemOps for FakeOps {
     }
 
     fn write_system_proxy(&self, s: &SystemProxyState) -> io::Result<()> {
-        self.lock().proxy = s.clone();
+        let mut state = self.lock();
+        if state.fail_next_proxy_write {
+            state.fail_next_proxy_write = false;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "синтетический отказ записи системного прокси",
+            ));
+        }
+        state.proxy = s.clone();
         Ok(())
     }
 
@@ -523,4 +536,135 @@ fn legacy_unconfirmed_journal_is_reported_once_without_deleting_route() {
     );
     assert!(ops.has_route(&foreign));
     assert!(ops.delete_calls().is_empty());
+}
+
+/// Неподтверждённый (потенциально чужой) маршрут не должен нигде в журнале
+/// оказаться подтверждённой записью `route`: иначе откат любого клиента
+/// попытается удалить его как собственный.
+fn assert_no_confirmed_route_entry(value: &serde_json::Value, prefix: &str) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("kind").and_then(serde_json::Value::as_str) == Some("route") {
+                let route_prefix = map
+                    .get("route")
+                    .and_then(|route| route.get("prefix"))
+                    .and_then(serde_json::Value::as_str);
+                assert_ne!(
+                    route_prefix,
+                    Some(prefix),
+                    "неподтверждённый маршрут {prefix} не должен записываться как подтверждённый `route`"
+                );
+            }
+            for child in map.values() {
+                assert_no_confirmed_route_entry(child, prefix);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                assert_no_confirmed_route_entry(item, prefix);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// При частичном отказе (подтверждённое изменение не восстановилось) журнал
+/// остаётся на диске, поэтому предупреждение о legacy-записи `route_unconfirmed`
+/// должно сохраниться до следующего запуска, а чужой маршрут — не удаляться.
+fn assert_legacy_warning_survives_partial_recovery(legacy_first: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let prior = prior_proxy();
+    let ops = FakeOps::new(ours_proxy());
+    let foreign = route("198.51.100.61/32");
+    ops.preinsert_route(&foreign);
+
+    let proxy_change = json!({
+        "kind": "system_proxy",
+        "previous": prior_proxy()
+    });
+    let legacy_change = json!({
+        "kind": "route_unconfirmed",
+        "route": foreign.clone()
+    });
+    let changes =
+        if legacy_first { vec![legacy_change, proxy_change] } else { vec![proxy_change, legacy_change] };
+    let journal = json!({
+        "version": 1,
+        "pid": 4242,
+        "created_unix": 0,
+        "changes": changes
+    });
+    fs::write(journal_path(dir.path()), serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+
+    ops.fail_next_proxy_write();
+    let (first, report_first) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    let report_first = report_first.expect("журнал с подтверждённым прокси и legacy-записью должен читаться");
+    assert!(!report_first.is_clean(), "частичный отказ должен попасть в отчёт: {report_first:?}");
+    assert!(
+        report_first.failed.iter().any(|item| item.contains("198.51.100.61/32")),
+        "в отчёте должно быть предупреждение о неподтверждённом маршруте: {report_first:?}"
+    );
+    assert!(
+        report_first.failed.len() >= 2,
+        "должны быть и отказ прокси, и предупреждение о legacy-записи: {report_first:?}"
+    );
+    assert_eq!(ops.current_proxy(), ours_proxy(), "неудачная запись прокси не меняет состояние");
+    assert!(ops.has_route(&foreign), "чужой маршрут должен остаться после частичного отказа");
+    assert!(
+        ops.delete_calls().is_empty(),
+        "неподтверждённый маршрут нельзя удалять при частичном отказе: {:?}",
+        ops.delete_calls()
+    );
+    assert!(journal_path(dir.path()).exists(), "незавершённое восстановление сохраняет журнал");
+    let intermediate: serde_json::Value =
+        serde_json::from_slice(&fs::read(journal_path(dir.path())).unwrap()).unwrap();
+    assert_no_confirmed_route_entry(&intermediate, "198.51.100.61/32");
+    first.keep_journal_for_recovery();
+
+    let (second, report_second) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    let report_second = report_second.expect("сохранённый журнал должен быть найден повторно");
+    assert!(
+        !report_second.is_clean(),
+        "предупреждение о legacy-записи должно сохраниться до завершения восстановления: {report_second:?}"
+    );
+    assert!(
+        report_second.failed.iter().any(|item| item.contains("198.51.100.61/32")),
+        "повторное восстановление должно снова предупредить о неподтверждённом маршруте: {report_second:?}"
+    );
+    assert_eq!(ops.current_proxy(), prior, "подтверждённое изменение должно восстановиться на повторе");
+    assert!(ops.has_route(&foreign), "чужой маршрут должен пережить повторное восстановление");
+    assert!(
+        ops.delete_calls().is_empty(),
+        "повторный откат не должен удалять неподтверждённый маршрут: {:?}",
+        ops.delete_calls()
+    );
+    second.keep_journal_for_recovery();
+    assert!(
+        !journal_path(dir.path()).exists(),
+        "после восстановления подтверждённых изменений журнал закрывается: {}",
+        fs::read_to_string(journal_path(dir.path())).unwrap_or_default()
+    );
+
+    let (third, report_third) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    assert!(
+        report_third.is_none(),
+        "после успешного восстановления журнал не должен находиться снова: {report_third:?}"
+    );
+    third.keep_journal_for_recovery();
+    assert!(ops.has_route(&foreign), "чужой маршрут должен остаться и после завершения восстановления");
+    assert!(
+        ops.delete_calls().is_empty(),
+        "завершённое восстановление не должно удалять неподтверждённый маршрут: {:?}",
+        ops.delete_calls()
+    );
+}
+
+#[test]
+fn legacy_unconfirmed_warning_survives_partial_recovery_when_proxy_precedes_legacy() {
+    assert_legacy_warning_survives_partial_recovery(false);
+}
+
+#[test]
+fn legacy_unconfirmed_warning_survives_partial_recovery_when_legacy_precedes_proxy() {
+    assert_legacy_warning_survives_partial_recovery(true);
 }
