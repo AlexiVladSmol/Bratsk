@@ -68,6 +68,9 @@ fn start_mock_socks5() -> (SocketAddr, Arc<AtomicBool>, thread::JoinHandle<SeenT
         loop {
             match listener.accept() {
                 Ok((mut c, _)) => {
+                    // Windows наследует неблокирующий режим слушателя принятым
+                    // сокетом; для read_exact с таймаутом нужен блокирующий.
+                    c.set_nonblocking(false).unwrap();
                     c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                     let mut h = [0u8; 2];
                     c.read_exact(&mut h).unwrap();
