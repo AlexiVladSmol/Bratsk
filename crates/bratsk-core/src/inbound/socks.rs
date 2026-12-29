@@ -9,7 +9,7 @@ use tracing::info;
 
 use super::{log_closed, CLIENT_HANDSHAKE_TIMEOUT};
 use crate::error::{Error, Result};
-use crate::relay::{relay_tunnel, Stats};
+use crate::relay::{relay_tunnel_with_stats, Stats};
 use crate::target::TargetAddr;
 use crate::upstream::Upstream;
 
@@ -27,8 +27,7 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
     };
     c.write_all(&reply(0x00)).await?;
     info!("{peer} → {target} [SOCKS5] через «{}»", up.profile().name);
-    let (u, d) = relay_tunnel(&mut c, &mut server).await?;
-    stats.add_bytes(u, d);
+    let (u, d) = relay_tunnel_with_stats(&mut c, &mut server, stats).await?;
     log_closed(peer, &target, u, d);
     Ok(())
 }
