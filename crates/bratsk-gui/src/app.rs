@@ -1321,6 +1321,56 @@ mod tests {
         (result, buffer.since(0))
     }
 
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    /// Нажимает кнопку `label` в верхней панели через синтетические события egui
+    /// без создания окна и без реального ввода.
+    pub(crate) fn click_top_bar_button(app: &mut BratskApp, ctx: &egui::Context, label: &str) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 720.0));
+        let run = |app: &mut BratskApp, events: Vec<egui::Event>| -> Option<egui::Pos2> {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let output = ctx.run_ui(input, |ui| app.top_bar(ui));
+            let center = find_text_center(&output.shapes, label);
+            output.drop_without_applying_deltas();
+            center
+        };
+        let center = run(app, Vec::new()).expect("кнопка верхней панели не найдена");
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run(app, vec![egui::Event::PointerMoved(center)]);
+        let _ = run(app, vec![pointer(true)]);
+        let _ = run(app, vec![pointer(false)]);
+    }
+
+    pub(crate) fn top_bar_settings() -> Settings {
+        let mut settings = test_settings();
+        settings.mode = Mode::LocalOnly;
+        settings
+    }
+
     fn make_app(engine: Arc<Engine>, shutdown: Arc<ShutdownController>, dir: &std::path::Path) -> BratskApp {
         BratskApp {
             engine,
@@ -1341,6 +1391,60 @@ mod tests {
             log_search: String::new(),
             notice: None,
         }
+    }
+
+    /// Синтетический клик по активной кнопке «Старт» действительно запускает
+    /// движок: это подтверждает, что тестовый ввод egui работает и следующий
+    /// тест не проходит из-за промаха мимо кнопки.
+    #[test]
+    fn start_button_click_starts_engine_when_not_closing() {
+        let rt = runtime();
+        let dir = TempDir::new("start-button-normal");
+        let ops = FakeOps::new(prior_proxy());
+        let engine = make_engine(&rt, dir.path(), ops);
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let mut app = make_app(engine.clone(), shutdown.clone(), dir.path());
+        app.settings = top_bar_settings();
+
+        let ctx = egui::Context::default();
+        click_top_bar_button(&mut app, &ctx, "Старт");
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+
+        let _ = shutdown.stop_and_wait();
+        assert_eq!(engine.status(), Status::Stopped);
+    }
+
+    /// P2 ревью B04: после запроса закрытия (в том числе из обработчика
+    /// сигнала) кнопка «Старт» не должна запускать движок и увеличивать
+    /// поколение, даже если окно ещё не успело закрыться. На исходной версии
+    /// клик запускает движок и тест падает.
+    #[test]
+    fn start_button_rejected_after_close_request() {
+        let rt = runtime();
+        let dir = TempDir::new("start-button-closing");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior);
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let mut app = make_app(engine.clone(), shutdown.clone(), dir.path());
+        app.settings = top_bar_settings();
+
+        shutdown.request_close();
+        assert!(shutdown.close_requested());
+
+        let ctx = egui::Context::default();
+        click_top_bar_button(&mut app, &ctx, "Старт");
+        let status_after_click = engine.status();
+        let writes_after_click = ops.writes();
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(engine.status(), Status::Stopped);
+        assert_eq!(
+            status_after_click,
+            Status::Stopped,
+            "после запроса закрытия запуск из GUI должен быть запрещён"
+        );
+        assert!(writes_after_click.is_empty(), "запрещённый запуск не должен менять системный прокси");
+        assert!(ops.writes().is_empty());
     }
 
     /// Закрытие окна из Running проходит через on_exit и единый контроллер:

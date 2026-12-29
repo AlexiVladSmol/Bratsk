@@ -238,6 +238,67 @@ mod tests {
         rt.spawn(watch_shutdown_signals(engine.clone(), shutdown.clone()))
     }
 
+    fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<bratsk_app::LogLine>) {
+        let buffer = LogBuffer::new(64);
+        let subscriber = tracing_subscriber::registry().with(buffer.layer());
+        let result = tracing::subscriber::with_default(subscriber, f);
+        (result, buffer.since(0))
+    }
+
+    /// P3 ревью B04: отказ регистрации обоих сигналов обрабатывается без
+    /// паники, зависания и busy loop, с отдельным сообщением по каждому
+    /// сигналу. Сигнальный драйвер уже остановленного runtime даёт обе
+    /// ошибки `signal()` без реальных сигналов процессу. На исходной версии
+    /// функция выходит после ошибки SIGINT и не пытается ставить SIGTERM,
+    /// поэтому тест падает на проверке сообщения SIGTERM.
+    #[test]
+    fn both_signal_registrations_failed_returns_without_hang_or_panic() {
+        let rt = runtime();
+        let dir = TempDir::new("signal-register-both-failed");
+        let ops = FakeOps::new(prior_proxy());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let shutdown = Arc::new(app::ShutdownController::new(engine.clone()));
+        let dead_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let handle = dead_rt.handle().clone();
+        dead_rt.shutdown_timeout(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
+
+        struct NoopWake;
+        impl std::task::Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = std::task::Waker::from(Arc::new(NoopWake));
+        let mut task_context = std::task::Context::from_waker(&waker);
+
+        let _entered = handle.enter();
+        let mut watcher = Box::pin(watch_shutdown_signals(engine.clone(), shutdown.clone()));
+        let started = Instant::now();
+        let (poll, logs) = capture_logs(|| std::future::Future::poll(watcher.as_mut(), &mut task_context));
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(poll, std::task::Poll::Ready(())),
+            "при отказе обоих обработчиков задача должна завершиться, а не ждать или крутиться"
+        );
+        assert!(elapsed < Duration::from_secs(1), "не должно быть busy loop: {elapsed:?}");
+        let failures: Vec<&str> = logs
+            .iter()
+            .filter(|l| l.level == tracing::Level::WARN || l.level == tracing::Level::ERROR)
+            .map(|l| l.message.as_str())
+            .collect();
+        assert!(
+            failures.iter().any(|m| m.contains("SIGINT")),
+            "должна быть зафиксирована ошибка SIGINT: {logs:?}"
+        );
+        assert!(
+            failures.iter().any(|m| m.contains("SIGTERM")),
+            "независимая регистрация должна обработать и отказ SIGTERM: {logs:?}"
+        );
+        assert!(!shutdown.close_requested());
+        assert_eq!(engine.status(), Status::Stopped);
+        assert!(ops.writes().is_empty());
+    }
+
     #[test]
     fn sigint_and_sigterm_each_restore_prior_proxy_once() {
         run_isolated_child("tests::child_sigint_stops_and_restores");
