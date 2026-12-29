@@ -204,7 +204,10 @@ fn drive_worker(
     let result_path = root.join("driver.result");
     let stdout_path = root.join("driver.stdout");
     let stderr_path = root.join("driver.stderr");
-    for path in [&fake.log, &fake.pidfile, self_pidfile, &result_path, &stdout_path, &stderr_path] {
+    let escape_pidfile = root.join("escape.pids");
+    for path in
+        [&fake.log, &fake.pidfile, self_pidfile, &escape_pidfile, &result_path, &stdout_path, &stderr_path]
+    {
         let _ = fs::remove_file(path);
     }
     let stdout = fs::File::create(&stdout_path).unwrap();
@@ -217,6 +220,7 @@ fn drive_worker(
         .env("BRATSK_FAKE_KILL_LOG", &fake.log)
         .env("BRATSK_FAKE_PIDFILE", &fake.pidfile)
         .env("BRATSK_FAKE_SELF_PIDFILE", self_pidfile)
+        .env("BRATSK_ESCAPE_PIDFILE", &escape_pidfile)
         .env("BRATSK_DRIVER_WORKER", inner_worker)
         .env("BRATSK_DRIVER_LIMIT_MS", inner_limit.as_millis().to_string())
         .env("BRATSK_DRIVER_RESULT", &result_path)
@@ -453,6 +457,85 @@ fn run_worker_nonzero_exit_cleans_descendant_without_hang() {
 }
 
 #[test]
+fn run_worker_success_unclosed_pipe_preserves_partial_output_and_cleans_descendant() {
+    let _guard = lock_tests();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = fake_kill_env(tmp.path());
+    let self_pidfile = tmp.path().join("worker.self.pid");
+    let before = thread_count();
+    let started = Instant::now();
+    let outcome = drive_worker(
+        tmp.path(),
+        "run_worker_unclosed_success_target",
+        Duration::from_secs(5),
+        &fake,
+        &self_pidfile,
+    );
+    let elapsed = started.elapsed();
+    let context = outcome.detail();
+    let pidfile_text = fake.pidfile.to_string_lossy().into_owned();
+    assert!(!outcome.timed_out, "run_worker завис на незакрытой трубе: {context}");
+    assert!(
+        outcome.status.as_ref().is_some_and(|status| status.success()),
+        "драйвер завершился неуспешно: {context}"
+    );
+    assert!(outcome.result.starts_with("ERR:"), "ожидалась ошибка незакрытого вывода: {context}");
+    assert!(outcome.result.contains("вывод не закрыт"), "нет диагностики незакрытого вывода: {context}");
+    assert!(outcome.result.contains("unclosed-success-stdout-marker"), "потерян частичный stdout: {context}");
+    assert!(outcome.result.contains("unclosed-success-stderr-marker"), "потерян частичный stderr: {context}");
+    assert!(outcome.recorded_count >= 2, "потомок не записан в pidfile: {context}");
+    assert!(outcome.log_text.is_empty(), "вызван внешний kill/sh: {}", outcome.log_text);
+    assert!(outcome.leftovers.is_empty(), "после run_worker остались живые процессы: {context}");
+    assert!(outcome.cleanup_errors.is_empty(), "ошибки уборки: {context}");
+    assert!(elapsed < OPERATION_LIMIT, "сценарий занял {elapsed:?}: {context}");
+    wait_clean(before, Some(&pidfile_text), "run_worker_unclosed_success").unwrap();
+}
+
+#[test]
+fn run_worker_timeout_unclosed_pipe_preserves_partial_output_and_cleans() {
+    let _guard = lock_tests();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = fake_kill_env(tmp.path());
+    let self_pidfile = tmp.path().join("worker.self.pid");
+    let escape_pidfile = tmp.path().join("escape.pids");
+    let before = thread_count();
+    let started = Instant::now();
+    let outcome = drive_worker(
+        tmp.path(),
+        "run_worker_unclosed_timeout_target",
+        Duration::from_secs(2),
+        &fake,
+        &self_pidfile,
+    );
+    let elapsed = started.elapsed();
+    let escaped = recorded_pids(&escape_pidfile.to_string_lossy());
+    let escape_cleanup = cleanup_recorded(&escape_pidfile);
+    let context = outcome.detail();
+    let pidfile_text = fake.pidfile.to_string_lossy().into_owned();
+    assert!(!outcome.timed_out, "run_worker завис на незакрытой трубе: {context}");
+    assert!(
+        outcome.status.as_ref().is_some_and(|status| status.success()),
+        "драйвер завершился неуспешно: {context}"
+    );
+    assert!(outcome.result.starts_with("ERR:"), "ожидалась ошибка таймаута: {context}");
+    assert!(outcome.result.contains("worker не завершился за"), "нет диагностики таймаута: {context}");
+    assert!(
+        outcome.result.contains("вывод не закрыт за отведённое время"),
+        "нет диагностики незакрытой трубы: {context}"
+    );
+    assert!(outcome.result.contains("unclosed-timeout-stdout-marker"), "потерян частичный stdout: {context}");
+    assert!(outcome.result.contains("unclosed-timeout-stderr-marker"), "потерян частичный stderr: {context}");
+    assert!(escaped.len() >= 2, "незаписанный потомок не оставил PID: {context}");
+    assert!(escape_cleanup.is_ok(), "ошибка очистки незаписанного потомка: {escape_cleanup:?}");
+    wait_pids_dead(&escaped, "незаписанный потомок").unwrap();
+    assert!(outcome.log_text.is_empty(), "вызван внешний kill/sh: {}", outcome.log_text);
+    assert!(outcome.leftovers.is_empty(), "после run_worker остались живые записанные процессы: {context}");
+    assert!(outcome.cleanup_errors.is_empty(), "ошибки уборки: {context}");
+    assert!(elapsed < OPERATION_LIMIT, "сценарий занял {elapsed:?}: {context}");
+    wait_clean(before, Some(&pidfile_text), "run_worker_unclosed_timeout").unwrap();
+}
+
+#[test]
 #[ignore = "worker"]
 fn run_worker_driver() {
     let worker = std::env::var("BRATSK_DRIVER_WORKER").unwrap();
@@ -483,8 +566,8 @@ fn record_self_pid() {
 // Потомок намеренно удерживает унаследованные stdout/stderr и не ожидается здесь:
 // его должны завершить run_worker и очистка теста.
 #[allow(clippy::zombie_processes)]
-fn spawn_holding_descendant() {
-    let pidfile = std::env::var("BRATSK_FAKE_PIDFILE").expect("BRATSK_FAKE_PIDFILE");
+fn spawn_holding_descendant_to(pidfile_var: &str) {
+    let pidfile = std::env::var(pidfile_var).unwrap_or_else(|_| panic!("{pidfile_var}"));
     let _child = Command::new("/bin/sh")
         .args(["-c", "sleep 30 & echo \"$$ $!\" > \"$1\"; wait", "sh", &pidfile])
         .stdin(Stdio::null())
@@ -496,6 +579,10 @@ fn spawn_holding_descendant() {
         assert!(Instant::now() < deadline, "потомок не записал PID в {pidfile}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn spawn_holding_descendant() {
+    spawn_holding_descendant_to("BRATSK_FAKE_PIDFILE");
 }
 
 #[test]
@@ -520,6 +607,31 @@ fn run_worker_nonzero_target() {
     eprintln!("nonzero-stderr-marker");
     std::io::stdout().flush().unwrap();
     std::process::exit(7);
+}
+
+#[test]
+#[ignore = "worker"]
+fn run_worker_unclosed_success_target() {
+    record_self_pid();
+    spawn_holding_descendant();
+    println!("unclosed-success-stdout-marker");
+    eprintln!("unclosed-success-stderr-marker");
+    std::io::stdout().flush().unwrap();
+    std::io::stderr().flush().unwrap();
+}
+
+#[test]
+#[ignore = "worker"]
+fn run_worker_unclosed_timeout_target() {
+    record_self_pid();
+    spawn_holding_descendant_to("BRATSK_ESCAPE_PIDFILE");
+    println!("unclosed-timeout-stdout-marker");
+    eprintln!("unclosed-timeout-stderr-marker");
+    std::io::stdout().flush().unwrap();
+    std::io::stderr().flush().unwrap();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 #[test]

@@ -10,6 +10,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,7 @@ struct ProcStat {
     state: char,
     ppid: u32,
     pgrp: u32,
+    session: u32,
     starttime: u64,
 }
 
@@ -50,13 +52,41 @@ fn proc_stat(pid: u32) -> Option<ProcStat> {
     let state = fields.first()?.chars().next()?;
     let ppid = fields.get(1)?.parse().ok()?;
     let pgrp = fields.get(2)?.parse().ok()?;
-    // После comm: state(3), ppid(4), pgrp(5), ..., starttime(22).
+    let session = fields.get(3)?.parse().ok()?;
+    // После comm: state(3), ppid(4), pgrp(5), session(6), ..., starttime(22).
     let starttime = fields.get(19)?.parse().ok()?;
-    Some(ProcStat { state, ppid, pgrp, starttime })
+    Some(ProcStat { state, ppid, pgrp, session, starttime })
 }
 
 pub fn process_alive(pid: u32) -> bool {
     proc_stat(pid).is_some_and(|stat| stat.state != 'Z' && stat.state != 'X')
+}
+
+pub fn session_of(pid: u32) -> Option<u32> {
+    proc_stat(pid).map(|stat| stat.session)
+}
+
+/// Возвращает живые (не зомби) PID указанной сессии.
+pub fn session_pids(sid: u32) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if let Some(stat) = proc_stat(pid) {
+            if stat.session == sid && stat.state != 'Z' && stat.state != 'X' {
+                pids.push(pid);
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids
 }
 
 pub fn direct_children() -> Vec<u32> {
@@ -340,11 +370,15 @@ pub fn kill_group(pid: u32) -> Result<(), String> {
 
 type StreamResult = io::Result<Vec<u8>>;
 
+struct StreamReader {
+    rx: Receiver<StreamResult>,
+    handle: Option<JoinHandle<()>>,
+    partial: Arc<Mutex<Vec<u8>>>,
+}
+
 struct OutputReaders {
-    stdout_rx: Receiver<StreamResult>,
-    stderr_rx: Receiver<StreamResult>,
-    stdout_handle: Option<JoinHandle<()>>,
-    stderr_handle: Option<JoinHandle<()>>,
+    stdout: StreamReader,
+    stderr: StreamReader,
 }
 
 struct CollectedOutput {
@@ -353,61 +387,70 @@ struct CollectedOutput {
     errors: Vec<String>,
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
-    mut pipe: R,
-    name: &str,
-) -> io::Result<(Receiver<StreamResult>, JoinHandle<()>)> {
-    let (tx, rx) = mpsc::channel();
-    let handle = thread::Builder::new().name(name.to_owned()).spawn(move || {
-        let mut data = Vec::new();
-        let result = pipe.read_to_end(&mut data).map(|_| data);
-        let _ = tx.send(result);
-    })?;
-    Ok((rx, handle))
+fn partial_snapshot(partial: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
+    partial.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
 }
 
-fn collect_one(
-    rx: &Receiver<StreamResult>,
-    handle: &mut Option<JoinHandle<()>>,
-    deadline: Instant,
-    label: &str,
-) -> (Vec<u8>, Option<String>) {
+fn spawn_reader<R: Read + Send + 'static>(mut pipe: R, name: &str) -> io::Result<StreamReader> {
+    let (tx, rx) = mpsc::channel();
+    let partial = Arc::new(Mutex::new(Vec::new()));
+    let thread_partial = Arc::clone(&partial);
+    let handle = thread::Builder::new().name(name.to_owned()).spawn(move || {
+        let mut chunk = [0u8; 8192];
+        let result = loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => {
+                    break Ok(thread_partial.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone());
+                }
+                Ok(read) => thread_partial
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => break Err(error),
+            }
+        };
+        let _ = tx.send(result);
+    })?;
+    Ok(StreamReader { rx, handle: Some(handle), partial })
+}
+
+fn collect_one(reader: &mut StreamReader, deadline: Instant, label: &str) -> (Vec<u8>, Option<String>) {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(remaining) {
+    match reader.rx.recv_timeout(remaining) {
         Ok(Ok(data)) => {
-            let join_error = handle
+            let join_error = reader
+                .handle
                 .take()
                 .and_then(|handle| handle.join().err())
                 .map(|_| format!("{label}: поток чтения завершился паникой"));
             (data, join_error)
         }
         Ok(Err(error)) => {
-            if let Some(handle) = handle.take() {
+            if let Some(handle) = reader.handle.take() {
                 let _ = handle.join();
             }
-            (Vec::new(), Some(format!("{label}: ошибка чтения: {error}")))
+            (partial_snapshot(&reader.partial), Some(format!("{label}: ошибка чтения: {error}")))
         }
         Err(RecvTimeoutError::Timeout) => {
-            (Vec::new(), Some(format!("{label}: вывод не закрыт за отведённое время")))
+            (partial_snapshot(&reader.partial), Some(format!("{label}: вывод не закрыт за отведённое время")))
         }
         Err(RecvTimeoutError::Disconnected) => {
-            let panicked = handle.take().is_some_and(|handle| handle.join().is_err());
+            let panicked = reader.handle.take().is_some_and(|handle| handle.join().is_err());
             let message = if panicked {
                 format!("{label}: поток чтения завершился паникой")
             } else {
                 format!("{label}: поток чтения завершился без данных")
             };
-            (Vec::new(), Some(message))
+            (partial_snapshot(&reader.partial), Some(message))
         }
     }
 }
 
 impl OutputReaders {
     fn collect(&mut self, deadline: Instant) -> CollectedOutput {
-        let (stdout, stdout_error) =
-            collect_one(&self.stdout_rx, &mut self.stdout_handle, deadline, "stdout");
-        let (stderr, stderr_error) =
-            collect_one(&self.stderr_rx, &mut self.stderr_handle, deadline, "stderr");
+        let (stdout, stdout_error) = collect_one(&mut self.stdout, deadline, "stdout");
+        let (stderr, stderr_error) = collect_one(&mut self.stderr, deadline, "stderr");
         let mut errors = Vec::new();
         if let Some(error) = stdout_error {
             errors.push(error);
@@ -494,7 +537,7 @@ pub fn run_worker(worker: &str, envs: &[(&str, &str)], limit: Duration) -> Resul
             return Err(message);
         }
     };
-    let (stdout_rx, stdout_handle) = match spawn_reader(stdout_pipe, "bratsk-worker-stdout") {
+    let stdout_reader = match spawn_reader(stdout_pipe, "bratsk-worker-stdout") {
         Ok(reader) => reader,
         Err(error) => {
             let cleanup = terminate_worker(pid, &mut child, pidfile, &snapshot);
@@ -503,7 +546,7 @@ pub fn run_worker(worker: &str, envs: &[(&str, &str)], limit: Duration) -> Resul
             return Err(message);
         }
     };
-    let (stderr_rx, stderr_handle) = match spawn_reader(stderr_pipe, "bratsk-worker-stderr") {
+    let stderr_reader = match spawn_reader(stderr_pipe, "bratsk-worker-stderr") {
         Ok(reader) => reader,
         Err(error) => {
             let cleanup = terminate_worker(pid, &mut child, pidfile, &snapshot);
@@ -512,12 +555,7 @@ pub fn run_worker(worker: &str, envs: &[(&str, &str)], limit: Duration) -> Resul
             return Err(message);
         }
     };
-    let mut readers = OutputReaders {
-        stdout_rx,
-        stderr_rx,
-        stdout_handle: Some(stdout_handle),
-        stderr_handle: Some(stderr_handle),
-    };
+    let mut readers = OutputReaders { stdout: stdout_reader, stderr: stderr_reader };
     let mut recorded_snapshot = Snapshot::new();
     let deadline = Instant::now() + limit;
     let status = loop {
