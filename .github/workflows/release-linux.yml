@@ -90,6 +90,9 @@ jobs:
           }
           monitor_pid=""
           tail_pid=""
+          test_pid=""
+          sid=""
+          finished=0
           stop_process() {
             local pid="${1:-}"
             [[ -n "$pid" ]] || return 0
@@ -108,10 +111,130 @@ jobs:
             stop_process "$pid"
             stop_tail
           }
+          process_alive() {
+            local pid="${1:-}"
+            [[ -n "$pid" ]] || return 1
+            local state
+            state=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+            [[ -n "$state" && "$state" != Z* && "$state" != X* ]]
+          }
+          own_sid() {
+            ps -o sid= -p "$$" 2>/dev/null | tr -d '[:space:]'
+          }
+          read_sid() {
+            local value=""
+            if [[ -s "$sidfile" ]]; then
+              value=$(cat "$sidfile" 2>/dev/null || true)
+            fi
+            if [[ "$value" =~ ^[1-9][0-9]*$ ]] && (( value > 1 )); then
+              printf '%s\n' "$value"
+            fi
+          }
+          session_pids() {
+            local target_sid="${1:-}"
+            [[ -n "$target_sid" ]] || return 0
+            ps -eo pid=,sid=,stat= | awk -v s="$target_sid" '$2 == s && $3 !~ /^[ZX]/ { print $1 }'
+          }
+          stop_session() {
+            local target_sid="${1:-}"
+            [[ -n "$target_sid" ]] || return 0
+            [[ "$target_sid" =~ ^[1-9][0-9]*$ ]] || return 0
+            (( target_sid > 1 )) || return 0
+            local self_sid
+            self_sid=$(own_sid)
+            if [[ -z "$self_sid" || "$target_sid" == "$self_sid" ]]; then
+              return 0
+            fi
+            local -a pids=()
+            mapfile -t pids < <(session_pids "$target_sid")
+            (( ${#pids[@]} > 0 )) || return 0
+            kill -TERM "${pids[@]}" 2>/dev/null || true
+            local deadline=$((SECONDS + 2))
+            while (( ${#pids[@]} > 0 )) && (( SECONDS < deadline )); do
+              sleep 0.1
+              mapfile -t pids < <(session_pids "$target_sid")
+            done
+            if (( ${#pids[@]} > 0 )); then
+              kill -KILL "${pids[@]}" 2>/dev/null || true
+              local kill_deadline=$((SECONDS + 1))
+              while (( ${#pids[@]} > 0 )) && (( SECONDS < kill_deadline )); do
+                sleep 0.1
+                mapfile -t pids < <(session_pids "$target_sid")
+              done
+              if (( ${#pids[@]} > 0 )); then
+                kill -KILL "${pids[@]}" 2>/dev/null || true
+              fi
+            fi
+          }
+          descendant_pids() {
+            local root="${1:-}"
+            [[ -n "$root" ]] || return 0
+            local -a queue=("$root")
+            local current
+            while (( ${#queue[@]} > 0 )); do
+              current="${queue[0]}"
+              queue=("${queue[@]:1}")
+              local -a children=()
+              mapfile -t children < <(ps -eo pid=,ppid= | awk -v p="$current" '$2 == p { print $1 }')
+              if (( ${#children[@]} > 0 )); then
+                printf '%s\n' "${children[@]}"
+                queue+=("${children[@]}")
+              fi
+            done
+          }
+          stop_test() {
+            local pid="${test_pid:-}"
+            test_pid=""
+            local target_sid="${sid:-}"
+            if [[ -z "$target_sid" ]] || [[ ! "$target_sid" =~ ^[1-9][0-9]*$ ]]; then
+              target_sid=$(read_sid)
+            fi
+            if [[ -n "$target_sid" ]]; then
+              stop_session "$target_sid"
+            fi
+            [[ -n "$pid" ]] || return 0
+            local -a descendants=()
+            mapfile -t descendants < <(descendant_pids "$pid")
+            if (( ${#descendants[@]} > 0 )); then
+              kill -TERM "${descendants[@]}" 2>/dev/null || true
+            fi
+            kill -TERM "$pid" 2>/dev/null || true
+            local deadline=$((SECONDS + 2))
+            while process_alive "$pid" && (( SECONDS < deadline )); do
+              if [[ -z "$target_sid" ]]; then
+                target_sid=$(read_sid)
+                if [[ -n "$target_sid" ]]; then
+                  stop_session "$target_sid"
+                fi
+              fi
+              sleep 0.1
+            done
+            if (( ${#descendants[@]} > 0 )); then
+              kill -KILL "${descendants[@]}" 2>/dev/null || true
+            fi
+            if process_alive "$pid"; then
+              kill -KILL "$pid" 2>/dev/null || true
+            fi
+            if [[ -z "$target_sid" ]]; then
+              target_sid=$(read_sid)
+            fi
+            wait "$pid" 2>/dev/null || true
+            if [[ -z "$target_sid" ]]; then
+              target_sid=$(read_sid)
+            fi
+            if [[ -n "$target_sid" ]]; then
+              stop_session "$target_sid"
+            fi
+          }
           on_exit() {
             local status=$?
-            trap - EXIT INT TERM
+            set +e
+            trap - EXIT
+            trap '' INT TERM
             cleanup_processes
+            if (( finished == 0 )); then
+              stop_test
+            fi
             exit "$status"
           }
           trap on_exit EXIT
@@ -136,14 +259,12 @@ jobs:
           test_pid=$!
           wait "$test_pid"
           rc=$?
+          test_pid=""
           set -e
           sleep 0.5
           stop_tail
 
-          sid=""
-          if [[ -s "$sidfile" ]]; then
-            sid=$(cat "$sidfile")
-          fi
+          sid=$(read_sid)
           leftover_pids() {
             if [[ -n "$sid" ]]; then
               ps -eo pid=,sid=,stat= | awk -v s="$sid" '$2 == s && $3 !~ /^Z/ { print $1 }'
@@ -169,6 +290,7 @@ jobs:
               rc=1
             fi
           fi
+          finished=1
 
           snapshot
           echo "=== workspace tests finished: $(date -u +%FT%TZ), exit code: $rc ===" | tee -a "$reslog"
