@@ -310,9 +310,10 @@ pub mod private_fs {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 ensure_dir(parent)?;
             }
-            let file = open_secure(path, false, true, true, true)?;
+            let file = open_secure(path, false, true, true, false)?;
             validate_open_file(&file, path)?;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            file.set_len(0)?;
             Ok(file)
         }
         #[cfg(not(unix))]
@@ -374,7 +375,7 @@ pub mod private_fs {
         {
             use std::os::unix::fs::PermissionsExt;
             validate_file(path)?;
-            let file = match open_secure(path, false, true, false, false) {
+            let file = match open_secure(path, true, false, false, false) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(e) => return Err(e),
