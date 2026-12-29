@@ -34,12 +34,15 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
 }
 
 async fn read_request(c: &mut TcpStream) -> Result<TargetAddr> {
-    let mut h = [0u8; 2];
-    c.read_exact(&mut h).await?;
-    if h[0] != 0x05 {
-        return Err(Error::Protocol(format!("SOCKS5: неверная версия приветствия {:#04x}", h[0])));
+    let mut version = [0u8; 1];
+    c.read_exact(&mut version).await?;
+    if version[0] != 0x05 {
+        drain_incoming(c).await;
+        return Err(Error::Protocol(format!("SOCKS5: неверная версия приветствия {:#04x}", version[0])));
     }
-    let mut methods = vec![0u8; h[1] as usize];
+    let mut n_methods = [0u8; 1];
+    c.read_exact(&mut n_methods).await?;
+    let mut methods = vec![0u8; n_methods[0] as usize];
     c.read_exact(&mut methods).await?;
     if !methods.contains(&0x00) {
         c.write_all(&[0x05, 0xFF]).await?;
@@ -114,6 +117,12 @@ async fn reject_request(c: &mut TcpStream, code: u8) {
     if c.write_all(&reply(code)).await.is_err() {
         return;
     }
+    drain_incoming(c).await;
+}
+
+/// Ограниченно дочитывает уже присланные клиентом байты перед закрытием,
+/// чтобы непрочитанные данные не превратили закрытие в RST.
+async fn drain_incoming(c: &mut TcpStream) {
     let mut buf = [0u8; 512];
     let mut drained = 0usize;
     while drained < 4096 {
