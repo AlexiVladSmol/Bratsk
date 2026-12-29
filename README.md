@@ -64,6 +64,8 @@ rustup target add x86_64-pc-windows-gnu && apt install gcc-mingw-w64-x86-64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
+Нужен Rust 1.89 или новее.
+
 ## Использование (окно)
 
 Запустите `bratsk.exe`:
@@ -107,8 +109,16 @@ HTTP-прокси, и SOCKS5. Подробности уровня логиров
 
 ```
 cargo test                     # модульные и интеграционные (эмуляторы прокси, TLS, журнал)
-sudo scripts/e2e-linux.sh      # настоящие Squid, Dante, stunnel (Ubuntu/Debian)
+
+# e2e с готовым бинарником, без сборки под root:
+cargo build --locked -p bratsk-cli
+sudo env "BRATSK_BIN=$PWD/target/debug/bratsk-cli" scripts/e2e-linux.sh
+
+# или одной командой: скрипт соберёт от текущего пользователя через SUDO_USER
+sudo scripts/e2e-linux.sh
 ```
+
+Сквозной тест использует настоящие Squid, Dante и stunnel (Ubuntu/Debian).
 
 CI (GitHub Actions) на каждый push: тесты и clippy на Linux и **Windows**
 (в т.ч. реальные маршруты и системный прокси), сквозной тест со Squid/Dante,

@@ -24,7 +24,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 export BRATSK_SECRET_TEST_KEY="Bratsk/тест-$(basename "$WORK")"
 # Каждый этап — новый D-Bus, новый процесс приложения и новый процесс keyring.
 # Одинаковый XDG_DATA_HOME позволяет проверить сохранение на диске после перезапуска.
-for phase in write replace delete locked after-lock no-default; do
+for phase in write replace delete locked after-lock repeat no-default; do
   printf "Secret Service phase: %s\n" "$phase"
   export BRATSK_SECRET_TEST_PHASE="$phase"
   dbus-run-session -- bash -c '
