@@ -1594,3 +1594,107 @@ async fn short_non_split_transfer_does_not_subtract_header_length() {
     })
     .await;
 }
+
+/// Осознанно фиксирует текущее поведение до отдельного решения: при TLS до
+/// прокси разделение внутреннего ClientHello сохраняется, данные и счётчики
+/// остаются точными. Задача #19 меняет только память и это поведение не трогает.
+#[tokio::test(flavor = "current_thread")]
+async fn protected_proxy_keeps_current_nested_tls_split_and_counts() {
+    bounded(async {
+        const AFTER: &[u8] = b"after-nested-hello";
+        const DOWN: &[u8] = b"nested-tls-down";
+        let hello = tls_client_hello();
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), cert.cert.pem()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = proxy_listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(tcp).await {
+                        handle_http_proxy(tls, HttpProxyOpts::default()).await;
+                    }
+                });
+            }
+        });
+
+        for inbound in Inbound::all() {
+            let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin_listener.local_addr().unwrap();
+            let origin_hello = hello.clone();
+            let origin_task = tokio::spawn(async move {
+                let (mut s, _) = origin_listener.accept().await.unwrap();
+                let (h1, b1) = read_tls_record(&mut s).await;
+                let (h2, b2) = read_tls_record(&mut s).await;
+                assert_eq!(h1[0], 0x16, "первая вложенная запись не TLS");
+                assert_eq!(h2[0], 0x16, "вторая вложенная запись не TLS");
+                assert_eq!(
+                    [b1.as_slice(), b2.as_slice()].concat(),
+                    origin_hello[5..],
+                    "разделённый внутренний ClientHello искажён"
+                );
+                let mut tail = vec![0u8; AFTER.len()];
+                tokio::time::timeout(STEP, s.read_exact(&mut tail))
+                    .await
+                    .expect("чтение данных после вложенного ClientHello")
+                    .unwrap();
+                assert_eq!(tail, AFTER);
+                s.write_all(DOWN).await.unwrap();
+                s.shutdown().await.unwrap();
+                let mut drain = Vec::new();
+                let _ = s.read_to_end(&mut drain).await;
+            });
+
+            let profile = ProxyProfile {
+                name: "protected-proxy-test".into(),
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: proxy_addr.port(),
+                username: None,
+                password: None,
+                tls: true,
+                tls_server_name: Some("localhost".into()),
+                tls_ca_file: Some(PathBuf::from(ca_file.path())),
+            };
+            let mut h = start_local_profile(profile).await;
+            let mut c = open_tunnel(h.local, origin_addr, inbound).await;
+            let mut packet = hello.clone();
+            packet.extend_from_slice(AFTER);
+            c.write_all(&packet).await.unwrap();
+            let mut down = Vec::new();
+            tokio::time::timeout(STEP, c.read_to_end(&mut down))
+                .await
+                .expect("чтение ответа через защищённый прокси")
+                .unwrap();
+            assert_eq!(down, DOWN, "{inbound:?}");
+            c.shutdown().await.unwrap();
+            tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+            wait_active(&h.stats, 0).await;
+
+            let expected_up = hello.len() + AFTER.len();
+            assert_exact_counts(h.stats.snapshot(), expected_up, DOWN.len(), 0);
+            drop(c);
+            h.stop().await;
+        }
+
+        proxy_task.abort();
+        drop(ca_file);
+    })
+    .await;
+}
