@@ -5,7 +5,7 @@
 //! используются. Переменные окружения задаются только дочерним worker-процессам,
 //! поэтому тесты не влияют друг на друга при параллельном запуске.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use std::fs;
 use std::io;
@@ -61,10 +61,6 @@ fn assert_worker_ok(out: Output, label: &str) {
 
 fn worker_root() -> PathBuf {
     PathBuf::from(std::env::var_os("BRATSK_TEST_ROOT").expect("BRATSK_TEST_ROOT"))
-}
-
-fn current_uid() -> u32 {
-    fs::metadata("/proc/self").expect("/proc/self").uid()
 }
 
 fn mode_of(path: &Path) -> u32 {
@@ -207,6 +203,50 @@ fn missing_home_does_not_use_shared_or_current_directory() {
 }
 
 #[test]
+fn parent_dir_xdg_state_dir_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let unsafe_xdg = root.path().join("xdg/../escaped-state");
+    let envs = [("XDG_STATE_HOME", unsafe_xdg.to_str().unwrap()), ("HOME", home.to_str().unwrap())];
+    let out = run_worker("worker_state_dir_parent_xdg", root.path(), &envs, None, None);
+    assert_worker_ok(out, "XDG_STATE_HOME с переходом ..");
+}
+
+#[test]
+fn parent_dir_home_is_not_used_for_state_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared");
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let unsafe_home = root.path().join("home/../escaped-home");
+    let envs = [("HOME", unsafe_home.to_str().unwrap()), ("TMPDIR", shared.to_str().unwrap())];
+    let out = run_worker("worker_state_dir_no_home", root.path(), &envs, Some(&cwd), None);
+    assert_worker_ok(out, "HOME с переходом ..");
+}
+
+#[test]
+fn occupied_fallback_state_path_is_refused_without_touching_decoy() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared");
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let envs = [("TMPDIR", shared.to_str().unwrap())];
+    let out = run_worker("worker_state_dir_occupied_fallback_symlink", root.path(), &envs, Some(&cwd), None);
+    assert_worker_ok(out, "занятый резервный путь состояния");
+}
+
+#[test]
+fn relative_xdg_runtime_dir_is_not_used_for_state_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared");
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let envs = [("TMPDIR", shared.to_str().unwrap()), ("XDG_RUNTIME_DIR", "relative/runtime")];
+    let out = run_worker("worker_state_dir_no_home", root.path(), &envs, Some(&cwd), None);
+    assert_worker_ok(out, "относительный XDG_RUNTIME_DIR");
+}
+
+#[test]
 fn home_location_previous_journal_recovers() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -299,6 +339,50 @@ fn worker_state_dir_empty_xdg() {
 
 #[test]
 #[ignore = "worker"]
+fn worker_state_dir_parent_xdg() {
+    let root = worker_root();
+    let home = root.join("home");
+    assert_eq!(
+        bratsk_platform::default_state_dir(),
+        home.join(".local/state/bratsk"),
+        "XDG_STATE_HOME с компонентом .. должен отбрасываться"
+    );
+    assert!(!root.join("escaped-state").exists());
+    assert!(!home.join(".local/state/bratsk").exists(), "путь не должен создаваться при вычислении");
+}
+
+#[test]
+#[ignore = "worker"]
+fn worker_state_dir_occupied_fallback_symlink() {
+    let root = worker_root();
+    let shared = root.join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    let decoy = root.join("decoy");
+    fs::create_dir_all(&decoy).unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = decoy.join("foreign.txt");
+    fs::write(&sentinel, b"keep").unwrap();
+    let sentinel_mode = mode_of(&sentinel);
+    let path = bratsk_platform::default_state_dir();
+    if !path.starts_with(&root) {
+        // Резервный путь вне изолированного каталога не трогаем.
+        assert!(path.is_absolute(), "ожидали абсолютный путь, получили {}", path.display());
+        return;
+    }
+    std::os::unix::fs::symlink(&decoy, &path).unwrap();
+    let ops = FakeOps::new(installed_proxy());
+    let res = SystemChanges::begin(&path, ops.clone());
+    assert!(res.is_err(), "занятый резервный путь {} должен приводить к отказу", path.display());
+    assert!(ops.writes().is_empty(), "отказ до изменения системной конфигурации");
+    assert!(fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+    assert_eq!(mode_of(&sentinel), sentinel_mode);
+    assert_eq!(mode_of(&decoy), 0o700, "права цели ссылки не должны меняться");
+}
+
+#[test]
+#[ignore = "worker"]
 fn worker_state_dir_no_home() {
     let root = worker_root();
     let shared = root.join("shared");
@@ -381,7 +465,7 @@ fn worker_state_dir_occupied_shared() {
         if let Ok((session, recovered)) = SystemChanges::begin(&path, ops.clone()) {
             assert!(recovered.is_none(), "не должен читать чужой журнал");
             assert_eq!(mode_of(&path), 0o700, "новый безопасный каталог должен быть 0700");
-            assert_eq!(uid_of(&path), current_uid());
+            assert_eq!(uid_of(&path), uid_of(&root));
             drop(session);
         }
     }
@@ -484,7 +568,7 @@ fn worker_journal_private_permissions() {
     fs::create_dir_all(&base).unwrap();
     fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
     let dir = base.join("bratsk");
-    let me = current_uid();
+    let me = uid_of(&root);
     let ops = FakeOps::new(prior_proxy());
 
     let (mut session, report) = SystemChanges::begin(&dir, ops.clone()).expect("begin");

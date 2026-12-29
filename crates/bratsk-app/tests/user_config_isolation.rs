@@ -5,7 +5,7 @@
 //! сеть и sudo не используются. Переменные окружения задаются только дочерним
 //! worker-процессам, поэтому параллельные тесты не влияют друг на друга.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
 
@@ -66,10 +66,6 @@ fn worker_root() -> PathBuf {
     PathBuf::from(std::env::var_os("BRATSK_TEST_ROOT").expect("BRATSK_TEST_ROOT"))
 }
 
-fn current_uid() -> u32 {
-    fs::metadata("/proc/self").expect("/proc/self").uid()
-}
-
 fn mode_of(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap_or_else(|e| panic!("нет {}: {e}", path.display())).permissions().mode()
         & 0o777
@@ -119,7 +115,7 @@ impl RecordingFs {
     }
 
     fn assert_private(&self, dir: &Path) {
-        let me = current_uid();
+        let me = uid_of(dir);
         let events = self.events.lock().unwrap();
         assert!(!events.is_empty(), "не было операций записи через SettingsFs");
         for ev in events.iter() {
@@ -244,6 +240,50 @@ fn empty_xdg_config_dir_is_ignored() {
 }
 
 #[test]
+fn parent_dir_xdg_config_dir_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let unsafe_xdg = root.path().join("xdg/../escaped-config");
+    let envs = [("XDG_CONFIG_HOME", unsafe_xdg.to_str().unwrap()), ("HOME", home.to_str().unwrap())];
+    let out = run_worker("worker_config_dir_parent_xdg", root.path(), &envs, None, None);
+    assert_worker_ok(out, "XDG_CONFIG_HOME с переходом ..");
+}
+
+#[test]
+fn parent_dir_home_is_not_used_for_config_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared");
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let unsafe_home = root.path().join("home/../escaped-home");
+    let envs = [("HOME", unsafe_home.to_str().unwrap()), ("TMPDIR", shared.to_str().unwrap())];
+    let out = run_worker("worker_config_dir_no_home", root.path(), &envs, Some(&cwd), None);
+    assert_worker_ok(out, "HOME с переходом ..");
+}
+
+#[test]
+fn occupied_fallback_config_path_is_refused_without_touching_decoy() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared");
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let envs = [("TMPDIR", shared.to_str().unwrap())];
+    let out = run_worker("worker_config_dir_occupied_fallback_symlink", root.path(), &envs, Some(&cwd), None);
+    assert_worker_ok(out, "занятый резервный путь настроек");
+}
+
+#[test]
+fn relative_xdg_runtime_dir_is_not_used_for_config_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared");
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let envs = [("TMPDIR", shared.to_str().unwrap()), ("XDG_RUNTIME_DIR", "relative/runtime")];
+    let out = run_worker("worker_config_dir_no_home", root.path(), &envs, Some(&cwd), None);
+    assert_worker_ok(out, "относительный XDG_RUNTIME_DIR");
+}
+
+#[test]
 fn missing_home_does_not_use_shared_or_current_directory() {
     let root = tempfile::tempdir().unwrap();
     let shared = root.path().join("shared");
@@ -356,6 +396,48 @@ fn worker_config_dir_empty_xdg() {
 
 #[test]
 #[ignore = "worker"]
+fn worker_config_dir_parent_xdg() {
+    let root = worker_root();
+    let expected = root.join("home/.config/bratsk");
+    assert_eq!(bratsk_app::config_dir(), expected, "XDG_CONFIG_HOME с компонентом .. должен отбрасываться");
+    assert_eq!(Settings::default_path(), expected.join("settings.toml"));
+    assert!(!root.join("escaped-config").exists());
+    assert!(!expected.exists(), "путь не должен создаваться при вычислении");
+}
+
+#[test]
+#[ignore = "worker"]
+fn worker_config_dir_occupied_fallback_symlink() {
+    let root = worker_root();
+    let shared = root.join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    let decoy = root.join("decoy");
+    fs::create_dir_all(&decoy).unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = decoy.join("foreign.txt");
+    fs::write(&sentinel, b"keep").unwrap();
+    let sentinel_mode = mode_of(&sentinel);
+    let dir = bratsk_app::config_dir();
+    if !dir.starts_with(&root) {
+        // Резервный путь вне изолированного каталога не трогаем.
+        assert!(dir.is_absolute(), "ожидали абсолютный путь, получили {}", dir.display());
+        return;
+    }
+    std::os::unix::fs::symlink(&decoy, &dir).unwrap();
+    let path = dir.join("settings.toml");
+    let store = MemoryStore::default();
+    let res = Settings::default().save(&path, &store, &[]);
+    assert!(res.is_err(), "занятый резервный путь {} должен приводить к отказу", dir.display());
+    assert!(fs::symlink_metadata(&dir).unwrap().file_type().is_symlink());
+    assert!(!decoy.join("settings.toml").exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+    assert_eq!(mode_of(&sentinel), sentinel_mode);
+    assert_eq!(mode_of(&decoy), 0o700, "права цели ссылки не должны меняться");
+}
+
+#[test]
+#[ignore = "worker"]
 fn worker_config_dir_no_home() {
     let root = worker_root();
     let shared = root.join("shared");
@@ -433,7 +515,7 @@ fn worker_config_dir_occupied_shared() {
         assert!(!dir.starts_with(&occupied));
         if res.is_ok() {
             assert_eq!(mode_of(&dir), 0o700, "новый безопасный каталог должен быть 0700");
-            assert_eq!(uid_of(&dir), current_uid());
+            assert_eq!(uid_of(&dir), uid_of(&root));
         }
     }
     assert_eq!(mode_of(&occupied), 0o777, "нельзя менять права чужого каталога");
@@ -516,7 +598,7 @@ fn worker_settings_private_permissions() {
     settings.save_with(&path, &store, &[], &recording).unwrap();
     recording.assert_private(&expected_dir);
 
-    let me = current_uid();
+    let me = uid_of(&root);
     assert_eq!(mode_of(&expected_dir), 0o700, "каталог настроек должен быть 0700");
     assert_eq!(uid_of(&expected_dir), me, "каталог настроек должен принадлежать пользователю");
     for p in [path.clone(), backup_path(&path)] {
