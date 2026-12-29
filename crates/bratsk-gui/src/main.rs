@@ -560,11 +560,13 @@ fn main() -> eframe::Result {
     let app_shutdown = shutdown.clone();
     // Оконный обработчик завершения сеанса Windows живёт столько же, сколько
     // окно/приложение; слот в main удерживает RAII-объект и после возврата
-    // цикла событий, пока окно гарантированно уже уничтожено.
+    // цикла событий, пока окно гарантированно уже уничтожено. Слот привязан к
+    // главному потоку: `SessionShutdownHook` намеренно `!Send`/`!Sync`, а
+    // `AppCreator` у `eframe::run_native` не требует `Send`.
     #[cfg(windows)]
-    let window_hook_slot: Arc<
-        std::sync::Mutex<Option<bratsk_platform::emergency::window::SessionShutdownHook>>,
-    > = Arc::new(std::sync::Mutex::new(None));
+    let window_hook_slot: std::rc::Rc<
+        std::cell::RefCell<Option<bratsk_platform::emergency::window::SessionShutdownHook>>,
+    > = std::rc::Rc::new(std::cell::RefCell::new(None));
     #[cfg(windows)]
     let window_hook_install = window_hook_slot.clone();
     let result = eframe::run_native(
@@ -579,7 +581,7 @@ fn main() -> eframe::Result {
                 });
                 match hook {
                     Ok(hook) => {
-                        *window_hook_install.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+                        *window_hook_install.borrow_mut() = Some(hook);
                     }
                     Err(e) => error!("не удалось установить обработчик завершения сеанса Windows: {e}"),
                 }
@@ -605,7 +607,7 @@ fn main() -> eframe::Result {
     let _ = shutdown.stop_and_wait();
     #[cfg(windows)]
     {
-        let _ = window_hook_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = window_hook_slot.borrow_mut().take();
     }
     rt.shutdown_timeout(shutdown.remaining_budget());
     result

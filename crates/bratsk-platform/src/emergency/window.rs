@@ -19,6 +19,7 @@
 //! Паника никогда не пересекает границу оконной процедуры Windows.
 
 use std::io;
+use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -61,8 +62,15 @@ static CALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// его до возврата цикла событий в UI-потоке. При `WM_NCDESTROY` подкласс
 /// снимается в самом UI-потоке, поэтому последующий `Drop` уже не обращается к
 /// `RemoveWindowSubclass`.
+///
+/// Тип намеренно `!Send` и `!Sync`: безопасный Rust не позволит перенести или
+/// разделить хранитель между потоками, поэтому `install` и `Drop` (включая
+/// `RemoveWindowSubclass`) гарантированно выполняются в одном потоке.
 pub struct SessionShutdownHook {
     hwnd: usize,
+    /// `*const ()` не реализует `Send`/`Sync`; поле-маркер закрывает
+    /// перемещение и совместное использование хранителя вне UI-потока.
+    _owner_thread_only: PhantomData<*const ()>,
 }
 
 impl SessionShutdownHook {
@@ -117,7 +125,7 @@ impl SessionShutdownHook {
             }
             return Err(error);
         }
-        Ok(Self { hwnd: hwnd as usize })
+        Ok(Self { hwnd: hwnd as usize, _owner_thread_only: PhantomData })
     }
 }
 
