@@ -38,6 +38,9 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 /// выполняются в фоновом потоке.
 const SAVE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
+const LISTEN_INVALID_HINT: &str =
+    "Некорректный адрес в поле «Локальный прокси»: ожидается IP:порт, например 127.0.0.1:18080";
+
 fn savers() -> &'static Mutex<HashMap<PathBuf, Arc<SettingsSaver>>> {
     static SAVERS: OnceLock<Mutex<HashMap<PathBuf, Arc<SettingsSaver>>>> = OnceLock::new();
     SAVERS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -415,13 +418,20 @@ impl BratskApp {
     }
 
     fn apply_save_events(&mut self, events: SaveEvents) -> bool {
+        let SaveEvents { success, failure } = events;
+        let stale_failure = matches!(
+            (&success, &failure),
+            (Some(success), Some(failure)) if success.seq > failure.seq
+        );
         let mut had_failure = false;
-        if let Some(failure) = events.failure {
-            had_failure = true;
-            error!("не удалось сохранить настройки: {}", failure.message);
-            self.notify(format!("Не удалось сохранить настройки: {}", failure.message), true);
+        if let Some(failure) = failure {
+            if !stale_failure {
+                had_failure = true;
+                error!("не удалось сохранить настройки: {}", failure.message);
+                self.notify(format!("Не удалось сохранить настройки: {}", failure.message), true);
+            }
         }
-        if let Some(success) = events.success {
+        if let Some(success) = success {
             self.removed.retain(|name| !success.removed.contains(name));
         }
         had_failure
@@ -1068,6 +1078,8 @@ impl BratskApp {
             ui,
             |ui| {
                 let mut commit = false;
+                let mut listen_error = false;
+                let mut listen_error_notice = None;
                 let response = ui.add_enabled_ui(!running, |ui| {
                     egui::Grid::new("adv").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                         ui.label("Локальный прокси");
@@ -1084,6 +1096,7 @@ impl BratskApp {
                         }
                         let listen_resp =
                             ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(180.0));
+                        let invalid_listen = edit.text.trim().parse::<SocketAddr>().is_err();
                         if listen_resp.changed() {
                             if let Ok(a) = edit.text.trim().parse::<SocketAddr>() {
                                 if self.settings.listen != a {
@@ -1093,7 +1106,14 @@ impl BratskApp {
                                 edit.synced = a;
                             }
                         }
+                        listen_error = invalid_listen;
                         if listen_resp.lost_focus() {
+                            if invalid_listen {
+                                listen_error_notice = Some(format!(
+                                    "{LISTEN_INVALID_HINT}. Оставлен {}.",
+                                    self.settings.listen
+                                ));
+                            }
                             edit.synced = self.settings.listen;
                             edit.text = self.settings.listen.to_string();
                             commit = true;
@@ -1123,6 +1143,9 @@ impl BratskApp {
                         }
                         ui.end_row();
                     });
+                    if listen_error {
+                        ui.colored_label(RED, LISTEN_INVALID_HINT);
+                    }
                     if ui
                         .button("Сохранить настройки")
                         .on_hover_text("Подтвердить изменения дополнительных настроек")
@@ -1137,6 +1160,9 @@ impl BratskApp {
                     }
                 });
                 response.response.on_disabled_hover_text("Остановите, чтобы изменить");
+                if let Some(message) = listen_error_notice {
+                    self.notify(message, true);
+                }
                 if commit {
                     self.save_settings();
                 }

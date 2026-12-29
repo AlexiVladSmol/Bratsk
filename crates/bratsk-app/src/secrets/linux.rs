@@ -19,10 +19,13 @@ use super::SecretStore;
 /// Предельное время жизни переиспользуемого соединения с D-Bus.
 const CONNECTION_MAX_AGE: Duration = Duration::from_secs(60);
 
+const SECRET_SERVICE_NAME: &str = "org.freedesktop.secrets";
+
 struct CachedService {
     connection: zbus::Connection,
     service: SecretService<'static>,
     created: Instant,
+    owner: Option<String>,
 }
 
 pub struct SecretServiceStore {
@@ -88,8 +91,9 @@ impl SecretServiceStore {
         let connection = zbus::block_on(builder.build()).map_err(|error| service_error(error.into()))?;
         let service = SecretService::connect_with_existing(EncryptionType::Dh, connection.clone())
             .map_err(service_error)?;
+        let owner = service_owner(&connection).ok();
         self.connections.fetch_add(1, Ordering::Relaxed);
-        Ok(CachedService { connection, service, created: Instant::now() })
+        Ok(CachedService { connection, service, created: Instant::now(), owner })
     }
 
     fn with_service<T>(
@@ -154,20 +158,97 @@ impl From<Error> for OpError {
     }
 }
 
+fn service_owner(connection: &zbus::Connection) -> Result<String, zbus::Error> {
+    zbus::block_on(async {
+        let reply = connection
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetNameOwner",
+                &(SECRET_SERVICE_NAME,),
+            )
+            .await?;
+        reply.body().deserialize::<String>()
+    })
+}
+
+fn owner_changed(cached: &CachedService) -> bool {
+    let Some(previous) = cached.owner.as_deref() else {
+        return false;
+    };
+    match service_owner(&cached.connection) {
+        Ok(current) => current != previous,
+        Err(zbus::Error::FDO(error)) => matches!(
+            error.as_ref(),
+            zbus::fdo::Error::NameHasNoOwner(_) | zbus::fdo::Error::ServiceUnknown(_)
+        ),
+        Err(_) => false,
+    }
+}
+
+fn zbus_error_is_timeout(error: &zbus::Error) -> bool {
+    match error {
+        zbus::Error::InputOutput(error) => error.kind() == io::ErrorKind::TimedOut,
+        zbus::Error::FDO(error) => fdo_error_is_timeout(error),
+        _ => false,
+    }
+}
+
+fn fdo_error_is_timeout(error: &zbus::fdo::Error) -> bool {
+    matches!(
+        error,
+        zbus::fdo::Error::Timeout(_) | zbus::fdo::Error::TimedOut(_) | zbus::fdo::Error::NoReply(_)
+    )
+}
+
+fn zbus_error_is_disconnect(error: &zbus::Error) -> bool {
+    match error {
+        zbus::Error::InputOutput(error) => error.kind() != io::ErrorKind::TimedOut,
+        zbus::Error::FDO(error) => fdo_error_is_disconnect(error),
+        _ => false,
+    }
+}
+
+fn fdo_error_is_disconnect(error: &zbus::fdo::Error) -> bool {
+    matches!(
+        error,
+        zbus::fdo::Error::Disconnected(_)
+            | zbus::fdo::Error::ServiceUnknown(_)
+            | zbus::fdo::Error::NameHasNoOwner(_)
+            | zbus::fdo::Error::NoServer(_)
+            | zbus::fdo::Error::IOError(_)
+    )
+}
+
+/// Таймаут метода D-Bus не считается разрывом соединения: немедленный
+/// переподключённый повтор удвоил бы ожидание сверх бюджета сохранения.
+/// Повторяем только разрыв соединения, смену владельца службы и потерю
+/// криптосессии/сеанса запроса.
 fn is_reconnectable(error: &OpError, cached: &CachedService) -> bool {
     if cached.connection.is_closed() {
         return true;
     }
+    let OpError::Service(error) = error else {
+        return false;
+    };
     match error {
-        OpError::Service(error) => matches!(
-            error,
-            Error::Zbus(_)
-                | Error::ZbusFdo(_)
-                | Error::Crypto(_)
-                | Error::PromptDisconnected
-                | Error::Unavailable
-        ),
-        OpError::Other(_) => false,
+        Error::Crypto(_) | Error::PromptDisconnected | Error::Unavailable => true,
+        Error::Zbus(error) => {
+            if zbus_error_is_timeout(error) {
+                false
+            } else {
+                zbus_error_is_disconnect(error) || owner_changed(cached)
+            }
+        }
+        Error::ZbusFdo(error) => {
+            if fdo_error_is_timeout(error) {
+                false
+            } else {
+                fdo_error_is_disconnect(error) || owner_changed(cached)
+            }
+        }
+        _ => false,
     }
 }
 

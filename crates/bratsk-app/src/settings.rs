@@ -1284,15 +1284,21 @@ impl Settings {
             let password = p.password.as_deref().filter(|v| !v.is_empty()).map(str::to_owned);
             desired.insert(profile_key(&p.name), password);
         }
+        let mut removed_keys = BTreeSet::new();
         for name in removed {
             if !self.profiles.iter().any(|p| &p.name == name) {
-                desired.entry(profile_key(name)).or_insert(None);
+                let key = profile_key(name);
+                desired.entry(key.clone()).or_insert(None);
+                removed_keys.insert(key);
             }
         }
         let mut sets = Vec::new();
         let mut deletes = Vec::new();
         for (key, want) in &desired {
-            if self.secret_baseline.matches(key, want.as_deref()) {
+            // Для явно удаляемого профиля проверяем хранилище даже при
+            // совпавшем отпечатке: внешнее добавление пароля после загрузки
+            // не должно оставлять запись после удаления профиля.
+            if !removed_keys.contains(key) && self.secret_baseline.matches(key, want.as_deref()) {
                 continue;
             }
             let current = secrets.get(key).map_err(|e| {
@@ -1615,6 +1621,9 @@ impl SettingsSaver {
             }
             match result {
                 Ok(()) => {
+                    // Более новое успешное сохранение делает прежнюю ошибку
+                    // устаревшей: её нельзя показывать после успешной записи.
+                    state.last_error = None;
                     state.last_success = Some(SaveSuccess { seq, removed });
                 }
                 Err((kind, message)) => {
