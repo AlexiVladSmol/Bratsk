@@ -3,6 +3,20 @@ name: KWallet Secret Service integration
 on:
   workflow_call:
   workflow_dispatch:
+    inputs:
+      diagnostics:
+        description: 'Собрать bratsk-app с feature kwallet-diagnostics и включить BRATSK_KWALLET_DIAGNOSTICS=1'
+        required: false
+        type: boolean
+        default: false
+      stress_cycles:
+        description: 'Число циклов ручной фазы write-stress (10 или 50)'
+        required: false
+        type: choice
+        options:
+          - '10'
+          - '50'
+        default: '10'
 
 permissions:
   contents: read
@@ -42,9 +56,221 @@ jobs:
         shell: bash
         env:
           KWALLET_TEST_DAEMON: ${{ matrix.daemon }}
-        run: bash scripts/test-kwallet-linux.sh 2>&1 | tee "$RUNNER_TEMP/kwallet.log"
+          KWALLET_TEST_VERSION: ${{ matrix.version }}
+          DIAGNOSTICS: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostics && '1' || '' }}
+          STRESS_CYCLES: ${{ github.event_name == 'workflow_dispatch' && inputs.stress_cycles || '10' }}
+        run: |
+          set -uo pipefail
+          RAW="$RUNNER_TEMP/kwallet-raw-${KWALLET_TEST_VERSION}.log"
+          REPORT="$RUNNER_TEMP/kwallet-${KWALLET_TEST_VERSION}-report.log"
+          BUILD_JSON="$RUNNER_TEMP/kwallet-build-${KWALLET_TEST_VERSION}.json"
+          : > "$RAW"
+          : > "$REPORT"
+          status=0
+          build_status=0
+          DIAG_BIN=""
+          if [[ "${DIAGNOSTICS:-}" == "1" ]]; then
+            if cargo test --locked -p bratsk-app --features kwallet-diagnostics \
+                --test credentials_linux --no-run --message-format=json \
+                > "$BUILD_JSON" 2>> "$RAW"; then
+              DIAG_BIN="$(python3 - "$BUILD_JSON" <<'PY'
+          import json
+          import sys
+
+          artifacts = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
+          binaries = [
+              artifact["executable"]
+              for artifact in artifacts
+              if artifact.get("reason") == "compiler-artifact"
+              and artifact.get("target", {}).get("name") == "credentials_linux"
+              and artifact.get("executable")
+          ]
+          assert len(binaries) == 1, "expected one credentials_linux test binary"
+          print(binaries[0])
+          PY
+          )" || build_status=1
+            else
+              build_status=97
+            fi
+          fi
+          if [[ "$build_status" -eq 0 ]]; then
+            if [[ -n "$DIAG_BIN" ]]; then
+              BRATSK_KWALLET_DIAGNOSTICS=1 \
+                BRATSK_KWALLET_STRESS_CYCLES="${STRESS_CYCLES:-10}" \
+                KWALLET_STRESS_CYCLES="${STRESS_CYCLES:-10}" \
+                bash scripts/test-kwallet-linux.sh "$DIAG_BIN" > "$RAW" 2>&1
+              status=$?
+            else
+              bash scripts/test-kwallet-linux.sh > "$RAW" 2>&1
+              status=$?
+            fi
+          else
+            status="$build_status"
+            printf 'BUILD_FAILED\n' >> "$RAW"
+          fi
+          python3 - "$RAW" "$REPORT" "$status" <<'PY'
+          import re
+          import sys
+
+          raw_path, report_path, status = sys.argv[1], sys.argv[2], sys.argv[3]
+          event_keys = [
+              "event",
+              "series",
+              "operation",
+              "phase",
+              "kind",
+              "stage",
+              "category",
+              "dbus_code",
+              "duration_ms",
+          ]
+          event_phases = {"write", "replace", "write-stress", "verify-stress", "unknown"}
+          kinds = {"get", "set", "delete"}
+          stages = {
+              "connect_bus",
+              "connect_service",
+              "get_default",
+              "ensure_unlocked",
+              "create_item",
+              "search",
+              "read",
+              "delete",
+              "complete",
+              "unfinished",
+              "unknown",
+          }
+          categories = {
+              "ok",
+              "locked",
+              "prompt",
+              "prompt_disconnected",
+              "not_found",
+              "unavailable",
+              "crypto",
+              "connection",
+              "io",
+              "handshake",
+              "dbus",
+              "protocol",
+              "duplicate",
+              "invalid_utf8",
+              "other",
+          }
+          dbus_codes = {
+              "other",
+              "unknown",
+              "failed",
+              "no_memory",
+              "service_unknown",
+              "name_has_no_owner",
+              "no_reply",
+              "io_error",
+              "bad_address",
+              "not_supported",
+              "limits_exceeded",
+              "access_denied",
+              "auth_failed",
+              "no_server",
+              "timeout",
+              "no_network",
+              "address_in_use",
+              "disconnected",
+              "invalid_args",
+              "file_not_found",
+              "file_exists",
+              "unknown_method",
+              "unknown_object",
+              "unknown_interface",
+              "unknown_property",
+              "property_read_only",
+              "timed_out",
+              "match_rule_not_found",
+              "match_rule_invalid",
+              "spawn_exec_failed",
+              "spawn_fork_failed",
+              "spawn_child_exited",
+              "spawn_child_signaled",
+              "spawn_failed",
+              "spawn_failed_to_setup",
+              "spawn_config_invalid",
+              "spawn_service_not_valid",
+              "spawn_service_not_found",
+              "spawn_permissions_invalid",
+              "spawn_file_invalid",
+              "spawn_no_memory",
+              "unix_process_id_unknown",
+              "invalid_signature",
+              "invalid_file_content",
+              "selinux_security_context_unknown",
+              "adt_audit_data_unknown",
+              "object_path_in_use",
+              "inconsistent_message",
+              "interactive_authorization_required",
+              "not_container",
+          }
+          progress_phases = {
+              "write",
+              "replace",
+              "write-stress",
+              "verify-stress",
+              "delete",
+              "locked",
+              "after-lock",
+              "read-after-lock",
+              "repeat",
+              "no-default",
+              "unavailable",
+          }
+          number = re.compile(r"[0-9]{1,20}\Z")
+          phase_line = re.compile(r"KWallet phase: ([a-z-]+)\Z")
+          pass_line = re.compile(r"PASS [A-Za-z0-9 ,./:_-]{1,200}\Z")
+          report = []
+          with open(raw_path, "r", encoding="utf-8", errors="replace") as raw:
+              for line in raw:
+                  line = line.rstrip("\r\n")
+                  if line == "BUILD_FAILED":
+                      report.append(line)
+                      continue
+                  match = phase_line.fullmatch(line)
+                  if match and match.group(1) in progress_phases:
+                      report.append(f"KWallet phase: {match.group(1)}")
+                      continue
+                  if pass_line.fullmatch(line) and "event=" not in line:
+                      report.append(line)
+                      continue
+                  parts = line.split(" ")
+                  if len(parts) != len(event_keys):
+                      continue
+                  fields = {}
+                  valid = True
+                  for key, part in zip(event_keys, parts):
+                      prefix = key + "="
+                      if not part.startswith(prefix):
+                          valid = False
+                          break
+                      fields[key] = part[len(prefix) :]
+                  if not valid or fields["event"] != "secret_store":
+                      continue
+                  if not number.fullmatch(fields["series"]) or not number.fullmatch(fields["operation"]):
+                      continue
+                  if fields["phase"] not in event_phases or fields["kind"] not in kinds:
+                      continue
+                  if fields["stage"] not in stages or fields["category"] not in categories:
+                      continue
+                  if fields["dbus_code"] not in dbus_codes or not number.fullmatch(fields["duration_ms"]):
+                      continue
+                  report.append(" ".join(f"{key}={fields[key]}" for key in event_keys))
+          with open(report_path, "w", encoding="utf-8") as out:
+              for line in report:
+                  out.write(line + "\n")
+              out.write(f"RESULT exit_code={int(status)}\n")
+          PY
+          cat "$REPORT"
+          rm -f "$RAW" "$BUILD_JSON"
+          exit "$status"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kwallet-${{ matrix.version }}-log
-          path: ${{ runner.temp }}/kwallet.log
+          name: kwallet-${{ matrix.version }}-report
+          path: ${{ runner.temp }}/kwallet-${{ matrix.version }}-report.log
+          if-no-files-found: error
