@@ -107,8 +107,7 @@ fn invalid_utf16_blob_is_rejected_without_touching_record() {
         let stored = raw_read(key.key()).unwrap().unwrap();
         assert_eq!(stored.len() % 2, 0);
         // Сырая запись действительно содержит невалидную UTF-16.
-        let units: Vec<u16> =
-            stored.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = stored.chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
         assert!(String::from_utf16(&units).is_err());
 
         let err = s.get(key.key()).expect_err("повреждённое UTF-16 должно давать явную ошибку");
