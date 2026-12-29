@@ -613,4 +613,31 @@ mod tests {
         assert_eq!(stats.bytes_up.load(Ordering::Relaxed), HELLO_LEN as u64);
         assert_eq!(server.written.len(), SPLIT_LEN);
     }
+
+    #[tokio::test]
+    async fn shutdown_error_on_empty_tunnel_stays_non_fatal_and_keeps_zero_counts() {
+        for (client_shutdown_error, server_shutdown_error) in [(false, true), (true, false), (true, true)] {
+            let mut client = MockStream::new(&[]);
+            let mut server = MockStream::new(&[]);
+            client.shutdown_error = client_shutdown_error;
+            server.shutdown_error = server_shutdown_error;
+            let stats = Stats::default();
+            let (up, down) = relay_tunnel_with_stats(&mut client, &mut server, &stats).await.unwrap();
+            assert_eq!(
+                (up, down),
+                (0, 0),
+                "client_shutdown_error={client_shutdown_error}, server_shutdown_error={server_shutdown_error}"
+            );
+            assert_eq!(
+                stats.bytes_up.load(Ordering::Relaxed),
+                0,
+                "client_shutdown_error={client_shutdown_error}, server_shutdown_error={server_shutdown_error}"
+            );
+            assert_eq!(
+                stats.bytes_down.load(Ordering::Relaxed),
+                0,
+                "client_shutdown_error={client_shutdown_error}, server_shutdown_error={server_shutdown_error}"
+            );
+        }
+    }
 }
