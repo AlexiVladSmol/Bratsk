@@ -77,6 +77,10 @@ pub enum Change {
     SystemProxy { previous: SystemProxyState },
     /// Мы добавили маршрут (существовавшие до нас маршруты не записываются).
     Route { route: RouteSpec },
+    /// Намерение добавить маршрут записано в журнал, но ОС ещё не подтвердила
+    /// создание. Такой маршрут при восстановлении не удаляется, чтобы не
+    /// задеть чужой маршрут при сбое между проверкой и записью в журнал.
+    RouteUnconfirmed { route: RouteSpec },
     /// Мы создали виртуальный адаптер (этап 4).
     TunAdapter { name: String },
 }
@@ -85,7 +89,7 @@ impl std::fmt::Display for Change {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Change::SystemProxy { .. } => write!(f, "системный прокси"),
-            Change::Route { route } => write!(f, "маршрут {route}"),
+            Change::Route { route } | Change::RouteUnconfirmed { route } => write!(f, "маршрут {route}"),
             Change::TunAdapter { name } => write!(f, "адаптер «{name}»"),
         }
     }
@@ -253,20 +257,76 @@ impl SystemChanges {
     }
 
     /// Добавляет маршрут. `Ok(false)` — такой маршрут уже был (не наш, откатывать не будем).
+    ///
+    /// Сначала в журнал пишется намерение без подтверждения владения: если
+    /// процесс аварийно завершится до ответа ОС, восстановление не удалит
+    /// маршрут, который мог принадлежать другому владельцу.
     pub fn add_route(&mut self, r: RouteSpec) -> io::Result<bool> {
-        self.push(Change::Route { route: r.clone() })?;
+        self.push(Change::RouteUnconfirmed { route: r.clone() })?;
         match self.ops.add_route(&r) {
             Ok(()) => {
+                // ОС подтвердила создание: фиксируем владение до продолжения.
+                if let Some(slot) = self.changes.last_mut() {
+                    *slot = Change::Route { route: r.clone() };
+                }
+                if let Err(save_err) = self.save() {
+                    warn!("не удалось сохранить подтверждение владения маршрутом {r}: {save_err}");
+                    // Владелец подтверждён ответом ОС, поэтому пытаемся сразу
+                    // убрать собственный маршрут; запись в журнале остаётся
+                    // неподтверждённой и безопасной для восстановления.
+                    match self.ops.delete_route(&r) {
+                        Ok(()) => {
+                            self.changes.pop();
+                            let _ = self.save();
+                        }
+                        Err(del_err) if del_err.kind() == io::ErrorKind::NotFound => {
+                            self.changes.pop();
+                            let _ = self.save();
+                        }
+                        Err(del_err) => {
+                            warn!("не удалось удалить собственный маршрут {r} после сбоя журнала: {del_err}");
+                            return Err(io::Error::new(
+                                save_err.kind(),
+                                format!(
+                                    "маршрут {r} добавлен, но подтверждение в журнале не сохранено \
+                                     ({save_err}), а откат добавления не удался ({del_err}); \
+                                     состояние неоднозначно"
+                                ),
+                            ));
+                        }
+                    }
+                    return Err(io::Error::new(
+                        save_err.kind(),
+                        format!("не удалось подтвердить маршрут {r} в журнале: {save_err}"),
+                    ));
+                }
                 info!("добавлен маршрут {r}");
                 Ok(true)
             }
             Err(e) => {
                 self.changes.pop();
-                self.save()?;
                 if e.kind() == io::ErrorKind::AlreadyExists {
+                    if let Err(save_err) = self.save() {
+                        return Err(io::Error::new(
+                            save_err.kind(),
+                            format!(
+                                "маршрут {r} уже существует, но не удалось убрать запись из журнала \
+                                 ({save_err}); маршрут оставлен, состояние журнала неоднозначно"
+                            ),
+                        ));
+                    }
                     info!("маршрут {r} уже существует — оставляем как есть");
                     Ok(false)
                 } else {
+                    self.save().map_err(|save_err| {
+                        io::Error::new(
+                            save_err.kind(),
+                            format!(
+                                "{e}; и не удалось убрать запись маршрута {r} из журнала \
+                                 ({save_err}); состояние журнала неоднозначно"
+                            ),
+                        )
+                    })?;
                     Err(e)
                 }
             }
@@ -387,6 +447,10 @@ fn undo(ops: &dyn SystemOps, c: &Change) -> io::Result<()> {
     match c {
         Change::SystemProxy { previous } => ops.write_system_proxy(previous),
         Change::Route { route } => ignore_missing(ops.delete_route(route)),
+        Change::RouteUnconfirmed { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "создание маршрута Bratsk не подтверждено — не удаляю (состояние неоднозначно)",
+        )),
         Change::TunAdapter { name } => ignore_missing(ops.remove_tun_adapter(name)),
     }
 }

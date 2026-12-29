@@ -77,6 +77,8 @@ fn spec_to_row(r: &RouteSpec) -> MIB_IPFORWARD_ROW2 {
     row
 }
 
+/// Добавляет маршрут. `AlreadyExists` означает, что запись уже существует и
+/// не принадлежит Bratsk: журнал не подтверждает владение и не удаляет её.
 pub(super) fn add(r: &RouteSpec) -> io::Result<()> {
     let row = spec_to_row(r);
     let rc = unsafe { CreateIpForwardEntry2(&row) };
@@ -86,6 +88,7 @@ pub(super) fn add(r: &RouteSpec) -> io::Result<()> {
     Ok(())
 }
 
+/// Удаляет маршрут, только если журнал подтвердил его создание Bratsk.
 pub(super) fn delete(r: &RouteSpec) -> io::Result<()> {
     let row = spec_to_row(r);
     let rc = unsafe { DeleteIpForwardEntry2(&row) };
