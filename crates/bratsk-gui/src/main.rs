@@ -152,15 +152,26 @@ fn main() -> eframe::Result {
 
 #[cfg(unix)]
 async fn watch_shutdown_signals(engine: Arc<Engine>, shutdown: Arc<app::ShutdownController>) {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut sigint = match signal(SignalKind::interrupt()) {
+    watch_shutdown_signals_with(engine, shutdown, tokio::signal::unix::signal).await
+}
+
+#[cfg(unix)]
+async fn watch_shutdown_signals_with<F>(
+    engine: Arc<Engine>,
+    shutdown: Arc<app::ShutdownController>,
+    mut register: F,
+) where
+    F: FnMut(tokio::signal::unix::SignalKind) -> std::io::Result<tokio::signal::unix::Signal>,
+{
+    use tokio::signal::unix::SignalKind;
+    let mut sigint = match register(SignalKind::interrupt()) {
         Ok(s) => Some(s),
         Err(e) => {
             warn!("не удалось установить обработчик SIGINT: {e}");
             None
         }
     };
-    let mut sigterm = match signal(SignalKind::terminate()) {
+    let mut sigterm = match register(SignalKind::terminate()) {
         Ok(s) => Some(s),
         Err(e) => {
             warn!("не удалось установить обработчик SIGTERM: {e}");
@@ -225,9 +236,34 @@ mod tests {
     use crate::app::test_support::*;
     use bratsk_app::engine::ShutdownOutcome;
     use bratsk_app::Status;
-    use std::process::Command;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// `Waker::noop` стабилизирован в Rust 1.85, а проект объявляет
+    /// `rust-version = "1.80"`. Считающая реализация `std::task::Wake`
+    /// использует безопасный API, доступный с Rust 1.51, не является
+    /// no-op-заглушкой и не требует подавления Clippy.
+    struct CountingWake {
+        wakes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn test_waker() -> std::task::Waker {
+        std::task::Waker::from(Arc::new(CountingWake { wakes: std::sync::atomic::AtomicUsize::new(0) }))
+    }
 
     fn send_signal(signal: &str) {
         let pid = std::process::id().to_string();
@@ -240,18 +276,54 @@ mod tests {
     }
 
     /// Дочерний процесс запускает ровно один тест; сигналы остаются внутри него.
+    /// Ожидание ограничено таймаутом, чтобы зависший тест не подвесил прогон.
     fn run_isolated_child(test_name: &str) {
         let exe = std::env::current_exe().expect("текущий тестовый бинарник");
-        let output = Command::new(exe)
+        let mut child = Command::new(exe)
             .args(["--ignored", "--exact", test_name, "--nocapture"])
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .expect("не удалось запустить дочерний тест");
+        let stdout = child.stdout.take().expect("stdout дочернего теста");
+        let stderr = child.stderr.take().expect("stderr дочернего теста");
+        let stdout_reader = thread::spawn(move || {
+            let mut stdout = stdout;
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_reader = thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait().expect("не удалось опросить дочерний тест") {
+                Some(status) => break status,
+                None if started.elapsed() >= CHILD_TIMEOUT => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stdout = stdout_reader.join().unwrap_or_default();
+                    let stderr = stderr_reader.join().unwrap_or_default();
+                    panic!(
+                        "дочерний тест {test_name} превысил таймаут {CHILD_TIMEOUT:?}\nstdout:\n{}\nstderr:\n{}",
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr)
+                    );
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
         assert!(
-            output.status.success(),
-            "дочерний тест {test_name} завершился неуспешно: {:?}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            status.success(),
+            "дочерний тест {test_name} завершился неуспешно: {status:?}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
         );
     }
 
@@ -261,6 +333,20 @@ mod tests {
         shutdown: &Arc<app::ShutdownController>,
     ) -> tokio::task::JoinHandle<()> {
         rt.spawn(watch_shutdown_signals(engine.clone(), shutdown.clone()))
+    }
+
+    fn spawn_watch_with<F>(
+        rt: &tokio::runtime::Runtime,
+        engine: &Arc<Engine>,
+        shutdown: &Arc<app::ShutdownController>,
+        register: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnMut(tokio::signal::unix::SignalKind) -> std::io::Result<tokio::signal::unix::Signal>
+            + Send
+            + 'static,
+    {
+        rt.spawn(watch_shutdown_signals_with(engine.clone(), shutdown.clone(), register))
     }
 
     fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<bratsk_app::LogLine>) {
@@ -288,8 +374,8 @@ mod tests {
         dead_rt.shutdown_timeout(Duration::from_millis(50));
         thread::sleep(Duration::from_millis(20));
 
-        let waker = std::task::Waker::noop();
-        let mut task_context = std::task::Context::from_waker(waker);
+        let waker = test_waker();
+        let mut task_context = std::task::Context::from_waker(&waker);
 
         let _entered = handle.enter();
         let mut watcher = Box::pin(watch_shutdown_signals(engine.clone(), shutdown.clone()));
@@ -324,6 +410,19 @@ mod tests {
     fn sigint_and_sigterm_each_restore_prior_proxy_once() {
         run_isolated_child("tests::child_sigint_stops_and_restores");
         run_isolated_child("tests::child_sigterm_stops_and_restores");
+    }
+
+    /// P3 ревью B04: отказ регистрации SIGINT не мешает рабочему SIGTERM
+    /// выполнить единый выход, и наоборот. Проверка идёт в изолированном
+    /// дочернем процессе, сигнал посылается только самому себе.
+    #[test]
+    fn sigint_registration_failure_keeps_sigterm_exit_path() {
+        run_isolated_child("tests::child_sigint_registration_failure_handles_sigterm");
+    }
+
+    #[test]
+    fn sigterm_registration_failure_keeps_sigint_exit_path() {
+        run_isolated_child("tests::child_sigterm_registration_failure_handles_sigint");
     }
 
     #[test]
@@ -390,6 +489,105 @@ mod tests {
     #[ignore = "запускается изолированным дочерним процессом"]
     fn child_sigterm_stops_and_restores() {
         run_signal_success("TERM");
+    }
+
+    fn run_single_registration_failure(failed: &'static str, working: &'static str, signal: &str) {
+        use tokio::signal::unix::SignalKind;
+
+        let logs = LogBuffer::new(256);
+        let subscriber = tracing_subscriber::registry().with(logs.layer());
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("в изолированном дочернем процессе нет другого глобального подписчика");
+
+        let rt = runtime();
+        let dir = TempDir::new("signal-single-registration-failure");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let shutdown = Arc::new(app::ShutdownController::new(engine.clone()));
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let recorded = calls.clone();
+        let watch = spawn_watch_with(&rt, &engine, &shutdown, move |kind| {
+            let name = if kind == SignalKind::interrupt() { "SIGINT" } else { "SIGTERM" };
+            recorded.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+            if name == failed {
+                Err(std::io::Error::other("синтетический отказ регистрации обработчика"))
+            } else {
+                tokio::signal::unix::signal(kind)
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let registered = calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if registered.len() == 2 {
+                assert_eq!(registered, vec!["SIGINT", "SIGTERM"]);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ожидались попытки регистрации SIGINT и SIGTERM: {registered:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let failure_logs: Vec<String> = logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.level == tracing::Level::WARN || l.level == tracing::Level::ERROR)
+            .map(|l| l.message)
+            .collect();
+        assert!(
+            failure_logs.iter().any(|m| m.contains(failed) && m.contains("не удалось установить обработчик")),
+            "отказ регистрации {failed} должен быть зафиксирован: {failure_logs:?}"
+        );
+        assert!(
+            !failure_logs
+                .iter()
+                .any(|m| m.contains(working) && m.contains("не удалось установить обработчик")),
+            "рабочий {working} не должен попадать в ошибку регистрации: {failure_logs:?}"
+        );
+
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(journal_exists(dir.path()));
+
+        send_signal(signal);
+        let status = wait_inactive(&engine, Duration::from_secs(5));
+        assert_eq!(status, Status::Stopped);
+        assert!(shutdown.close_requested(), "рабочий {working} должен запросить закрытие окна");
+
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(ops.current(), prior, "полный прежний прокси восстановлен");
+        assert!(!journal_exists(dir.path()), "журнал удалён после штатного отката");
+        let writes = ops.writes();
+        assert_eq!(writes, vec![installed.clone(), prior.clone()]);
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(ops.writes(), writes, "повторный выход не пишет прокси снова");
+
+        let all_logs = logs.since(0);
+        assert!(
+            all_logs.iter().any(|l| l.message.contains(&format!("получен {working}"))),
+            "рабочий {working} должен быть обработан: {all_logs:?}"
+        );
+
+        watch.abort();
+        rt.shutdown_timeout(Duration::from_millis(200));
+    }
+
+    #[test]
+    #[ignore = "запускается изолированным дочерним процессом"]
+    fn child_sigint_registration_failure_handles_sigterm() {
+        run_single_registration_failure("SIGINT", "SIGTERM", "TERM");
+    }
+
+    #[test]
+    #[ignore = "запускается изолированным дочерним процессом"]
+    fn child_sigterm_registration_failure_handles_sigint() {
+        run_single_registration_failure("SIGTERM", "SIGINT", "INT");
     }
 
     #[test]
