@@ -15,6 +15,7 @@ socket2.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6.2"
 winreg = "0.56"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -23,6 +24,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinSock",
     "Win32_Networking_WinInet",
     "Win32_System_Console",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
