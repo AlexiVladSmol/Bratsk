@@ -26,6 +26,27 @@ fn path_present(path: &Path) -> bool {
     path.try_exists().unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RecoveryFlags {
+    marker: bool,
+    backup: bool,
+}
+
+fn read_recovery_flags(settings_path: &Path) -> RecoveryFlags {
+    RecoveryFlags {
+        marker: path_present(&pending_path(settings_path)),
+        backup: path_present(&backup_path(settings_path)),
+    }
+}
+
+fn recovery_flags_id(settings_path: &Path) -> egui::Id {
+    egui::Id::unique(("bratsk-recovery-flags", settings_path.to_path_buf()))
+}
+
+fn store_recovery_flags(ctx: &egui::Context, settings_path: &Path, flags: RecoveryFlags) {
+    ctx.data_mut(|data| data.insert_temp(recovery_flags_id(settings_path), flags));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecoveryAction {
     RecoverPending,
@@ -92,6 +113,8 @@ impl RecoveryApp {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 4.0);
         cc.egui_ctx.set_global_style(style);
+        let flags = read_recovery_flags(&settings_path);
+        store_recovery_flags(&cc.egui_ctx, &settings_path, flags);
         Self {
             engine,
             settings_path,
@@ -104,22 +127,52 @@ impl RecoveryApp {
         }
     }
 
-    fn marker_present(&self) -> bool {
-        path_present(&pending_path(&self.settings_path))
+    fn cached_flags(&self, ctx: &egui::Context) -> RecoveryFlags {
+        let id = recovery_flags_id(&self.settings_path);
+        if let Some(flags) = ctx.data(|data| data.get_temp::<RecoveryFlags>(id)) {
+            return flags;
+        }
+        // Прямая конструкция без `RecoveryApp::new` (например, в тестах):
+        // заполняем снимок один раз, дальше кадры читают только кэш.
+        let flags = read_recovery_flags(&self.settings_path);
+        store_recovery_flags(ctx, &self.settings_path, flags);
+        flags
     }
 
-    fn backup_present(&self) -> bool {
-        path_present(&backup_path(&self.settings_path))
+    fn refresh_flags(&self, ctx: &egui::Context) -> RecoveryFlags {
+        let flags = read_recovery_flags(&self.settings_path);
+        store_recovery_flags(ctx, &self.settings_path, flags);
+        flags
     }
 
-    fn execute(&mut self, action: RecoveryAction) {
+    fn execute(&mut self, action: RecoveryAction, ctx: &egui::Context) {
         self.confirm = None;
+        // Перепроверяем доступность исходных файлов непосредственно перед
+        // изменяющим действием, чтобы не опираться на устаревший снимок экрана.
+        let flags = self.refresh_flags(ctx);
+        let unavailable = match action {
+            RecoveryAction::RecoverPending if !flags.marker => Some(format!(
+                "Действие не выполнено: маркер {} не найден; файлы не изменены.",
+                pending_path(&self.settings_path).display()
+            )),
+            RecoveryAction::RestoreBackup if !flags.backup => Some(format!(
+                "Действие не выполнено: резервная копия {} не найдена; файлы не изменены.",
+                backup_path(&self.settings_path).display()
+            )),
+            _ => None,
+        };
+        if let Some(message) = unavailable {
+            self.notice = Some(message);
+            return;
+        }
         let secrets = RecoverySecrets { inner: self.secrets.clone() };
         let result = match action {
             RecoveryAction::RecoverPending => Settings::recover_pending(&self.settings_path, &secrets),
             RecoveryAction::RestoreBackup => Settings::restore_backup(&self.settings_path, &secrets),
             RecoveryAction::Reset => Settings::reset_corrupt(&self.settings_path),
         };
+        // Обновляем признаки состояния файлов после любой попытки действия.
+        self.refresh_flags(ctx);
         match result {
             Ok(settings) => {
                 if let Some(detail) = settings.file_load_error {
@@ -174,10 +227,11 @@ impl RecoveryApp {
             &corrupt_backup_path(&self.settings_path),
         );
         Self::path_line(ui, "Маркер незавершённого сохранения:", &pending_path(&self.settings_path));
+        let flags = self.cached_flags(ui.ctx());
         ui.label(format!(
             "Маркер: {} · резервная копия: {}",
-            if self.marker_present() { "найден" } else { "не найден" },
-            if self.backup_present() { "найдена" } else { "не найдена" }
+            if flags.marker { "найден" } else { "не найден" },
+            if flags.backup { "найдена" } else { "не найдена" }
         ));
 
         if let Some(notice) = &self.notice {
@@ -192,8 +246,8 @@ impl RecoveryApp {
         }
 
         ui.strong("Выберите действие");
-        let marker = self.marker_present();
-        let backup = self.backup_present();
+        let marker = flags.marker;
+        let backup = flags.backup;
         let mut chosen = None;
         let mut exit = false;
 
@@ -243,8 +297,9 @@ impl RecoveryApp {
     }
 
     fn confirm_ui(&mut self, ui: &mut egui::Ui, action: RecoveryAction) {
-        let marker = self.marker_present();
-        let backup = self.backup_present();
+        let flags = self.cached_flags(ui.ctx());
+        let marker = flags.marker;
+        let backup = flags.backup;
         ui.heading("Подтверждение");
         match action {
             RecoveryAction::RecoverPending => {
@@ -342,7 +397,7 @@ impl RecoveryApp {
             self.confirm = None;
         }
         if confirm {
-            self.execute(action);
+            self.execute(action, ui.ctx());
         }
     }
 

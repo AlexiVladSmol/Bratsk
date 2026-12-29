@@ -1,12 +1,16 @@
 //! Настройки приложения (`settings.toml`). Пароли в файл не пишутся — они в [`SecretStore`].
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
+use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use bratsk_core::ProxyProfile;
 use serde::{Deserialize, Serialize};
@@ -54,7 +58,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
@@ -78,6 +82,94 @@ pub struct Settings {
     /// чтобы не затереть повреждённый оригинал без явного действия пользователя.
     #[serde(skip)]
     pub file_load_error: Option<String>,
+    /// Отпечатки значений секретов, которые заведомо синхронизированы с
+    /// хранилищем после загрузки или успешного сохранения. Сами пароли здесь
+    /// не хранятся; снимок нужен только чтобы не обращаться к хранилищу при
+    /// сохранении несекретных полей и обновляется после успешной записи.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub secret_baseline: SecretBaseline,
+}
+
+impl PartialEq for Settings {
+    fn eq(&self, other: &Self) -> bool {
+        self.listen == other.listen
+            && self.bypass == other.bypass
+            && self.mode == other.mode
+            && self.active_profile == other.active_profile
+            && self.check_target == other.check_target
+            && self.profiles == other.profiles
+            && self.secret_load_errors == other.secret_load_errors
+            && self.file_load_error == other.file_load_error
+    }
+}
+
+impl Eq for Settings {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SecretFingerprint {
+    h1: u64,
+    h2: u64,
+}
+
+/// Служебный снимок отпечатков уже сохранённых секретов (без открытых
+/// значений). Не сериализуется и не входит в сравнение [`Settings`].
+#[doc(hidden)]
+pub struct SecretBaseline {
+    hasher: RandomState,
+    entries: Mutex<BTreeMap<String, SecretFingerprint>>,
+}
+
+impl SecretBaseline {
+    fn new() -> Self {
+        Self { hasher: RandomState::new(), entries: Mutex::new(BTreeMap::new()) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, SecretFingerprint>> {
+        self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn fingerprint(&self, value: Option<&str>) -> SecretFingerprint {
+        SecretFingerprint { h1: self.hasher.hash_one((0u8, value)), h2: self.hasher.hash_one((1u8, value)) }
+    }
+
+    fn record(&self, key: String, value: Option<&str>) {
+        let fingerprint = self.fingerprint(value);
+        self.lock().insert(key, fingerprint);
+    }
+
+    fn remove(&self, key: &str) {
+        self.lock().remove(key);
+    }
+
+    fn matches(&self, key: &str, want: Option<&str>) -> bool {
+        self.lock().get(key).is_some_and(|known| *known == self.fingerprint(want))
+    }
+
+    fn replace_from(&self, desired: &BTreeMap<String, Option<String>>) {
+        let entries =
+            desired.iter().map(|(key, want)| (key.clone(), self.fingerprint(want.as_deref()))).collect();
+        *self.lock() = entries;
+    }
+}
+
+impl Default for SecretBaseline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for SecretBaseline {
+    fn clone(&self) -> Self {
+        let entries = self.lock().clone();
+        Self { hasher: self.hasher.clone(), entries: Mutex::new(entries) }
+    }
+}
+
+impl fmt::Debug for SecretBaseline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretBaseline").field("entries", &self.lock().len()).finish()
+    }
 }
 
 fn default_listen() -> SocketAddr {
@@ -105,6 +197,7 @@ impl Default for Settings {
             profiles: Vec::new(),
             secret_load_errors: BTreeMap::new(),
             file_load_error: None,
+            secret_baseline: SecretBaseline::new(),
         }
     }
 }
@@ -819,6 +912,7 @@ impl Settings {
             None
         };
         s.secret_load_errors.clear();
+        s.secret_baseline = SecretBaseline::new();
         for p in &mut s.profiles {
             let key = profile_key(&p.name);
             let affected = match &pending {
@@ -828,17 +922,31 @@ impl Settings {
             };
             if p.password.is_some() {
                 // Пароль вписан в файл вручную — при следующем сохранении уедет в хранилище.
+                s.secret_baseline.remove(&key);
             } else if affected {
                 let err = "незавершённое сохранение настроек: пароль не загружен до явного восстановления"
                     .to_string();
                 warn!("профиль «{}»: {err}", p.name);
                 s.secret_load_errors.insert(p.name.clone(), err);
+                s.secret_baseline.remove(&key);
             } else {
                 match secrets.get(&key) {
-                    Ok(pw) => p.password = pw,
+                    Ok(pw) => {
+                        // Отпечаток допустим только для значения, которое
+                        // сохранение считает уже согласованным (пустая строка
+                        // будет удалена как отсутствие пароля).
+                        let normalized = pw.as_deref().filter(|v| !v.is_empty());
+                        if normalized == pw.as_deref() {
+                            s.secret_baseline.record(key.clone(), normalized);
+                        } else {
+                            s.secret_baseline.remove(&key);
+                        }
+                        p.password = pw;
+                    }
                     Err(e) => {
                         warn!("профиль «{}»: {e}", p.name);
                         s.secret_load_errors.insert(p.name.clone(), e.to_string());
+                        s.secret_baseline.remove(&key);
                     }
                 }
             }
@@ -1160,23 +1268,34 @@ impl Settings {
                 desired.entry(profile_key(name)).or_insert(None);
             }
         }
+        // Если все секреты заведомо совпадают со снимком после загрузки или
+        // успешного сохранения (например, меняются только несекретные поля и
+        // список профилей), хранилище не опрашивается и не изменяется. При
+        // любом изменении, удалении или неизвестном состоянии выполняется
+        // полное сравнение с хранилищем, как раньше.
+        let secrets_known_unchanged = removed.is_empty()
+            && desired.iter().all(|(key, want)| self.secret_baseline.matches(key, want.as_deref()));
         let mut sets = Vec::new();
         let mut deletes = Vec::new();
-        for (key, want) in desired {
-            let current = secrets.get(&key).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("не удалось прочитать пароль «{}» из хранилища: {e}", display_key(&key)),
-                )
-            })?;
-            if current == want {
-                continue;
-            }
-            match want {
-                Some(new) => sets.push(SecretChange::Set { key, old: current, new }),
-                None => {
-                    if let Some(old) = current {
-                        deletes.push(SecretChange::Delete { key, old });
+        if !secrets_known_unchanged {
+            for (key, want) in &desired {
+                let current = secrets.get(key).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("не удалось прочитать пароль «{}» из хранилища: {e}", display_key(key)),
+                    )
+                })?;
+                if &current == want {
+                    continue;
+                }
+                match want {
+                    Some(new) => {
+                        sets.push(SecretChange::Set { key: key.clone(), old: current, new: new.clone() })
+                    }
+                    None => {
+                        if let Some(old) = current {
+                            deletes.push(SecretChange::Delete { key: key.clone(), old });
+                        }
                     }
                 }
             }
@@ -1363,6 +1482,7 @@ impl Settings {
                 )
             })?;
         }
+        self.secret_baseline.replace_from(&desired);
         Ok(())
     }
 }
