@@ -30,9 +30,8 @@ fn service_error(error: Error) -> io::Error {
 }
 
 fn connect() -> io::Result<SecretService<'static>> {
-    let connection = zbus::blocking::connection::Builder::session()
-        .and_then(|builder| builder.method_timeout(Duration::from_secs(5)).build())
-        .map_err(|error| service_error(error.into()))?;
+    let builder = zbus::connection::Builder::session().method_timeout(Duration::from_secs(5));
+    let connection = zbus::block_on(builder.build()).map_err(|error| service_error(error.into()))?;
     SecretService::connect_with_existing(EncryptionType::Dh, connection).map_err(service_error)
 }
 
