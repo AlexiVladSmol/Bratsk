@@ -1259,7 +1259,17 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io;
+    use std::sync::Barrier;
     use std::thread;
+    use tracing_subscriber::prelude::*;
+
+    /// Собирает события `tracing`, испущенные в текущем потоке во время `f`.
+    fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<LogLine>) {
+        let buffer = LogBuffer::new(256);
+        let subscriber = tracing_subscriber::registry().with(buffer.layer());
+        let result = tracing::subscriber::with_default(subscriber, f);
+        (result, buffer.since(0))
+    }
 
     fn make_app(engine: Arc<Engine>, shutdown: Arc<ShutdownController>, dir: &std::path::Path) -> BratskApp {
         BratskApp {
@@ -1558,16 +1568,14 @@ mod tests {
         std::fs::copy(dir.path().join("journal.json"), restart_dir.path().join("journal.json")).unwrap();
 
         let shutdown = Arc::new(ShutdownController::new(engine.clone()));
-        {
-            let mut deadline = shutdown.deadline.lock().unwrap_or_else(|e| e.into_inner());
-            *deadline = Some(
-                Instant::now()
-                    .checked_sub(SHUTDOWN_BUDGET + Duration::from_secs(1))
-                    .expect("монотонное время должно позволять вычесть бюджет выхода"),
-            );
-        }
+        let first_started = Instant::now();
         let outcome = shutdown.stop_and_wait();
         assert_eq!(outcome, ShutdownOutcome::TimedOut, "истечение бюджета нельзя выдавать за успех");
+        assert!(
+            first_started.elapsed() >= Duration::from_secs(4),
+            "первое ожидание должно использовать бюджет выхода: {:?}",
+            first_started.elapsed()
+        );
         assert_eq!(engine.status(), Status::Stopping, "незавершённый выход остаётся видимым");
         assert_eq!(ops.current(), installed, "откат ещё не применён");
         assert!(journal_exists(dir.path()), "журнал сохраняется до завершения отката");
@@ -1586,8 +1594,13 @@ mod tests {
         assert_eq!(final_status, Status::Stopped);
         assert_eq!(ops.current(), prior);
         assert!(!journal_exists(dir.path()));
-        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        let (completed, final_logs) = capture_logs(|| shutdown.stop_and_wait());
+        assert_eq!(completed, ShutdownOutcome::Completed);
         assert_eq!(engine.status(), Status::Stopped);
+        assert!(
+            final_logs.iter().any(|l| l.level == Level::INFO && l.message.contains("остановлен")),
+            "переход TimedOut → Stopped должен попасть в журнал: {final_logs:?}"
+        );
 
         let restart_ops = FakeOps::new(installed);
         let restarted = make_engine(&rt, restart_dir.path(), restart_ops.clone());
@@ -1870,18 +1883,16 @@ mod tests {
         assert!(journal_exists(dir.path()));
 
         let shutdown = Arc::new(ShutdownController::new(engine.clone()));
-        {
-            let mut deadline = shutdown.deadline.lock().unwrap_or_else(|e| e.into_inner());
-            *deadline = Some(
-                Instant::now()
-                    .checked_sub(SHUTDOWN_BUDGET + Duration::from_secs(1))
-                    .expect("монотонное время должно позволять вычесть бюджет выхода"),
-            );
-        }
+        let started = Instant::now();
         assert_eq!(
             shutdown.end_session(true),
             Some(ShutdownOutcome::TimedOut),
             "истечение бюджета при подтверждении нельзя выдавать за успех"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_secs(4),
+            "подтверждение должно ожидать в пределах бюджета: {:?}",
+            started.elapsed()
         );
         assert!(restore_gate.wait_reached(Duration::from_secs(5)), "откат должен быть запущен");
         assert_eq!(engine.status(), Status::Stopping, "незавершённый выход остаётся видимым");
@@ -2086,5 +2097,237 @@ mod tests {
         shutdown.request_close();
         assert!(shutdown.close_requested());
         assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+    }
+
+    /// Пункт 3 ревью: после первого `TimedOut` повторный вызов с итоговым
+    /// `Completed` и `Status::Failed` обязан записать ошибку отката в журнал.
+    /// Повторный выход после этого не дублирует ошибку и не повторяет откат.
+    #[test]
+    fn timed_out_then_final_failed_is_logged_without_suppressing_error() {
+        let rt = runtime();
+        let dir = TempDir::new("timeout-then-failed");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let restore_gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |s| s == &prior, restore_gate.clone());
+        }
+        ops.fail_next_write(
+            {
+                let prior = prior.clone();
+                move |s| s == &prior
+            },
+            io::ErrorKind::PermissionDenied,
+            "синтетический отказ восстановления",
+        );
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(journal_exists(dir.path()));
+
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let first_started = Instant::now();
+        assert_eq!(
+            shutdown.stop_and_wait(),
+            ShutdownOutcome::TimedOut,
+            "первый выход должен упереться в общий бюджет"
+        );
+        assert!(
+            first_started.elapsed() >= Duration::from_secs(4),
+            "первое ожидание должно использовать бюджет выхода: {:?}",
+            first_started.elapsed()
+        );
+        assert!(restore_gate.wait_reached(Duration::from_secs(1)), "откат должен быть запущен");
+        assert_eq!(engine.status(), Status::Stopping);
+        assert_eq!(ops.current(), installed, "до завершения отката прокси ещё наш");
+        assert!(journal_exists(dir.path()), "журнал сохраняется до завершения отката");
+
+        // Отпускаем восстановление: попытка завершается ошибкой отката.
+        restore_gate.release();
+        let final_status = wait_inactive(&engine, Duration::from_secs(5));
+        let expected_error = match &final_status {
+            Status::Failed(message) => message.clone(),
+            other => panic!("ожидался Status::Failed после ошибки отката: {other:?}"),
+        };
+        assert_eq!(ops.current(), installed, "неудачная запись не восстановила прокси");
+        assert!(journal_exists(dir.path()), "журнал остаётся для восстановления при запуске");
+
+        let (second, logs) = capture_logs(|| shutdown.stop_and_wait());
+        assert_eq!(second, ShutdownOutcome::Completed, "задача остановки завершилась");
+        assert_eq!(engine.status(), final_status, "итоговый Failed сохраняется");
+        assert!(
+            logs.iter().any(|l| l.level == Level::ERROR && l.message.contains(&expected_error)),
+            "итоговая ошибка отката после TimedOut должна попасть в журнал: {logs:?}"
+        );
+
+        let (third, repeated_logs) = capture_logs(|| shutdown.stop_and_wait());
+        assert_eq!(third, ShutdownOutcome::Completed);
+        assert!(
+            repeated_logs.iter().all(|l| l.level != Level::ERROR),
+            "повторный выход не должен дублировать ошибку отката: {repeated_logs:?}"
+        );
+        assert_eq!(
+            ops.writes(),
+            vec![installed, prior],
+            "после TimedOut и ошибки откат не должен повторяться"
+        );
+    }
+
+    /// Конкурентные запросы выхода делят один общий дедлайн: все получают
+    /// `TimedOut` примерно по истечении одного бюджета, а не последовательных
+    /// ожиданий; откат запускается ровно один раз.
+    #[test]
+    fn concurrent_stop_requests_share_one_timed_out_budget_and_rollback() {
+        let rt = runtime();
+        let dir = TempDir::new("concurrent-timeout");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        let restore_gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |s| s == &prior, restore_gate.clone());
+        }
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+
+        let requests = 3;
+        let barrier = Arc::new(Barrier::new(requests));
+        let mut handles = Vec::new();
+        for _ in 0..requests {
+            let shutdown = shutdown.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let started = Instant::now();
+                let outcome = shutdown.stop_and_wait();
+                (outcome, started.elapsed())
+            }));
+        }
+
+        assert!(restore_gate.wait_reached(Duration::from_secs(5)), "откат должен начаться");
+        assert_eq!(engine.status(), Status::Stopping);
+        assert_eq!(ops.current(), installed);
+        assert!(journal_exists(dir.path()));
+        assert!(engine.start(&test_settings()).is_err(), "во время выхода новый запуск запрещён");
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (outcome, elapsed) in &results {
+            assert_eq!(*outcome, ShutdownOutcome::TimedOut, "общий бюджет истёк для всех запросов");
+            assert!(
+                *elapsed >= Duration::from_secs(4),
+                "ожидание должно идти в пределах бюджета: {elapsed:?}"
+            );
+            assert!(
+                *elapsed < Duration::from_secs(8),
+                "запросы не должны ждать последовательно: {elapsed:?}"
+            );
+        }
+        let repeated_started = Instant::now();
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::TimedOut);
+        assert!(
+            repeated_started.elapsed() < Duration::from_secs(1),
+            "повторный запрос не должен продлевать дедлайн: {:?}",
+            repeated_started.elapsed()
+        );
+        assert_eq!(engine.status(), Status::Stopping);
+        assert!(journal_exists(dir.path()));
+        assert_eq!(
+            ops.writes(),
+            vec![installed.clone(), prior.clone()],
+            "откат должен быть запущен ровно один раз"
+        );
+
+        restore_gate.release();
+        let final_status = wait_inactive(&engine, Duration::from_secs(5));
+        assert_eq!(final_status, Status::Stopped);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(ops.writes(), vec![installed, prior]);
+    }
+
+    /// Новый сеанс после истёкшего дедлайна получает свежий общий бюджет,
+    /// даже если его остановку одновременно запрашивают несколько потоков:
+    /// старый дедлайн не вызывает мгновенный `TimedOut`, откат один на сеанс.
+    #[test]
+    fn concurrent_stop_after_new_session_gets_fresh_shared_budget() {
+        let rt = runtime();
+        let dir = TempDir::new("fresh-budget-concurrent");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        let gate1 = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |s| s == &prior, gate1.clone());
+        }
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::TimedOut);
+        assert!(gate1.wait_reached(Duration::from_secs(1)));
+        gate1.release();
+        assert_eq!(wait_inactive(&engine, Duration::from_secs(5)), Status::Stopped);
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+
+        // Новый сеанс сразу после истёкшего дедлайна.
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed2 = ops.current();
+        assert_ne!(installed2, prior);
+        assert!(journal_exists(dir.path()));
+        let gate2 = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |s| s == &prior, gate2.clone());
+        }
+
+        let requests = 3;
+        let barrier = Arc::new(Barrier::new(requests));
+        let mut handles = Vec::new();
+        for _ in 0..requests {
+            let shutdown = shutdown.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let started = Instant::now();
+                let outcome = shutdown.stop_and_wait();
+                (outcome, started.elapsed())
+            }));
+        }
+        assert!(gate2.wait_reached(Duration::from_secs(5)), "откат нового сеанса должен начаться");
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (outcome, elapsed) in &results {
+            assert_eq!(*outcome, ShutdownOutcome::TimedOut);
+            assert!(
+                *elapsed >= Duration::from_secs(4),
+                "новый сеанс обязан получить свежий бюджет, а не старый дедлайн: {elapsed:?}"
+            );
+            assert!(
+                *elapsed < Duration::from_secs(8),
+                "запросы не должны ждать последовательно: {elapsed:?}"
+            );
+        }
+        gate2.release();
+        assert_eq!(wait_inactive(&engine, Duration::from_secs(5)), Status::Stopped);
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(
+            ops.writes(),
+            vec![installed, prior.clone(), installed2, prior],
+            "должен быть ровно один откат на сеанс при конкурентных запросах"
+        );
+        assert!(!journal_exists(dir.path()));
     }
 }
