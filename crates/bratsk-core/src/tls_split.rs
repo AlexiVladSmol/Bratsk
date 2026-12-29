@@ -223,10 +223,213 @@ fn word(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::task::Waker;
 
+    use tokio::io::ReadBuf;
+
     use super::*;
+
+    /// Точный учёт крупных выделений текущего потока для проверок памяти.
+    /// Нужен `unsafe impl GlobalAlloc` как минимальная обёртка над `System`:
+    /// иначе нельзя отличить раннее выделение 16-КиБ буфера от 8-КиБ буфера
+    /// `tokio::io::copy` и проверить освобождение до длительной пересылки.
+    mod alloc_probe {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        pub const LARGE: usize = 12 * 1024;
+
+        #[derive(Clone, Copy)]
+        struct State {
+            enabled: bool,
+            live: usize,
+            peak: usize,
+            allocs: usize,
+            deallocs_without_live: usize,
+        }
+
+        impl State {
+            const EMPTY: Self =
+                Self { enabled: false, live: 0, peak: 0, allocs: 0, deallocs_without_live: 0 };
+        }
+
+        thread_local! {
+            static STATE: Cell<State> = const { Cell::new(State::EMPTY) };
+        }
+
+        fn update(f: impl FnOnce(&mut State)) {
+            let _ = STATE.try_with(|cell| {
+                let mut state = cell.get();
+                f(&mut state);
+                cell.set(state);
+            });
+        }
+
+        struct Allocator;
+
+        unsafe impl GlobalAlloc for Allocator {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let ptr = unsafe { System.alloc(layout) };
+                if !ptr.is_null() && layout.size() >= LARGE {
+                    update(|state| {
+                        if state.enabled {
+                            state.live = state.live.saturating_add(layout.size());
+                            state.peak = state.peak.max(state.live);
+                            state.allocs += 1;
+                        }
+                    });
+                }
+                ptr
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                if layout.size() >= LARGE {
+                    update(|state| {
+                        if state.enabled {
+                            if state.live >= layout.size() {
+                                state.live -= layout.size();
+                            } else {
+                                state.deallocs_without_live += 1;
+                            }
+                        }
+                    });
+                }
+                unsafe { System.dealloc(ptr, layout) };
+            }
+        }
+
+        #[global_allocator]
+        static ALLOCATOR: Allocator = Allocator;
+
+        #[derive(Debug)]
+        pub struct Snapshot {
+            pub live: usize,
+            pub peak: usize,
+            pub allocs: usize,
+            pub deallocs_without_live: usize,
+        }
+
+        pub struct Guard;
+
+        impl Guard {
+            pub fn snapshot(&self) -> Snapshot {
+                let mut snapshot = Snapshot { live: 0, peak: 0, allocs: 0, deallocs_without_live: 0 };
+                let _ = STATE.try_with(|cell| {
+                    let state = cell.get();
+                    snapshot = Snapshot {
+                        live: state.live,
+                        peak: state.peak,
+                        allocs: state.allocs,
+                        deallocs_without_live: state.deallocs_without_live,
+                    };
+                });
+                snapshot
+            }
+        }
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                update(|state| *state = State::EMPTY);
+            }
+        }
+
+        pub fn guard() -> Guard {
+            update(|state| *state = State { enabled: true, ..State::EMPTY });
+            Guard
+        }
+    }
+
+    /// Читатель, который отдаёт подготовленные байты, а затем остаётся
+    /// ожидающим (как активное длинное соединение), не завершая поток.
+    struct PendingAfterReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        max_chunk: usize,
+    }
+
+    impl<'a> PendingAfterReader<'a> {
+        fn new(data: &'a [u8], max_chunk: usize) -> Self {
+            Self { data, pos: 0, max_chunk }
+        }
+    }
+
+    impl AsyncRead for PendingAfterReader<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.as_mut().get_mut();
+            if this.pos >= this.data.len() {
+                return Poll::Pending;
+            }
+            let n = (this.data.len() - this.pos).min(buf.remaining()).min(this.max_chunk);
+            buf.put_slice(&this.data[this.pos..this.pos + n]);
+            this.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Писатель без накопления вывода в куче: сверяет каждый байт с ожидаемым
+    /// заранее буфером и при необходимости сообщает прогресс наружу.
+    struct VerifiedWriter<'a> {
+        expected: &'a [u8],
+        pos: usize,
+        mismatch: Option<usize>,
+        progress: Option<Arc<AtomicUsize>>,
+    }
+
+    impl<'a> VerifiedWriter<'a> {
+        fn new(expected: &'a [u8]) -> Self {
+            Self { expected, pos: 0, mismatch: None, progress: None }
+        }
+
+        fn with_progress(expected: &'a [u8], progress: Arc<AtomicUsize>) -> Self {
+            Self { expected, pos: 0, mismatch: None, progress: Some(progress) }
+        }
+
+        fn assert_matches(&self, context: &str) {
+            assert_eq!(self.mismatch, None, "{context}: искажение данных с позиции {:?}", self.mismatch);
+            assert_eq!(
+                self.pos,
+                self.expected.len(),
+                "{context}: передано {} из {} байт",
+                self.pos,
+                self.expected.len()
+            );
+        }
+    }
+
+    impl AsyncWrite for VerifiedWriter<'_> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.as_mut().get_mut();
+            let n = buf.len();
+            if this.pos + n > this.expected.len() || this.expected[this.pos..this.pos + n] != *buf {
+                this.mismatch.get_or_insert(this.pos);
+            }
+            this.pos += n;
+            if let Some(progress) = &this.progress {
+                progress.fetch_add(n, Ordering::Relaxed);
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 
     fn hello() -> Vec<u8> {
         let host = b"video.example.test";
@@ -532,5 +735,215 @@ mod tests {
         expected.extend_from_slice(&with_tail[input.len()..input.len() + tail_accept]);
         assert_eq!(writer.written, expected);
         assert_eq!(report.iter().sum::<u64>(), input.len() as u64 + tail_accept as u64);
+    }
+
+    /// ClientHello с валидным SNI и расширением-заполнителем до `body_size`
+    /// байт в записи (без 5-байтного TLS-заголовка).
+    fn hello_with_padding(body_size: usize) -> Vec<u8> {
+        let host = b"video.example.test";
+        // Заголовок рукопожатия (4) + version/random (34) + session_id_len (1)
+        // + cipher_suites (4) + compression (2) + extensions_len (2)
+        // + SNI extension (4 + 5 + host).
+        let minimal_body = 56 + host.len();
+        assert!(body_size > minimal_body + 4);
+        let padding_ext_total = body_size - minimal_body;
+        let padding_len = padding_ext_total - 4;
+        let extensions_len = 9 + host.len() + padding_ext_total;
+
+        let mut payload = Vec::with_capacity(body_size - 4);
+        payload.extend_from_slice(&[3, 3]);
+        payload.extend_from_slice(&[0; 32]);
+        payload.push(0);
+        payload.extend_from_slice(&[0, 2, 0x13, 0x01]);
+        payload.extend_from_slice(&[1, 0]);
+        payload.extend_from_slice(&(extensions_len as u16).to_be_bytes());
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(&((host.len() + 5) as u16).to_be_bytes());
+        payload.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        payload.extend_from_slice(host);
+        payload.extend_from_slice(&[0, 21]);
+        payload.extend_from_slice(&(padding_len as u16).to_be_bytes());
+        payload.resize(payload.len() + padding_len, 0);
+        assert_eq!(payload.len(), body_size - 4);
+
+        let mut record = vec![0x16, 3, 3];
+        record.extend_from_slice(&(body_size as u16).to_be_bytes());
+        record.push(1);
+        record.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        record.extend_from_slice(&payload);
+        assert_eq!(record.len(), body_size + 5);
+        record
+    }
+
+    /// Разбирает последовательность TLS-заголовков (в том числе неполную
+    /// последнюю запись) и возвращает только полезную нагрузку записей.
+    fn tls_record_bodies(mut data: &[u8]) -> Vec<u8> {
+        let mut bodies = Vec::new();
+        while !data.is_empty() {
+            assert!(data.len() >= 5, "недостаточно байт для TLS-заголовка: {data:?}");
+            assert_eq!(data[0], 0x16, "ожидался TLS-заголовок записи: {data:?}");
+            let len = u16::from_be_bytes([data[3], data[4]]) as usize;
+            let available = len.min(data.len() - 5);
+            bodies.extend_from_slice(&data[5..5 + available]);
+            data = &data[5 + available..];
+        }
+        bodies
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn short_and_ordinary_streams_do_not_allocate_large_tls_prefix() {
+        let cases: [&[u8]; 6] = [
+            b"",
+            b"a",
+            b"ab",
+            b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            &[0x16, 3],
+            &[0x16, 3, 3, 0, 1, 2],
+        ];
+        for input in cases {
+            let guard = alloc_probe::guard();
+            let mut reader = input;
+            let mut writer = ScriptedWriter::new(usize::MAX);
+            let reported = Cell::new(0u64);
+            let count = {
+                let mut report = |n: u64| reported.set(reported.get() + n);
+                forward_with_report(&mut reader, &mut writer, &mut report).await.unwrap()
+            };
+            let snapshot = guard.snapshot();
+            assert_eq!(count, input.len() as u64, "input={input:?}");
+            assert_eq!(reported.get(), input.len() as u64, "input={input:?}");
+            assert_eq!(writer.written, input, "input={input:?}");
+            assert_eq!(snapshot.live, 0, "input={input:?}: {snapshot:?}");
+            assert_eq!(snapshot.peak, 0, "input={input:?}: раннее выделение крупного буфера: {snapshot:?}");
+            assert_eq!(snapshot.allocs, 0, "input={input:?}: крупные выделения: {snapshot:?}");
+            assert_eq!(snapshot.deallocs_without_live, 0, "input={input:?}: {snapshot:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn incomplete_inputs_preserve_payload_and_report_original_bytes() {
+        for input in [&b"a"[..], b"abc", b"\x16\x03", &[0x16, 3, 3, 0, 10, 1]] {
+            let mut reader = input;
+            let mut writer = ScriptedWriter::new(usize::MAX);
+            let reported = Cell::new(0u64);
+            let count = {
+                let mut report = |n: u64| reported.set(reported.get() + n);
+                forward_with_report(&mut reader, &mut writer, &mut report).await.unwrap()
+            };
+            assert_eq!(count, input.len() as u64, "input={input:?}");
+            assert_eq!(reported.get(), input.len() as u64, "input={input:?}");
+            assert_eq!(writer.written, input, "input={input:?}");
+        }
+
+        // Валидный заголовок с обещанной длиной 10, но тело оборвано на EOF.
+        let incomplete = [0x16, 3, 3, 0, 10, 1, 0, 0, 0];
+        let mut reader = &incomplete[..];
+        let mut writer = ScriptedWriter::new(usize::MAX);
+        let reported = Cell::new(0u64);
+        let count = {
+            let mut report = |n: u64| reported.set(reported.get() + n);
+            forward_with_report(&mut reader, &mut writer, &mut report).await.unwrap()
+        };
+        assert_eq!(count, incomplete.len() as u64);
+        assert_eq!(reported.get(), incomplete.len() as u64);
+        assert_eq!(tls_record_bodies(&writer.written), &incomplete[5..]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn large_tls_hello_is_split_and_large_prefix_is_released_during_long_copy() {
+        const BODY_SIZE: usize = 15_000;
+        let input = hello_with_padding(BODY_SIZE);
+        let (first, second) = split(&input).unwrap();
+        assert_eq!([&first[5..], &second[5..]].concat(), input[5..]);
+        assert_eq!(word(&first[3..5]).unwrap() + word(&second[3..5]).unwrap(), BODY_SIZE);
+        let expected = [first.as_slice(), second.as_slice()].concat();
+
+        let guard = alloc_probe::guard();
+        let mut reader = PendingAfterReader::new(&input, 1024);
+        let mut writer = VerifiedWriter::new(&expected);
+        let reported = Cell::new(0u64);
+        let mut report = |n: u64| reported.set(reported.get() + n);
+        let (outcome, snapshot) = {
+            let mut future = std::pin::pin!(forward_with_report(&mut reader, &mut writer, &mut report));
+            let outcome = poll_to_pending(future.as_mut());
+            let snapshot = guard.snapshot();
+            (outcome, snapshot)
+        };
+
+        assert!(matches!(outcome, Poll::Pending), "forward должен ждать продолжения передачи");
+        assert_eq!(reported.get(), input.len() as u64);
+        writer.assert_matches("большой TLS ClientHello");
+        assert_eq!(
+            snapshot.live, 0,
+            "буфер префикса должен быть освобождён до tokio::io::copy: {snapshot:?}"
+        );
+        assert_eq!(snapshot.deallocs_without_live, 0, "{snapshot:?}");
+    }
+
+    async fn wait_progress(progress: &AtomicUsize, target: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while progress.load(Ordering::Relaxed) < target {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("потоки не дошли до длительной пересылки");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_number_of_active_ordinary_and_tls_tunnels_keep_no_large_prefix_buffers() {
+        const CONNECTIONS: usize = 32;
+        const BODY_SIZE: usize = 15_000;
+
+        let hello = hello_with_padding(BODY_SIZE);
+        let (first, second) = split(&hello).unwrap();
+        let split_hello = [first.as_slice(), second.as_slice()].concat();
+        let plain = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n".to_vec();
+
+        let tls_cases: Vec<(Vec<u8>, Vec<u8>)> =
+            (0..CONNECTIONS).map(|_| (hello.clone(), split_hello.clone())).collect();
+        let plain_cases: Vec<Vec<u8>> = (0..CONNECTIONS).map(|_| plain.clone()).collect();
+        let progress = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        let guard = alloc_probe::guard();
+        for (input, expected) in tls_cases {
+            let progress = progress.clone();
+            handles.push(tokio::spawn(async move {
+                let mut reader = PendingAfterReader::new(&input, 1024);
+                let mut writer = VerifiedWriter::with_progress(&expected, progress);
+                let mut report = |_: u64| {};
+                let _ = forward_with_report(&mut reader, &mut writer, &mut report).await;
+            }));
+        }
+        wait_progress(&progress, CONNECTIONS * split_hello.len()).await;
+        let tls_snapshot = guard.snapshot();
+        assert_eq!(tls_snapshot.live, 0, "{CONNECTIONS} TLS-туннелей: {tls_snapshot:?}");
+        assert_eq!(tls_snapshot.deallocs_without_live, 0, "{tls_snapshot:?}");
+
+        progress.store(0, Ordering::Relaxed);
+        for input in plain_cases {
+            let progress = progress.clone();
+            handles.push(tokio::spawn(async move {
+                let mut reader = PendingAfterReader::new(&input, 1024);
+                let mut writer = VerifiedWriter::with_progress(&input, progress);
+                let mut report = |_: u64| {};
+                let _ = forward_with_report(&mut reader, &mut writer, &mut report).await;
+            }));
+        }
+        wait_progress(&progress, CONNECTIONS * plain.len()).await;
+        let plain_snapshot = guard.snapshot();
+        assert_eq!(plain_snapshot.live, 0, "{CONNECTIONS} обычных туннелей: {plain_snapshot:?}");
+        assert_eq!(
+            plain_snapshot.allocs, tls_snapshot.allocs,
+            "обычные туннели не должны добавлять крупных выделений: {plain_snapshot:?}"
+        );
+        assert_eq!(plain_snapshot.deallocs_without_live, 0, "{plain_snapshot:?}");
+
+        for handle in handles {
+            handle.abort();
+        }
     }
 }
