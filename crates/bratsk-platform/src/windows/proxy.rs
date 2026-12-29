@@ -68,51 +68,67 @@ impl Registry for HkcuRegistry {
 
 pub(super) fn read() -> io::Result<SystemProxyState> {
     let k = key()?;
-    Ok(read_from(&HkcuRegistry(k)))
+    read_from(&HkcuRegistry(k))
 }
 
-fn read_from(registry: &impl Registry) -> SystemProxyState {
-    let opt = |name: &str| registry.get_string(name).ok().flatten().filter(|s| !s.is_empty());
-    SystemProxyState {
-        enabled: registry.get_u32(PROXY_ENABLE).ok().flatten().unwrap_or(0) != 0,
-        server: opt(PROXY_SERVER),
-        bypass: opt(PROXY_OVERRIDE),
-        auto_config_url: opt(AUTO_CONFIG_URL),
+fn read_from(registry: &impl Registry) -> io::Result<SystemProxyState> {
+    let opt = |name: &str| -> io::Result<Option<String>> {
+        Ok(registry.get_string(name)?.filter(|s| !s.is_empty()))
+    };
+    Ok(SystemProxyState {
+        enabled: registry.get_u32(PROXY_ENABLE)?.unwrap_or(0) != 0,
+        server: opt(PROXY_SERVER)?,
+        bypass: opt(PROXY_OVERRIDE)?,
+        auto_config_url: opt(AUTO_CONFIG_URL)?,
         ..Default::default()
-    }
+    })
 }
 
 pub(super) fn write(s: &SystemProxyState) -> io::Result<()> {
     validate(s)?;
     let k = key()?;
-    write_to(&HkcuRegistry(k), s)?;
-    notify();
-    Ok(())
+    let mut changed = false;
+    let result = write_to(&HkcuRegistry(k), s, &mut changed);
+    // Уведомляем WinINet и после сбоя: если часть реестра уже изменена, в нём
+    // осталось безопасное состояние, о котором нужно сообщить приложениям.
+    if result.is_ok() || changed {
+        notify();
+    }
+    result
 }
 
 fn validate(s: &SystemProxyState) -> io::Result<()> {
     if s.gnome.is_some() || s.kde.is_some() {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "журнал относится к Linux, а не к Windows"));
     }
-    if s.enabled && s.server.as_deref().is_none_or(|server| server.trim().is_empty()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "нельзя включить системный прокси Windows без адреса прокси",
-        ));
-    }
     Ok(())
 }
 
-fn write_to(registry: &impl Registry, s: &SystemProxyState) -> io::Result<()> {
+/// Снимок включённого прокси без адреса (например, оставленный другой
+/// программой) восстанавливаем выключенным: остальные поля сохраняются, но
+/// `ProxyEnable = 1` без `ProxyServer` не записывается.
+fn effective_enabled(s: &SystemProxyState) -> bool {
+    let has_server = s.server.as_deref().is_some_and(|server| !server.trim().is_empty());
+    if s.enabled && !has_server {
+        tracing::warn!("снимок системного прокси Windows включён без адреса — записываю выключенным");
+        false
+    } else {
+        s.enabled
+    }
+}
+
+fn write_to(registry: &impl Registry, s: &SystemProxyState, changed: &mut bool) -> io::Result<()> {
     validate(s)?;
+    let enabled = effective_enabled(s);
     // Сначала выключаем прокси: старый адрес не остаётся активным, пока
     // меняются параметры, а новый включится только после их подготовки.
     // Это также безопасно для исходно включённого прокси и его отката.
     registry.set_u32(PROXY_ENABLE, 0)?;
+    *changed = true;
     registry.set_string(PROXY_SERVER, s.server.as_deref())?;
     registry.set_string(PROXY_OVERRIDE, s.bypass.as_deref())?;
     registry.set_string(AUTO_CONFIG_URL, s.auto_config_url.as_deref())?;
-    if s.enabled {
+    if enabled {
         registry.set_u32(PROXY_ENABLE, 1)?;
     }
     Ok(())
