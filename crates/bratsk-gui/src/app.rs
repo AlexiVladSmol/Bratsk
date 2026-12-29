@@ -5,6 +5,7 @@
 //! └ низ: окно лога (фильтр, поиск, очистка, сохранение в файл)    ┘
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use bratsk_app::engine::ShutdownOutcome;
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
+use bratsk_core::inbound::check_listen_policy;
 use bratsk_core::ProxyKind;
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemOps};
@@ -254,6 +256,14 @@ enum Check {
     Done(Result<Duration, String>),
 }
 
+/// Запрос разового согласия на запуск с конкретным внешним адресом.
+/// Согласие не сохраняется и не переносится на другой профиль или адрес.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExternalStartRequest {
+    listen: SocketAddr,
+    profile: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogFilter {
     Errors,
@@ -304,6 +314,8 @@ pub struct BratskApp {
     log_search: String,
 
     notice: Option<(String, bool, Instant)>,
+    /// Ожидающее разовое согласие на запуск с внешним адресом.
+    pending_external_start: Option<ExternalStartRequest>,
 }
 
 impl BratskApp {
@@ -347,6 +359,7 @@ impl BratskApp {
             log_filter: LogFilter::Info,
             log_search: String::new(),
             notice: None,
+            pending_external_start: None,
         }
     }
 
@@ -373,6 +386,124 @@ impl BratskApp {
             (Some(f), Some(i)) => *f != ProfileForm::from_profile(&self.settings.profiles[i]),
             (Some(_), None) => true,
             _ => false,
+        }
+    }
+
+    fn request_start(&mut self) {
+        if self.shutdown.close_requested() {
+            self.pending_external_start = None;
+            self.notify("Приложение завершает работу — запуск отменён", true);
+            return;
+        }
+        let Some(profile) = self.settings.active().map(|p| p.name.clone()) else {
+            self.pending_external_start = None;
+            self.notify("не выбран профиль подключения", true);
+            return;
+        };
+        let listen = self.settings.listen;
+        if check_listen_policy(listen, false).is_err() {
+            // Разовое согласие: адрес и профиль фиксируются в запросе и
+            // сверяются перед запуском; в настройках ничего не сохраняется.
+            self.pending_external_start = Some(ExternalStartRequest { listen, profile });
+            return;
+        }
+        self.pending_external_start = None;
+        if self.shutdown.close_requested() {
+            self.notify("Приложение завершает работу — запуск отменён", true);
+            return;
+        }
+        if let Err(e) = self.engine.start(&self.settings) {
+            self.notify(e, true);
+        }
+    }
+
+    fn external_consent_modal(&mut self, ctx: &egui::Context) {
+        let Some(req) = self.pending_external_start.clone() else { return };
+        if self.shutdown.close_requested() {
+            self.pending_external_start = None;
+            self.notify("Приложение завершает работу — запуск отменён", true);
+            return;
+        }
+        if self.settings.listen != req.listen
+            || self.settings.active_profile.as_deref() != Some(req.profile.as_str())
+        {
+            self.pending_external_start = None;
+            self.notify(
+                "Адрес или профиль изменились — подтвердите разрешение на внешний доступ заново",
+                true,
+            );
+            return;
+        }
+
+        let mut decision = None;
+        let response = egui::Modal::new(egui::Id::unique("external_access_confirm")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("Внешний доступ к локальному прокси");
+            ui.add_space(4.0);
+            if req.listen.ip().is_unspecified() {
+                ui.label(format!(
+                    "Адрес {} принимает подключения на всех сетевых интерфейсах этого компьютера.",
+                    req.listen
+                ));
+            } else {
+                ui.label(format!("Адрес {} доступен другим устройствам в сети.", req.listen));
+            }
+            ui.label(format!("Профиль: «{}».", req.profile));
+            ui.colored_label(
+                RED,
+                "Другие устройства смогут подключиться к прокси Bratsk и использовать его \
+                 с вашими учётными данными прокси-сервера.",
+            );
+            ui.label(
+                "Разрешение действует только на этот запуск и не сохраняется. \
+                 При смене профиля или адреса его нужно подтвердить заново.",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Отмена").clicked() {
+                    decision = Some(false);
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new("Разрешить запуск").color(Color32::WHITE)).fill(RED))
+                    .clicked()
+                {
+                    decision = Some(true);
+                }
+            });
+        });
+        if decision.is_none() && response.should_close() {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                self.pending_external_start = None;
+                if self.shutdown.close_requested() {
+                    self.notify("Приложение завершает работу — запуск отменён", true);
+                } else if self.settings.listen != req.listen
+                    || self.settings.active_profile.as_deref() != Some(req.profile.as_str())
+                {
+                    self.notify(
+                        "Адрес или профиль изменились — подтвердите разрешение на внешний доступ заново",
+                        true,
+                    );
+                } else if self.shutdown.close_requested() {
+                    self.notify("Приложение завершает работу — запуск отменён", true);
+                } else if let Err(e) = self.engine.start_with_external_access(&self.settings) {
+                    self.notify(e, true);
+                }
+            }
+            Some(false) => {
+                self.pending_external_start = None;
+                self.notify(
+                    format!(
+                        "Запуск отменён: адрес {} доступен другим устройствам, \
+                         для него требуется явное разрешение",
+                        req.listen
+                    ),
+                    false,
+                );
+            }
+            None => {}
         }
     }
 
@@ -461,6 +592,7 @@ impl BratskApp {
                     ));
                 if start.clicked() {
                     if self.shutdown.close_requested() {
+                        self.pending_external_start = None;
                         self.notify("Приложение завершает работу — запуск отменён", true);
                     } else {
                         if self.form_dirty() {
@@ -469,9 +601,7 @@ impl BratskApp {
                                 false,
                             );
                         }
-                        if let Err(e) = self.engine.start(&self.settings) {
-                            self.notify(e, true);
-                        }
+                        self.request_start();
                     }
                 }
             });
@@ -491,6 +621,7 @@ impl BratskApp {
                             let sel = self.settings.active_profile.as_deref() == Some(&n);
                             if ui.selectable_label(sel, &n).clicked() && !sel {
                                 self.settings.active_profile = Some(n);
+                                self.pending_external_start = None;
                                 self.save_settings();
                             }
                         }
@@ -621,6 +752,7 @@ impl BratskApp {
                     if self.settings.active_profile.as_deref() == Some(&p.name) {
                         self.settings.active_profile = self.settings.profiles.first().map(|p| p.name.clone());
                     }
+                    self.pending_external_start = None;
                     self.checks.remove(&p.name);
                     self.removed.push(p.name.clone());
                     self.form = None;
@@ -807,6 +939,7 @@ impl BratskApp {
                 }
             }
         }
+        self.pending_external_start = None;
         self.form = self.selected.map(|i| ProfileForm::from_profile(&self.settings.profiles[i]));
         if self.save_settings() {
             info!("профиль «{name}» сохранён");
@@ -866,7 +999,10 @@ impl BratskApp {
                         ui.label("Локальный прокси");
                         let mut s = self.settings.listen.to_string();
                         if ui.add(egui::TextEdit::singleline(&mut s).desired_width(180.0)).changed() {
-                            if let Ok(a) = s.trim().parse() {
+                            if let Ok(a) = s.trim().parse::<SocketAddr>() {
+                                if self.settings.listen != a {
+                                    self.pending_external_start = None;
+                                }
                                 self.settings.listen = a;
                                 changed = true;
                             }
@@ -976,12 +1112,14 @@ impl eframe::App for BratskApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.shutdown.close_requested() && !self.close_sent {
             self.close_sent = true;
+            self.pending_external_start = None;
             self.engine.stop();
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.poll();
         // Статус и статистика обновляются из сетевого потока — перерисовываем периодически.
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let ctx = ui.ctx().clone();
+        ctx.request_repaint_after(Duration::from_millis(500));
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("log")
@@ -1004,6 +1142,7 @@ impl eframe::App for BratskApp {
                 self.advanced_section(ui);
             });
         });
+        self.external_consent_modal(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1313,7 +1452,7 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
-mod tests {
+mod shutdown_tests {
     use super::test_support::*;
     use super::*;
     use std::collections::HashMap;
@@ -1399,6 +1538,7 @@ mod tests {
             log_filter: LogFilter::Info,
             log_search: String::new(),
             notice: None,
+            pending_external_start: None,
         }
     }
 
@@ -2492,5 +2632,589 @@ mod tests {
             "должен быть ровно один откат на сеанс при конкурентных запросах"
         );
         assert!(!journal_exists(dir.path()));
+    }
+}
+
+#[cfg(test)]
+mod external_access_tests {
+    //! B05 (#13): сценарии окна без запуска приложения.
+    //!
+    //! Проверяем только состояние окна и `Engine` с имитацией `SystemOps`:
+    //! реальная привязка к wildcard или внешнему адресу не выполняется.
+
+    use super::*;
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use bratsk_app::secrets::MemoryStore;
+    use bratsk_core::ProxyProfile;
+    use bratsk_platform::{RouteSpec, SystemOps, SystemProxyState};
+
+    #[derive(Default)]
+    struct FakeOps {
+        state: Mutex<SystemProxyState>,
+        writes: AtomicUsize,
+    }
+
+    impl SystemOps for FakeOps {
+        fn read_system_proxy(&self) -> io::Result<SystemProxyState> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+        fn write_system_proxy(&self, s: &SystemProxyState) -> io::Result<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            *self.state.lock().unwrap() = s.clone();
+            Ok(())
+        }
+        fn add_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+        fn delete_route(&self, _: &RouteSpec) -> io::Result<()> {
+            Ok(())
+        }
+        fn remove_tun_adapter(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FakeOps {
+        fn is_untouched(&self) -> bool {
+            self.writes.load(Ordering::SeqCst) == 0
+                && *self.state.lock().unwrap() == SystemProxyState::default()
+        }
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "bratsk-gui-test-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn profile(name: &str) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+        }
+    }
+
+    fn settings(listen: SocketAddr, mode: Mode, names: &[&str]) -> Settings {
+        let active = names.first().map(|n| (*n).to_string());
+        Settings {
+            listen,
+            mode,
+            active_profile: active,
+            profiles: names.iter().map(|n| profile(n)).collect(),
+            ..Settings::default()
+        }
+    }
+
+    fn build_app(
+        rt: &tokio::runtime::Runtime,
+        dir: &Path,
+        ops: Arc<FakeOps>,
+        settings: Settings,
+    ) -> BratskApp {
+        let mut engine = Engine::new(rt.handle().clone(), dir.join("state"), ops);
+        engine.protect = false;
+        let engine = Arc::new(engine);
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n))
+            .or(if settings.profiles.is_empty() { None } else { Some(0) });
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.join("settings.toml"),
+            secrets,
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn wait_status(app: &BratskApp, pred: impl Fn(&Status) -> bool, timeout: Duration) -> Status {
+        let started = Instant::now();
+        loop {
+            let s = app.engine.status();
+            if pred(&s) {
+                return s;
+            }
+            assert!(started.elapsed() < timeout, "не дождались статуса, сейчас {s:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn ipv6_loopback_available() -> bool {
+        match std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(l) => {
+                drop(l);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn render_modal(
+        ctx: &egui::Context,
+        app: &mut BratskApp,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(input, |ctx| app.external_consent_modal(ctx));
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    #[test]
+    fn loopback_ipv4_and_ipv6_start_without_consent() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Обычный IPv4 loopback в режиме системного прокси: адрес сервера — 127.0.0.1:port.
+        let dir = TestDir::new("v4");
+        let ops = Arc::new(FakeOps::default());
+        let listen: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+        let mut app = build_app(&rt, dir.path(), ops.clone(), settings(listen, Mode::SystemProxy, &["тест"]));
+        app.request_start();
+        assert!(app.pending_external_start.is_none(), "для 127.0.0.1 согласие не требуется");
+        let st = wait_status(&app, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let running = match st {
+            Status::Running { listen, .. } => listen,
+            other => panic!("ожидали Running, получили {other:?}"),
+        };
+        assert_eq!(running.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let now = ops.state.lock().unwrap().clone();
+        assert!(now.enabled, "системный прокси должен включаться");
+        assert_eq!(now.server.as_deref(), Some(running.to_string().as_str()));
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert_eq!(*ops.state.lock().unwrap(), SystemProxyState::default(), "системный прокси восстановлен");
+
+        // IPv6 loopback (в т.ч. IPv6-only окружение) — без согласия.
+        if !ipv6_loopback_available() {
+            eprintln!("ПРОПУСК GUI IPv6 loopback: ОС не дала открыть [::1]");
+            return;
+        }
+        let dir6 = TestDir::new("v6");
+        let ops6 = Arc::new(FakeOps::default());
+        let listen6: SocketAddr = (Ipv6Addr::LOCALHOST, 0).into();
+        let mut app6 =
+            build_app(&rt, dir6.path(), ops6.clone(), settings(listen6, Mode::SystemProxy, &["тест"]));
+        app6.request_start();
+        assert!(app6.pending_external_start.is_none(), "для [::1] согласие не требуется");
+        let st = wait_status(&app6, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let running = match st {
+            Status::Running { listen, .. } => listen,
+            other => panic!("ожидали Running для [::1], получили {other:?}"),
+        };
+        assert_eq!(running.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let now = ops6.state.lock().unwrap().clone();
+        assert!(now.enabled);
+        assert_eq!(
+            now.server.as_deref(),
+            Some(running.to_string().as_str()),
+            "для [::1] системный прокси должен указывать на [::1]:port"
+        );
+        assert_eq!(app6.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(app6.engine.status(), Status::Stopped);
+        assert_eq!(*ops6.state.lock().unwrap(), SystemProxyState::default());
+    }
+
+    #[test]
+    fn external_and_wildcard_require_one_time_consent_without_side_effects() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cases: Vec<(&str, SocketAddr)> = vec![
+            ("IPv4 wildcard 0.0.0.0", (Ipv4Addr::UNSPECIFIED, 0).into()),
+            ("IPv6 wildcard ::", (Ipv6Addr::UNSPECIFIED, 0).into()),
+            ("внешний IPv4 192.0.2.1", SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0)),
+            ("внешний IPv6 2001:db8::1", SocketAddr::new(IpAddr::V6("2001:db8::1".parse().unwrap()), 0)),
+        ];
+
+        for (label, listen) in cases {
+            let dir = TestDir::new("consent");
+            let ops = Arc::new(FakeOps::default());
+            let initial = settings(listen, Mode::SystemProxy, &["тест"]);
+            let mut app = build_app(&rt, dir.path(), ops.clone(), initial.clone());
+
+            app.request_start();
+            assert_eq!(
+                app.pending_external_start,
+                Some(ExternalStartRequest { listen, profile: "тест".into() }),
+                "{label}: должно быть запрошено разовое согласие"
+            );
+            assert_eq!(app.engine.status(), Status::Stopped, "{label}: без согласия запуск запрещён");
+            assert!(ops.is_untouched(), "{label}: системные настройки не должны меняться");
+            assert_eq!(app.settings.listen, initial.listen, "{label}: адрес не должен меняться");
+            assert!(
+                !app.settings_path.exists(),
+                "{label}: согласие и настройки не должны сохраняться на диск"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_consent_is_reset_on_listen_or_profile_change_and_renders_headless() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("reset");
+        let ops = Arc::new(FakeOps::default());
+        let listen: SocketAddr = (Ipv4Addr::UNSPECIFIED, 0).into();
+        let mut app =
+            build_app(&rt, dir.path(), ops.clone(), settings(listen, Mode::SystemProxy, &["тест", "второй"]));
+
+        app.request_start();
+        assert!(app.pending_external_start.is_some());
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ctx| app.external_consent_modal(ctx));
+        out.textures_delta.clear();
+        assert!(app.pending_external_start.is_some(), "без решения согласие остаётся ожидающим");
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        // Смена адреса сбрасывает согласие и не запускает прокси.
+        app.settings.listen = "127.0.0.1:0".parse().unwrap();
+        app.external_consent_modal(&ctx);
+        assert!(app.pending_external_start.is_none(), "смена адреса должна сбросить согласие");
+        assert_eq!(app.engine.status(), Status::Stopped);
+        let (msg, is_error, _) = app.notice.clone().expect("должно быть уведомление о сбросе");
+        assert!(is_error && msg.contains("заново"), "неожиданное уведомление: {msg}");
+
+        // Новый запрос и смена профиля снова сбрасывают согласие.
+        app.settings.listen = listen;
+        app.request_start();
+        assert!(app.pending_external_start.is_some());
+        app.settings.active_profile = Some("второй".into());
+        app.external_consent_modal(&ctx);
+        assert!(app.pending_external_start.is_none(), "смена профиля должна сбросить согласие");
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        // Сохранение профиля формой тоже сбрасывает ожидающее согласие.
+        app.request_start();
+        assert!(app.pending_external_start.is_some());
+        app.selected = Some(1);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[1]));
+        app.form.as_mut().unwrap().host = "127.0.0.2".into();
+        app.commit_form();
+        assert!(app.pending_external_start.is_none(), "сохранение формы профиля должно сбрасывать согласие");
+        assert_eq!(app.engine.status(), Status::Stopped);
+    }
+
+    #[test]
+    fn explicit_consent_does_not_persist_and_default_start_still_refuses() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("oneshot");
+        let ops = Arc::new(FakeOps::default());
+        // 192.0.2.1 — внешний адрес из TEST-NET-1; привязка к нему не выполняется
+        // (ОС вернёт ошибку), поэтому wildcard/внешний слушатель не открывается.
+        let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0);
+        let s = settings(listen, Mode::SystemProxy, &["тест"]);
+        let mut app = build_app(&rt, dir.path(), ops.clone(), s.clone());
+
+        app.request_start();
+        assert_eq!(app.pending_external_start, Some(ExternalStartRequest { listen, profile: "тест".into() }));
+        assert!(ops.is_untouched());
+
+        // Путь подтверждения модального окна — явный вызов с разовым разрешением.
+        app.engine
+            .start_with_external_access(&app.settings)
+            .expect("явный запуск должен проходить правило адреса");
+        let st = wait_status(&app, |st| !st.is_active(), Duration::from_secs(5));
+        match st {
+            Status::Failed(msg) => {
+                assert!(!msg.is_empty());
+                assert!(
+                    !msg.contains("доступен другим устройствам"),
+                    "явное разрешение должно обходить правило адреса, получено: {msg}"
+                );
+            }
+            Status::Stopped => {}
+            other => panic!("неожиданный статус после явного запуска на внешнем адресе: {other:?}"),
+        }
+        assert!(ops.is_untouched(), "внешний адрес не должен менять системные настройки");
+
+        // Следующий обычный запрос снова требует согласия: оно не сохранилось.
+        app.request_start();
+        assert_eq!(
+            app.pending_external_start,
+            Some(ExternalStartRequest { listen, profile: "тест".into() }),
+            "согласие должно быть однократным"
+        );
+        assert!(!app.engine.status().is_active());
+
+        // И обычный start движка тоже по-прежнему отказывает.
+        let err = app.engine.start(&s).expect_err("обычный start обязан отказать");
+        assert!(
+            err.contains("доступен другим устройствам") && !err.contains("не удалось занять"),
+            "ожидали отказ правила доступа до привязки, получено: {err}"
+        );
+        assert!(ops.is_untouched());
+        assert!(!app.settings_path.exists(), "разовое согласие не пишется в настройки");
+    }
+
+    #[test]
+    fn start_without_active_profile_is_reported_without_consent() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("noprofile");
+        let ops = Arc::new(FakeOps::default());
+        let listen: SocketAddr = (Ipv4Addr::UNSPECIFIED, 0).into();
+        let mut s = settings(listen, Mode::SystemProxy, &["тест"]);
+        s.active_profile = None;
+        let mut app = build_app(&rt, dir.path(), ops.clone(), s);
+        app.request_start();
+        assert!(app.pending_external_start.is_none());
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+        let (msg, is_error, _) = app.notice.clone().expect("должно быть уведомление");
+        assert!(is_error && msg.contains("профиль"));
+    }
+
+    /// Регрессия #12+#13: после запроса закрытия `request_start` обязан
+    /// отклонить запуск для любого адреса, не создавать и не переносить
+    /// ожидающее согласие, не менять движок, настройки и системный прокси.
+    #[test]
+    fn request_start_after_close_request_rejects_addresses_without_consent_or_side_effects() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cases: Vec<(&str, SocketAddr)> = vec![
+            ("IPv4 loopback 127.0.0.1", (Ipv4Addr::LOCALHOST, 0).into()),
+            ("IPv6 loopback [::1]", (Ipv6Addr::LOCALHOST, 0).into()),
+            ("IPv4 wildcard 0.0.0.0", (Ipv4Addr::UNSPECIFIED, 0).into()),
+            ("IPv6 wildcard ::", (Ipv6Addr::UNSPECIFIED, 0).into()),
+            ("внешний IPv4 192.0.2.1", SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0)),
+            ("внешний IPv6 2001:db8::1", SocketAddr::new(IpAddr::V6("2001:db8::1".parse().unwrap()), 0)),
+        ];
+
+        for (label, listen) in cases {
+            let dir = TestDir::new("close-start");
+            let ops = Arc::new(FakeOps::default());
+            let initial = settings(listen, Mode::SystemProxy, &["тест", "второй"]);
+            let mut app = build_app(&rt, dir.path(), ops.clone(), initial.clone());
+            // Ранее выданное ожидающее согласие для другого адреса/профиля
+            // не должно перенестись на запуск после запроса закрытия.
+            app.pending_external_start = Some(ExternalStartRequest {
+                listen: (Ipv4Addr::UNSPECIFIED, 0).into(),
+                profile: "тест".into(),
+            });
+            app.shutdown.request_close();
+            assert!(app.shutdown.close_requested(), "{label}: запрос закрытия должен быть видим");
+
+            app.request_start();
+
+            assert!(
+                app.pending_external_start.is_none(),
+                "{label}: после запроса закрытия согласие не запрашивается и прежнее сбрасывается"
+            );
+            assert_eq!(app.engine.status(), Status::Stopped, "{label}: движок не должен запускаться");
+            assert_eq!(app.engine.run_generation(), 0, "{label}: поколение запусков не должно меняться");
+            assert!(ops.is_untouched(), "{label}: системный прокси не должен меняться");
+            assert_eq!(app.settings.listen, initial.listen, "{label}: адрес настроек не должен меняться");
+            assert!(
+                !app.settings_path.exists(),
+                "{label}: отклонённый запуск не должен сохранять настройки или согласие"
+            );
+            let (msg, is_error, _) =
+                app.notice.clone().expect("отклонение запуска при закрытии должно быть сообщено");
+            assert!(is_error && msg.contains("завершает работу"), "{label}: неожиданное уведомление: {msg}");
+        }
+    }
+
+    /// Регрессия #12+#13: если согласие на внешний доступ уже ожидалось,
+    /// запрос закрытия до подтверждения сбрасывает его; синтетический клик по
+    /// «Разрешить запуск» после закрытия ничего не запускает и не оставляет
+    /// побочных эффектов.
+    #[test]
+    fn confirming_external_consent_after_close_request_does_not_start() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("close-consent");
+        let ops = Arc::new(FakeOps::default());
+        let listen: SocketAddr = (Ipv4Addr::UNSPECIFIED, 0).into();
+        let mut app = build_app(&rt, dir.path(), ops.clone(), settings(listen, Mode::SystemProxy, &["тест"]));
+
+        app.request_start();
+        assert_eq!(app.pending_external_start, Some(ExternalStartRequest { listen, profile: "тест".into() }));
+
+        // Модальное окно открывается до запроса закрытия, поэтому кнопка
+        // подтверждения реально отрисована и её координаты известны.
+        let ctx = egui::Context::default();
+        // Первый проход создаёт область модального окна, второй рисует
+        // элементы с готовой геометрией и текстовыми примитивами.
+        let _ = render_modal(&ctx, &mut app, Vec::new());
+        let shapes = render_modal(&ctx, &mut app, Vec::new());
+        let center = find_text_center(&shapes, "Разрешить запуск")
+            .expect("в модальном окне должна быть кнопка подтверждения");
+        assert!(app.pending_external_start.is_some(), "до решения согласие остаётся ожидающим");
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        app.shutdown.request_close();
+        assert!(app.shutdown.close_requested());
+
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_modal(&ctx, &mut app, vec![egui::Event::PointerMoved(center)]);
+        let _ = render_modal(&ctx, &mut app, vec![pointer(true)]);
+        let _ = render_modal(&ctx, &mut app, vec![pointer(false)]);
+
+        assert!(app.pending_external_start.is_none(), "закрытие должно сбросить ожидающее согласие");
+        assert_eq!(app.engine.status(), Status::Stopped, "подтверждение после закрытия не запускает движок");
+        assert_eq!(app.engine.run_generation(), 0, "подтверждение после закрытия не должно запускать сеанс");
+        assert!(ops.is_untouched(), "подтверждение после закрытия не меняет системный прокси");
+        assert_eq!(app.settings.listen, listen, "адрес настроек не должен меняться");
+        assert!(!app.settings_path.exists(), "согласие не должно сохраняться на диск");
+        let (msg, is_error, _) =
+            app.notice.clone().expect("отмена подтверждения при закрытии должна быть сообщена");
+        assert!(
+            is_error && msg.contains("завершает работу"),
+            "неожиданное уведомление после закрытия: {msg}"
+        );
+    }
+
+    /// Регрессия #13: согласие для внешнего адреса и профиля не переносится
+    /// на другой профиль или адрес. Смена профиля сбрасывает старое ожидание,
+    /// новый запрос привязывается к новому профилю, а смена адреса на loopback
+    /// не использует прежнее внешнее согласие.
+    #[test]
+    fn pending_consent_is_not_transferred_between_addresses_and_profiles() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = TestDir::new("no-transfer");
+        let ops = Arc::new(FakeOps::default());
+        let external = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0);
+        let mut app = build_app(
+            &rt,
+            dir.path(),
+            ops.clone(),
+            settings(external, Mode::SystemProxy, &["тест", "второй"]),
+        );
+
+        app.request_start();
+        assert_eq!(
+            app.pending_external_start,
+            Some(ExternalStartRequest { listen: external, profile: "тест".into() })
+        );
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        // Смена профиля при том же внешнем адресе сбрасывает старое согласие.
+        let ctx = egui::Context::default();
+        app.settings.active_profile = Some("второй".into());
+        app.external_consent_modal(&ctx);
+        assert!(
+            app.pending_external_start.is_none(),
+            "старое согласие не должно переноситься на новый профиль"
+        );
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+        let (msg, is_error, _) = app.notice.clone().expect("сброс согласия должен быть сообщён");
+        assert!(is_error && msg.contains("заново"), "неожиданное уведомление о смене профиля: {msg}");
+
+        // Новый запрос фиксирует уже новый профиль, а не прежний.
+        app.request_start();
+        assert_eq!(
+            app.pending_external_start,
+            Some(ExternalStartRequest { listen: external, profile: "второй".into() }),
+            "новый запрос согласия должен относиться к текущему профилю"
+        );
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(ops.is_untouched());
+
+        // Смена адреса на loopback не использует внешнее согласие: запуск идёт
+        // как обычный loopback без согласия и с текущим профилем.
+        app.settings.listen = "127.0.0.1:0".parse().unwrap();
+        app.request_start();
+        assert!(
+            app.pending_external_start.is_none(),
+            "для loopback согласие не требуется и старое не переносится"
+        );
+        let st = wait_status(&app, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        match st {
+            Status::Running { profile, listen, .. } => {
+                assert_eq!(profile, "второй", "должен использоваться текущий профиль");
+                assert_eq!(listen.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+            }
+            other => panic!("ожидали Running на loopback, получили {other:?}"),
+        }
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(app.engine.status(), Status::Stopped);
+        assert!(
+            *ops.state.lock().unwrap() == SystemProxyState::default(),
+            "после остановки системный прокси должен быть восстановлен"
+        );
+        assert!(
+            !app.settings_path.exists(),
+            "смена адреса/профиля в памяти не должна писать настройки без сохранения"
+        );
     }
 }
