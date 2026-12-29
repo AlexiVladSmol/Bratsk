@@ -818,6 +818,11 @@ fn unchanged_passwords_do_not_touch_secret_store() {
     changed.save(&path, &store, &[]).unwrap();
 
     assert!(
+        store.gets().is_empty(),
+        "неизменённые пароли не должны читаться из хранилища: {:?}",
+        store.gets()
+    );
+    assert!(
         store.sets().is_empty(),
         "неизменённые пароли не должны записываться в хранилище: {:?}",
         store.sets()
@@ -1102,7 +1107,11 @@ fn save_prepares_and_syncs_before_replace_and_touches_only_changed_secrets() {
 
     assert_eq!(store.sets(), vec![("Bratsk/office".to_string(), NEW_OFFICE.to_string())]);
     assert!(store.deletes().is_empty());
-    assert_eq!(store.gets().len(), 2, "проверяется каждый профиль, но пишется только изменённый");
+    assert_eq!(
+        store.gets(),
+        vec!["Bratsk/office".to_string()],
+        "изменённый профиль проверяется, неизменённый home не читается"
+    );
 
     let reloaded = Settings::load_with(&path, &store, &fs).unwrap();
     assert_eq!(reloaded.listen.port(), 19098);
