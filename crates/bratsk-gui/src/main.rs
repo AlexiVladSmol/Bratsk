@@ -155,6 +155,7 @@ impl RecoveryApp {
         self.confirm = None;
         // Перепроверяем доступность исходных файлов непосредственно перед
         // изменяющим действием, чтобы не опираться на устаревший снимок экрана.
+        let previous = self.cached_flags(ctx);
         let flags = self.refresh_flags(ctx);
         let unavailable = match action {
             RecoveryAction::RecoverPending if !flags.marker => Some(format!(
@@ -169,6 +170,16 @@ impl RecoveryApp {
         };
         if let Some(message) = unavailable {
             self.notice = Some(message);
+            return;
+        }
+        if flags != previous {
+            self.notice = Some(format!(
+                "Действие не выполнено: после подтверждения изменились признаки восстановления \
+                 (маркер: {}, резервная копия: {}); файлы не изменены, пароли не изменены. \
+                 Проверьте актуальные последствия и подтвердите действие заново.",
+                if flags.marker { "найден" } else { "не найден" },
+                if flags.backup { "найдена" } else { "не найдена" },
+            ));
             return;
         }
         let secrets = RecoverySecrets { inner: self.secrets.clone() };

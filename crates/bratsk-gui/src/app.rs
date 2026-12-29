@@ -486,8 +486,6 @@ impl BratskApp {
                         "Адрес или профиль изменились — подтвердите разрешение на внешний доступ заново",
                         true,
                     );
-                } else if self.shutdown.close_requested() {
-                    self.notify("Приложение завершает работу — запуск отменён", true);
                 } else if let Err(e) = self.engine.start_with_external_access(&self.settings) {
                     self.notify(e, true);
                 }
