@@ -119,22 +119,21 @@ fn kill_pids(pids: &[u32]) {
     }
 }
 
-fn kill_group(pid: u32) {
+fn kill_recorded(path: &str) {
+    let alive: Vec<u32> = recorded_pids(path).into_iter().filter(|pid| process_alive(*pid)).collect();
+    kill_pids(&alive);
+}
+
+/// Завершает только собственную группу процессов по её PGID.
+///
+/// Используется встроенный `kill` POSIX-оболочки с явным `--`, чтобы не
+/// зависеть от внешнего `kill`: в procps 3.3.17 (Ubuntu 22.04) команда
+/// `kill -9 -<pgid>` ошибочно разбирается как `kill(0, SIGKILL)` и завершает
+/// группу вызывающего процесса, включая оболочку или runner CI.
+pub fn kill_group(pid: u32) {
     let negative = format!("-{pid}");
-    let _ = Command::new("kill")
-        .args(["-9", &negative])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("kill")
-        .args(["-9", "--", &negative])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("sh")
-        .args(["-c", "kill -9 -- \"$1\" 2>/dev/null || true", "sh", &negative])
+    let _ = Command::new("/bin/sh")
+        .args(["-c", "kill -s KILL -- \"$1\" >/dev/null 2>&1", "sh", &negative])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -164,32 +163,33 @@ pub fn run_worker(worker: &str, envs: &[(&str, &str)], limit: Duration) -> Resul
                 kill_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                kill_group(pid);
                 if let Some(path) = pidfile {
-                    kill_pids(&recorded_pids(path));
+                    kill_recorded(path);
                 }
                 return Err(format!("{worker}: worker не завершился за {limit:?} (зависание)"));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => {
                 kill_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!("{worker}: ошибка ожидания: {e}"));
             }
         }
     }
     let output = child.wait_with_output().map_err(|e| format!("{worker}: чтение вывода: {e}"))?;
-    kill_group(pid);
-    if let Some(path) = pidfile {
-        kill_pids(&recorded_pids(path));
-    }
     if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{worker}: код {:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ))
+        // Успешный worker сам проверил отсутствие потомков; после wait()
+        // повторно сигналить по освобождённому PID нельзя.
+        return Ok(());
     }
+    if let Some(path) = pidfile {
+        kill_recorded(path);
+    }
+    Err(format!(
+        "{worker}: код {:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
 }
