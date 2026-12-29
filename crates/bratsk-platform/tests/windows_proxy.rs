@@ -73,6 +73,7 @@ mod fake_winreg {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Fault {
+        GetValue { name: String },
         SetValue { name: String, value: Option<RegValue> },
         DeleteValue { name: String },
         Notify { option: Option<u32> },
@@ -220,7 +221,12 @@ mod fake_winreg {
 
         pub fn get_value<T: FromRegValue, N: AsRef<OsStr>>(&self, name: N) -> io::Result<T> {
             let name = name.as_ref().to_string_lossy().into_owned();
-            let state = registry();
+            let mut state = registry();
+            let failed = state
+                .take_fault(|fault| matches!(fault, Fault::GetValue { name: expected } if *expected == name));
+            if failed {
+                return Err(permission_denied());
+            }
             let map = state.keys.get(&self.path).ok_or_else(not_found)?;
             let value = map.get(&name).ok_or_else(not_found)?;
             T::from_reg_value(value)
@@ -417,12 +423,35 @@ fn raw_with_extras(state: &SystemProxyState) -> BTreeMap<String, winreg::RegValu
 
 fn seed(state: &SystemProxyState) -> BTreeMap<String, winreg::RegValue> {
     let values = raw_with_extras(state);
+    seed_raw(&values);
+    values
+}
+
+fn seed_raw(values: &BTreeMap<String, winreg::RegValue>) {
     winreg::test_seed(KEY, values.clone());
     winreg::test_seed_extra_key(
         OTHER_KEY,
         BTreeMap::from([("DefaultConnectionSettings".into(), winreg::RegValue::Sz("synthetic".into()))]),
     );
+}
+
+fn legacy_enabled_raw(server: Option<&str>) -> BTreeMap<String, winreg::RegValue> {
+    let mut values = extra_values();
+    values.insert("ProxyEnable".into(), winreg::RegValue::Dword(1));
+    if let Some(server) = server {
+        values.insert("ProxyServer".into(), winreg::RegValue::Sz(server.into()));
+    }
+    values.insert("ProxyOverride".into(), winreg::RegValue::Sz("<local>;*.corp.invalid".into()));
+    values.insert("AutoConfigURL".into(), winreg::RegValue::Sz("http://wpad.invalid/proxy.pac".into()));
     values
+}
+
+fn legacy_enabled_cases() -> Vec<(&'static str, BTreeMap<String, winreg::RegValue>)> {
+    vec![
+        ("отсутствует ProxyServer", legacy_enabled_raw(None)),
+        ("пустой ProxyServer", legacy_enabled_raw(Some(""))),
+        ("пробельный ProxyServer", legacy_enabled_raw(Some("   "))),
+    ]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -471,6 +500,26 @@ fn assert_extras_preserved(
             "{context}: шаг {index} {:?} изменил сторонние настройки",
             record.kind
         );
+    }
+}
+
+fn assert_only_allowed_active(
+    ops: &[winreg::OpRecord],
+    extras: &BTreeMap<String, winreg::RegValue>,
+    allowed: &[ManagedSnapshot],
+    context: &str,
+) {
+    assert_extras_preserved(ops, extras, context);
+    for (index, record) in ops.iter().enumerate() {
+        let state = managed(&record.after);
+        if state.enabled {
+            assert!(
+                allowed.contains(&state),
+                "{context}: шаг {index} {:?} (failed={}) оставил недопустимый активный прокси: {state:?}; допустимые: {allowed:?}",
+                record.kind,
+                record.failed
+            );
+        }
     }
 }
 
@@ -630,6 +679,10 @@ fn journal_path(dir: &std::path::Path) -> PathBuf {
     dir.join("journal.json")
 }
 
+fn get_fault(name: &str) -> winreg::Fault {
+    winreg::Fault::GetValue { name: name.into() }
+}
+
 fn set_fault(name: &str) -> winreg::Fault {
     winreg::Fault::SetValue { name: name.into(), value: None }
 }
@@ -655,7 +708,8 @@ fn read_maps_registry_values_and_ignores_empty_strings() {
     custom.insert("ProxyOverride".into(), winreg::RegValue::Sz(String::new()));
     winreg::test_seed(KEY, custom);
     let read = proxy::read().unwrap();
-    assert!(read.enabled);
+    // Согласованность enabled/server для исходно включённого прокси без адреса
+    // проверяется тестами пригодности снимка к записи и откату.
     assert_eq!(read.server, None);
     assert_eq!(read.bypass, None);
     assert_eq!(read.auto_config_url.as_deref(), Some("http://wpad.invalid/proxy.pac"));
@@ -666,6 +720,207 @@ fn read_maps_registry_values_and_ignores_empty_strings() {
     assert_eq!(read.server, None);
     assert_eq!(read.bypass, None);
     assert_eq!(read.auto_config_url, None);
+}
+
+#[test]
+fn read_propagates_non_not_found_registry_errors() {
+    let _guard = lock();
+    let prior = prior_full();
+    for field in ["ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL"] {
+        winreg::test_reset();
+        seed(&prior);
+        winreg::test_fail(get_fault(field), 1);
+        let err = proxy::read().expect_err(field);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{field}: ошибка чтения скрыта");
+        assert!(winreg::test_ops().is_empty(), "{field}: чтение не должно писать реестр");
+    }
+
+    let wrong_types = [
+        ("ProxyEnable", winreg::RegValue::Sz("1".into())),
+        ("ProxyServer", winreg::RegValue::Dword(1)),
+        ("ProxyOverride", winreg::RegValue::Dword(1)),
+        ("AutoConfigURL", winreg::RegValue::Dword(1)),
+    ];
+    for (field, bad) in wrong_types {
+        winreg::test_reset();
+        let mut raw = raw_with_extras(&prior);
+        raw.insert(field.into(), bad);
+        seed_raw(&raw);
+        let err = proxy::read().expect_err(field);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{field}: неверный тип значения скрыт");
+        assert!(winreg::test_ops().is_empty(), "{field}: чтение не должно писать реестр");
+    }
+
+    winreg::test_reset();
+    winreg::test_seed(KEY, BTreeMap::new());
+    assert_eq!(proxy::read().unwrap(), SystemProxyState::default());
+}
+
+fn assert_read_error_aborts_change(label: &str, expected: io::ErrorKind, arrange: impl FnOnce()) {
+    winreg::test_reset();
+    seed(&prior_full());
+    arrange();
+    let initial_raw = winreg::test_snapshot(KEY);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut changes, recovered) = SystemChanges::begin(dir.path(), Arc::new(RealProxyOps)).unwrap();
+    assert!(recovered.is_none(), "{label}");
+    let err = changes.set_system_proxy(&ours()).expect_err(label);
+    assert_eq!(err.kind(), expected, "{label}");
+    assert_eq!(winreg::test_snapshot(KEY), initial_raw, "{label}: реестр изменён при ошибке чтения");
+    assert!(winreg::test_ops().is_empty(), "{label}: запись не должна начинаться без снимка");
+    assert!(changes.changes().is_empty(), "{label}: изменение не должно попасть в сеанс");
+    assert!(!journal_path(dir.path()).exists(), "{label}: журнал не должен создаваться");
+    drop(changes);
+}
+
+#[test]
+fn read_error_aborts_system_proxy_change_without_writing_registry() {
+    let _guard = lock();
+    for field in ["ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL"] {
+        assert_read_error_aborts_change(
+            &format!("ошибка чтения {field}"),
+            io::ErrorKind::PermissionDenied,
+            || winreg::test_fail(get_fault(field), 1),
+        );
+    }
+    for (field, bad) in [
+        ("ProxyEnable", winreg::RegValue::Sz("1".into())),
+        ("ProxyServer", winreg::RegValue::Dword(1)),
+        ("ProxyOverride", winreg::RegValue::Dword(1)),
+        ("AutoConfigURL", winreg::RegValue::Dword(1)),
+    ] {
+        assert_read_error_aborts_change(
+            &format!("неверный тип {field}"),
+            io::ErrorKind::InvalidData,
+            || {
+                let mut raw = raw_with_extras(&prior_full());
+                raw.insert(field.into(), bad.clone());
+                winreg::test_seed(KEY, raw);
+            },
+        );
+    }
+}
+
+#[test]
+fn read_then_write_round_trip_preserves_supported_snapshots() {
+    let _guard = lock();
+    let cases = [
+        ("включённый полный", prior_full()),
+        ("выключенный PAC", prior_disabled_pac()),
+        ("выключенный со старым сервером", prior_disabled_old_server()),
+        ("выключенный пустой", disabled_cleared()),
+    ];
+    for (label, prior) in cases {
+        winreg::test_reset();
+        let initial_raw = seed(&prior);
+        let snapshot = proxy::read().unwrap_or_else(|e| panic!("{label}: чтение: {e}"));
+        assert_eq!(snapshot, prior, "{label}: значения реестра");
+        proxy::write(&snapshot).unwrap_or_else(|e| panic!("{label}: запись снимка: {e}"));
+        assert_eq!(winreg::test_snapshot(KEY), initial_raw, "{label}: round-trip");
+        let ops = winreg::test_ops();
+        let context = format!("round-trip: {label}");
+        assert_extras_preserved(&ops, &extra_values(), &context);
+        assert_param_edits_only_while_disabled(&ops, &context);
+        assert!(
+            ops.iter().any(|record| matches!(record.kind, winreg::OpKind::Notify(_))),
+            "{context}: WinINet не уведомлён"
+        );
+    }
+}
+
+#[test]
+fn read_snapshot_with_enabled_proxy_without_server_is_restorable() {
+    let _guard = lock();
+    let extras = extra_values();
+    for (label, raw) in legacy_enabled_cases() {
+        winreg::test_reset();
+        seed_raw(&raw);
+        let snapshot = proxy::read().unwrap_or_else(|e| panic!("{label}: чтение: {e}"));
+        assert_eq!(snapshot.bypass.as_deref(), Some("<local>;*.corp.invalid"), "{label}");
+        assert_eq!(snapshot.auto_config_url.as_deref(), Some("http://wpad.invalid/proxy.pac"), "{label}");
+        let expected = managed_of(&snapshot);
+
+        proxy::write(&snapshot).unwrap_or_else(|e| panic!("{label}: write(read()): {e}"));
+
+        let after = winreg::test_snapshot(KEY);
+        assert_eq!(third_party(&after), extras, "{label}: сторонние настройки изменены");
+        let final_state = managed(&after);
+        assert_eq!(final_state.bypass, expected.bypass, "{label}: потерян ProxyOverride");
+        assert_eq!(final_state.pac, expected.pac, "{label}: потерян AutoConfigURL");
+        if final_state.enabled {
+            assert_eq!(final_state, expected, "{label}: активное состояние не совпадает со снимком");
+        }
+
+        let context = format!("write(read()): {label}");
+        let ops = winreg::test_ops();
+        assert_param_edits_only_while_disabled(&ops, &context);
+        let allowed = if final_state.enabled { vec![final_state.clone()] } else { Vec::new() };
+        assert_only_allowed_active(&ops, &extras, &allowed, &context);
+        let mut effective = snapshot.clone();
+        effective.enabled = final_state.enabled;
+        assert_success_order(&ops, Some(managed(&raw)), &effective, &context);
+    }
+}
+
+#[test]
+fn journal_restores_legacy_enabled_snapshot_without_server_without_losing_fields() {
+    let _guard = lock();
+    for (label, raw) in legacy_enabled_cases() {
+        for mode in ["rollback", "recovery"] {
+            winreg::test_reset();
+            seed_raw(&raw);
+            let extras = extra_values();
+            let snapshot = proxy::read().unwrap_or_else(|e| panic!("{label}/{mode}: чтение: {e}"));
+            assert_eq!(snapshot.bypass.as_deref(), Some("<local>;*.corp.invalid"), "{label}/{mode}");
+            assert_eq!(
+                snapshot.auto_config_url.as_deref(),
+                Some("http://wpad.invalid/proxy.pac"),
+                "{label}/{mode}"
+            );
+            let expected = managed_of(&snapshot);
+            let context = format!("{label} / {mode}");
+            let dir = tempfile::tempdir().unwrap();
+
+            let (mut changes, recovered) = SystemChanges::begin(dir.path(), Arc::new(RealProxyOps)).unwrap();
+            assert!(recovered.is_none(), "{context}: неожиданный журнал");
+            changes.set_system_proxy(&ours()).unwrap_or_else(|e| panic!("{context}: применение: {e}"));
+            assert_eq!(winreg::test_snapshot(KEY), raw_with_extras(&ours()), "{context}: после применения");
+
+            let apply_ops = winreg::test_ops();
+            let apply_context = format!("{context}: применение");
+            assert_safe_trace(&apply_ops, &extras, &[managed_of(&ours())], &apply_context);
+            assert_param_edits_only_while_disabled(&apply_ops, &apply_context);
+            assert_success_order(&apply_ops, Some(managed(&raw)), &ours(), &apply_context);
+
+            let restore_start = apply_ops.len();
+            let report = if mode == "rollback" {
+                changes.rollback()
+            } else {
+                changes.keep_journal_for_recovery();
+                let (_restarted, recovered) =
+                    SystemChanges::begin(dir.path(), Arc::new(RealProxyOps)).unwrap();
+                recovered.expect("журнал должен быть найден после перезапуска")
+            };
+            assert!(report.is_clean(), "{context}: {:?}", report.failed);
+            assert_eq!(report.undone.len(), 1, "{context}");
+            assert!(!journal_path(dir.path()).exists(), "{context}: журнал не закрыт");
+
+            let after = winreg::test_snapshot(KEY);
+            assert_eq!(third_party(&after), extras, "{context}: сторонние настройки изменены");
+            let final_state = managed(&after);
+            assert_eq!(final_state.bypass, expected.bypass, "{context}: потерян ProxyOverride");
+            assert_eq!(final_state.pac, expected.pac, "{context}: потерян AutoConfigURL");
+            if final_state.enabled {
+                assert_eq!(final_state, expected, "{context}: активное состояние не совпадает с исходным");
+            }
+
+            let restore_ops = &winreg::test_ops()[restore_start..];
+            let restore_context = format!("{context}: восстановление");
+            assert_param_edits_only_while_disabled(restore_ops, &restore_context);
+            let allowed = if final_state.enabled { vec![final_state.clone()] } else { Vec::new() };
+            assert_only_allowed_active(restore_ops, &extras, &allowed, &restore_context);
+        }
+    }
 }
 
 #[test]
@@ -819,6 +1074,61 @@ fn failed_direct_write_never_leaves_active_empty_or_hybrid_proxy() {
                     )
             }));
         }
+    }
+}
+
+#[test]
+fn failed_middle_write_notifies_wininet_after_disabling_proxy() {
+    let _guard = lock();
+    let prior = prior_full();
+    let installed = ours();
+    let faults = [
+        ("ProxyServer", set_fault("ProxyServer")),
+        ("ProxyOverride", set_fault("ProxyOverride")),
+        ("AutoConfigURL", delete_fault("AutoConfigURL")),
+        ("ProxyEnable=1", set_value_fault("ProxyEnable", winreg::RegValue::Dword(1))),
+    ];
+    for (label, fault) in faults {
+        winreg::test_reset();
+        seed(&prior);
+        let extras = extra_values();
+        winreg::test_fail(fault, 1);
+
+        let err = proxy::write(&installed).expect_err(label);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{label}");
+
+        let after = winreg::test_snapshot(KEY);
+        assert!(!managed(&after).enabled, "{label}: при сбое прокси должен остаться выключенным");
+        assert_eq!(third_party(&after), extras, "{label}: сторонние настройки изменены");
+
+        let ops = winreg::test_ops();
+        let failed_index = ops
+            .iter()
+            .position(|record| record.failed)
+            .unwrap_or_else(|| panic!("{label}: имитация отказа не сработала"));
+        let first_notify = ops
+            .iter()
+            .position(|record| matches!(record.kind, winreg::OpKind::Notify(_)))
+            .unwrap_or_else(|| panic!("{label}: WinINet не уведомлён после отключения прокси"));
+        assert!(
+            failed_index < first_notify,
+            "{label}: уведомление должно идти после неудачной попытки изменения"
+        );
+        assert!(
+            ops.iter().skip(first_notify).all(|record| matches!(record.kind, winreg::OpKind::Notify(_))),
+            "{label}: после уведомления WinINet были изменения реестра"
+        );
+        let options: Vec<_> = ops
+            .iter()
+            .filter_map(|record| match record.kind {
+                winreg::OpKind::Notify(option) => Some(option),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            options.contains(&39) && options.contains(&37),
+            "{label}: неполное уведомление WinINet: {options:?}"
+        );
     }
 }
 
