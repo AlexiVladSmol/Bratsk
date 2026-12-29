@@ -618,9 +618,16 @@ mod recovery_tests {
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::time::Duration;
 
+    use bratsk_app::engine::ShutdownOutcome;
+    use bratsk_app::Status;
     use bratsk_core::{ProxyKind, ProxyProfile};
     use eframe::App as _;
+
+    use crate::app::test_support::{
+        journal_exists, make_engine, prior_proxy, runtime, test_settings, wait_for, FakeOps,
+    };
 
     const OLD_OFFICE: &str = "synthetic-gui-old-office-secret";
     const OLD_HOME: &str = "synthetic-gui-old-home-secret";
@@ -761,18 +768,29 @@ mod recovery_tests {
         fs::write(pending_path(path), format!("version = 1\nsecret_keys = [{list}]\n")).unwrap();
     }
 
-    fn test_engine(rt: &tokio::runtime::Runtime, dir: &Path) -> Engine {
-        Engine::new(
+    fn test_engine(rt: &tokio::runtime::Runtime, dir: &Path) -> Arc<Engine> {
+        Arc::new(Engine::new(
             rt.handle().clone(),
             dir.join("state"),
             Arc::new(bratsk_platform::journal::UnsupportedOps),
-        )
+        ))
     }
 
-    fn recovery_app(engine: Engine, path: &Path, store: &Arc<SpyStore>, error: String) -> RecoveryApp {
+    fn shared_shutdown(engine: &Arc<Engine>) -> Arc<app::ShutdownController> {
+        Arc::new(app::ShutdownController::new(engine.clone()))
+    }
+
+    fn recovery_app(
+        engine: Arc<Engine>,
+        shutdown: Arc<app::ShutdownController>,
+        path: &Path,
+        store: &Arc<SpyStore>,
+        error: String,
+    ) -> RecoveryApp {
         let secrets: Arc<dyn SecretStore> = store.clone();
         RecoveryApp {
             engine,
+            shutdown,
             settings_path: path.to_path_buf(),
             secrets,
             error,
@@ -781,6 +799,13 @@ mod recovery_tests {
             resolved: false,
             resolved_note: None,
         }
+    }
+
+    fn requests_close(output: &egui::FullOutput) -> bool {
+        output
+            .viewport_output
+            .values()
+            .any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)))
     }
 
     fn dir_snapshot(dir: &Path) -> HashMap<PathBuf, Vec<u8>> {
@@ -914,7 +939,9 @@ mod recovery_tests {
         let files_before = dir_snapshot(dir.path());
         let secrets_before = store.snapshot();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
         let ctx = egui::Context::default();
         store.clear_log();
 
@@ -1030,7 +1057,9 @@ mod recovery_tests {
         let files_before = dir_snapshot(dir.path());
         let secrets_before = store.snapshot();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
         let ctx = egui::Context::default();
         store.clear_log();
 
@@ -1088,7 +1117,9 @@ mod recovery_tests {
         let loaded = Settings::load(&path, store.as_ref()).unwrap();
         let error = loaded.file_load_error.clone().expect("повреждённый файл даёт ошибку");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
         let ctx = egui::Context::default();
         store.clear_log();
 
@@ -1143,7 +1174,9 @@ mod recovery_tests {
         let loaded = Settings::load(&path, store.as_ref()).unwrap();
         let error = loaded.file_load_error.clone().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
         let ctx = egui::Context::default();
         store.clear_log();
 
@@ -1190,7 +1223,9 @@ mod recovery_tests {
         let loaded = Settings::load(&path, store.as_ref()).unwrap();
         let error = loaded.file_load_error.clone().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
         let ctx = egui::Context::default();
         store.clear_log();
 
@@ -1226,8 +1261,10 @@ mod recovery_tests {
             .as_deref()
             .expect("повторное открытие должно снова требовать восстановления");
         assert!(reopened_err.contains("незавершён"), "{reopened_err}");
+        let reopened_engine = test_engine(&rt, dir.path());
+        let reopened_shutdown = shared_shutdown(&reopened_engine);
         let mut reopened_app =
-            recovery_app(test_engine(&rt, dir.path()), &path, &store, reopened_err.to_string());
+            recovery_app(reopened_engine, reopened_shutdown, &path, &store, reopened_err.to_string());
         let reopened_ctx = egui::Context::default();
         let output = render(&mut reopened_app, &reopened_ctx, Vec::new());
         let screen = normalize(&ui_text(&output));
@@ -1255,7 +1292,9 @@ mod recovery_tests {
         let loaded = Settings::load(&path, store.as_ref()).unwrap();
         let error = loaded.file_load_error.clone().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut app = recovery_app(test_engine(&rt, dir.path()), &path, &store, error);
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown, &path, &store, error);
         let ctx = egui::Context::default();
         store.clear_log();
         store.fail_delete("Bratsk/office");
@@ -1376,6 +1415,165 @@ mod recovery_tests {
         wrapped.delete("Bratsk/office").unwrap();
         assert_eq!(store.value("Bratsk/office"), None);
         assert_eq!(store.deletes(), vec!["Bratsk/office".to_string()]);
+    }
+
+    #[test]
+    fn shared_controller_stops_recovery_app_without_repeated_rollback() {
+        let dir = TempDir::new("shared-stop");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().expect("маркер должен требовать восстановления");
+        let files_before = dir_snapshot(dir.path());
+        let secrets_before = store.snapshot();
+
+        let engine_dir = TempDir::new("shared-stop-engine");
+        let rt = runtime();
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, engine_dir.path(), ops.clone());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine.clone(), shutdown.clone(), &path, &store, error);
+
+        engine.start(&test_settings()).unwrap();
+        wait_for(&engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(journal_exists(engine_dir.path()));
+
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(engine.status(), Status::Stopped);
+        assert_eq!(ops.current(), prior, "общий контроллер должен восстановить прежний прокси");
+        assert!(!journal_exists(engine_dir.path()));
+        let writes = ops.writes();
+        assert_eq!(writes, vec![installed.clone(), prior.clone()], "ровно одна установка и один откат");
+
+        <RecoveryApp as eframe::App>::on_exit(&mut app, None);
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(ops.writes(), writes, "повторный выход не должен запускать второй откат");
+        assert_eq!(engine.status(), Status::Stopped);
+        assert!(!journal_exists(engine_dir.path()));
+        assert!(!app.resolved);
+        assert_stopped(&app);
+        assert_eq!(dir_snapshot(dir.path()), files_before, "остановка окна не должна менять файлы");
+        assert_eq!(store.snapshot(), secrets_before, "остановка окна не должна менять секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+    }
+
+    #[test]
+    fn close_requested_closes_recovery_window_without_changes() {
+        let dir = TempDir::new("close-request");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().unwrap();
+        let files_before = dir_snapshot(dir.path());
+        let secrets_before = store.snapshot();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown.clone(), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        let output = render(&mut app, &ctx, Vec::new());
+        assert!(!requests_close(&output), "до запроса закрытия окно не закрывается");
+        assert!(!shutdown.close_requested());
+
+        shutdown.request_close();
+        assert!(shutdown.close_requested());
+
+        let output = render(&mut app, &ctx, Vec::new());
+        assert!(
+            requests_close(&output),
+            "RecoveryApp должен закрыть окно по close_requested: {}",
+            ui_text(&output)
+        );
+        assert!(!app.resolved);
+        assert_stopped(&app);
+        assert_eq!(dir_snapshot(dir.path()), files_before, "закрытие без подтверждения не меняет файлы");
+        assert_eq!(store.snapshot(), secrets_before, "закрытие без подтверждения не меняет секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+        assert_no_secret_in_text(&ui_text(&output), "экран после close_requested");
+
+        <RecoveryApp as eframe::App>::on_exit(&mut app, None);
+        assert_eq!(dir_snapshot(dir.path()), files_before);
+        assert_eq!(store.snapshot(), secrets_before);
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        let reopened_err =
+            reopened.file_load_error.as_deref().expect("закрытие без подтверждения не снимает маркер");
+        assert!(reopened_err.contains("незавершён"), "{reopened_err}");
+    }
+
+    #[test]
+    fn unconfirmed_recovery_action_survives_shared_controller_stop_without_changes() {
+        let dir = TempDir::new("unconfirmed-stop");
+        let path = dir.path().join("settings.toml");
+        let store = Arc::new(SpyStore::default());
+        seed_two_profiles(&path, &store);
+        store.put("Bratsk/office", NEW_OFFICE);
+        write_pending(&path, &["Bratsk/office"]);
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        let error = loaded.file_load_error.clone().unwrap();
+        let files_before = dir_snapshot(dir.path());
+        let secrets_before = store.snapshot();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let engine = test_engine(&rt, dir.path());
+        let shutdown = shared_shutdown(&engine);
+        let mut app = recovery_app(engine, shutdown.clone(), &path, &store, error);
+        let ctx = egui::Context::default();
+        store.clear_log();
+
+        click_label(&mut app, &ctx, "Восстановить после прерванного сохранения из резервной копии");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            files_before,
+            "выбор действия без подтверждения не меняет файлы"
+        );
+        assert_eq!(store.snapshot(), secrets_before, "выбор действия без подтверждения не меняет секреты");
+
+        shutdown.request_close();
+        assert_eq!(shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_stopped(&app);
+        assert!(!app.resolved, "остановка без подтверждения не должна считаться восстановлением");
+        assert!(matches!(app.confirm, Some(RecoveryAction::RecoverPending)));
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        assert_eq!(dir_snapshot(dir.path()), files_before, "остановка без подтверждения не меняет файлы");
+        assert_eq!(store.snapshot(), secrets_before, "остановка без подтверждения не меняет секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        let output = render(&mut app, &ctx, Vec::new());
+        let screen = normalize(&ui_text(&output));
+        assert!(screen.contains("Подтверждение"), "{screen}");
+        assert!(
+            !screen.contains("Настройки восстановлены и согласованы"),
+            "без подтверждения восстановление не должно завершаться: {screen}"
+        );
+        assert_no_secret_in_text(&screen, "экран после остановки без подтверждения");
+        assert!(requests_close(&output), "close_requested должен закрывать окно восстановления");
+
+        <RecoveryApp as eframe::App>::on_exit(&mut app, None);
+        assert_eq!(dir_snapshot(dir.path()), files_before, "on_exit без подтверждения не меняет файлы");
+        assert_eq!(store.snapshot(), secrets_before, "on_exit без подтверждения не меняет секреты");
+        assert!(store.sets().is_empty(), "{:?}", store.sets());
+        assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+
+        let reopened = Settings::load(&path, store.as_ref()).unwrap();
+        let reopened_err =
+            reopened.file_load_error.as_deref().expect("после остановки без подтверждения маркер остаётся");
+        assert!(reopened_err.contains("незавершён"), "{reopened_err}");
     }
 }
 
