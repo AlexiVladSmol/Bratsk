@@ -7,8 +7,6 @@ use std::fs;
 use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -207,6 +205,11 @@ impl Default for Settings {
 /// Типаж выделен, чтобы проверять отказы записи, синхронизации, замены файла
 /// и отката подменной реализацией без изменения реальной файловой системы.
 pub trait SettingsFs {
+    /// Проверка безопасности пути перед операциями (реализация по умолчанию
+    /// сохраняет совместимость с подменными файловыми системами в тестах).
+    fn validate_path(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
     fn create_dir_all(&self, dir: &Path) -> io::Result<()>;
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()>;
@@ -220,26 +223,20 @@ pub trait SettingsFs {
 pub struct RealFs;
 
 impl SettingsFs for RealFs {
+    fn validate_path(&self, path: &Path) -> io::Result<()> {
+        bratsk_platform::private_fs::validate_file(path)
+    }
+
     fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
-        fs::create_dir_all(dir)
+        bratsk_platform::private_fs::ensure_dir(dir)
     }
 
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
-        fs::read(path)
+        bratsk_platform::private_fs::read_file(path)
     }
 
     fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
-        #[cfg(unix)]
-        {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
+        let mut file = bratsk_platform::private_fs::create_file(path)?;
         file.write_all(data)?;
         file.flush()
     }
@@ -248,6 +245,7 @@ impl SettingsFs for RealFs {
         if path.is_dir() {
             #[cfg(unix)]
             {
+                bratsk_platform::private_fs::validate_dir(path)?;
                 return fs::File::open(path)?.sync_all();
             }
             #[cfg(not(unix))]
@@ -255,16 +253,20 @@ impl SettingsFs for RealFs {
                 return Ok(());
             }
         }
+        bratsk_platform::private_fs::validate_file(path)?;
         fs::OpenOptions::new().write(true).open(path)?.sync_all()
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        bratsk_platform::private_fs::validate_file(from)?;
+        bratsk_platform::private_fs::validate_file(to)?;
         fs::rename(from, to)
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
+            bratsk_platform::private_fs::validate_dir(dir)?;
             fs::File::open(dir)?.sync_all()
         }
         #[cfg(not(unix))]
@@ -275,6 +277,7 @@ impl SettingsFs for RealFs {
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
+        bratsk_platform::private_fs::validate_file(path)?;
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -470,7 +473,10 @@ fn move_to_corrupt(path: &Path) -> io::Result<()> {
         ));
     }
     match fs::rename(path, &corrupt) {
-        Ok(()) => sync_parent_dir(path),
+        Ok(()) => {
+            let _ = bratsk_platform::private_fs::tighten_file(&corrupt);
+            sync_parent_dir(path)
+        }
         Err(first_err) if first_err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(first_err) => {
             if !corrupt.is_file() {
@@ -501,6 +507,7 @@ fn replace_corrupt_preserving_previous(path: &Path, corrupt: &Path, first_err: i
         }
         match fs::rename(corrupt, &candidate) {
             Ok(()) => {
+                let _ = bratsk_platform::private_fs::tighten_file(&candidate);
                 aside = Some(candidate);
                 break;
             }
@@ -531,6 +538,7 @@ fn replace_corrupt_preserving_previous(path: &Path, corrupt: &Path, first_err: i
     }
     match fs::rename(path, corrupt) {
         Ok(()) => {
+            let _ = bratsk_platform::private_fs::tighten_file(corrupt);
             if let Some(aside) = aside {
                 let _ = fs::remove_file(&aside);
             }
@@ -855,6 +863,7 @@ impl Settings {
 
     /// То же, что [`Settings::load`], но с подменяемой файловой системой.
     pub fn load_with(path: &Path, secrets: &dyn SecretStore, fs: &dyn SettingsFs) -> io::Result<Self> {
+        fs.validate_path(path)?;
         let pending = read_pending_state(fs, path);
         let pending_present = pending.is_present();
         let bytes = match fs.read_file(path) {
@@ -965,8 +974,9 @@ impl Settings {
     /// настройки по умолчанию, готовые к сохранению. Без явного вызова оригинала
     /// не трогается.
     pub fn reset_corrupt(path: &Path) -> io::Result<Self> {
-        move_to_corrupt(path)?;
         let fs = RealFs;
+        fs.validate_path(path)?;
+        move_to_corrupt(path)?;
         fs.remove_file(&temp_path(path))?;
         fs.remove_file(&temp_backup_path(path))?;
         fs.remove_file(&temp_pending_path(path))?;
@@ -988,6 +998,7 @@ impl Settings {
     pub fn restore_backup(path: &Path, secrets: &dyn SecretStore) -> io::Result<Self> {
         let bak = backup_path(path);
         let fs = RealFs;
+        fs.validate_path(path)?;
         let bytes = fs.read_file(&bak).map_err(|e| {
             io::Error::new(e.kind(), format!("не удалось прочитать резервную копию {}: {e}", bak.display()))
         })?;
@@ -1078,6 +1089,7 @@ impl Settings {
     /// безопасен.
     pub fn recover_pending(path: &Path, secrets: &dyn SecretStore) -> io::Result<Self> {
         let fs = RealFs;
+        fs.validate_path(path)?;
         let pending = read_pending_state(&fs, path);
         let keys = match pending {
             PendingState::Absent => {
@@ -1191,6 +1203,7 @@ impl Settings {
         removed: &[String],
         fs: &dyn SettingsFs,
     ) -> io::Result<()> {
+        fs.validate_path(path)?;
         if let Some(err) = &self.file_load_error {
             return Err(io::Error::other(format!(
                 "Файл настроек повреждён и защищён от перезаписи ({err}). Исправьте файл {} или \
