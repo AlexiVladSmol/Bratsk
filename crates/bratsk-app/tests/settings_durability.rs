@@ -1048,6 +1048,37 @@ fn failed_file_replace_keeps_removed_profile_secret() {
 }
 
 #[test]
+fn pending_marker_created_after_load_blocks_save_without_touching_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::default();
+    save_two_profiles(&path, &store);
+    let mut loaded = Settings::load(&path, &store).unwrap();
+    assert!(loaded.file_load_error.is_none(), "{:?}", loaded.file_load_error);
+    let before_file = fs::read(&path).unwrap();
+    let before_secrets = store.snapshot();
+
+    // Устаревшее состояние после загрузки: маркер незавершённого сохранения
+    // появился внешне уже после того, как настройки были прочитаны.
+    write_pending_marker(&path, &["Bratsk/office"]);
+    let before_marker = fs::read(pending_path(&path)).unwrap();
+    store.clear_log();
+
+    loaded.listen = "127.0.0.1:19077".parse().unwrap();
+    let err = loaded.save(&path, &store, &[]).unwrap_err().to_string();
+    assert!(err.contains("незавершённое сохранение"), "{err}");
+    assert!(err.contains(&pending_path(&path).display().to_string()), "{err}");
+    assert_no_secrets_in_text(&err, "отказ сохранения по новому маркеру");
+    assert!(store.gets().is_empty(), "хранилище не должно читаться: {:?}", store.gets());
+    assert!(store.sets().is_empty(), "{:?}", store.sets());
+    assert!(store.deletes().is_empty(), "{:?}", store.deletes());
+    assert_eq!(store.snapshot(), before_secrets);
+    assert_eq!(fs::read(&path).unwrap(), before_file, "файл настроек не должен меняться");
+    assert_eq!(fs::read(pending_path(&path)).unwrap(), before_marker, "маркер не должен меняться");
+    assert!(!path.with_extension("toml.tmp").exists());
+}
+
+#[test]
 fn save_prepares_and_syncs_before_replace_and_touches_only_changed_secrets() {
     let path = PathBuf::from("virtual").join("settings.toml");
     let store = SpyStore::default();

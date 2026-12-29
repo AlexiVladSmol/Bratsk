@@ -1257,45 +1257,46 @@ impl Settings {
             .map(String::into_bytes)
             .map_err(|_| io::Error::other("не удалось сериализовать настройки"))?;
 
-        // План изменений секретов: только изменившиеся ключи.
+        // План изменений секретов: только изменившиеся ключи. Совпадение с
+        // известным снимком проверяется отдельно по каждому ключу, поэтому
+        // изменение, добавление или удаление одного профиля не читает пароли
+        // неизменённых профилей. Для неизвестных, удалённых и изменившихся
+        // ключей актуальное значение читается из хранилища для отката.
         let mut desired: BTreeMap<String, Option<String>> = BTreeMap::new();
         for p in &self.profiles {
             let password = p.password.as_deref().filter(|v| !v.is_empty()).map(str::to_owned);
             desired.insert(profile_key(&p.name), password);
         }
+        let mut removed_keys = BTreeSet::new();
         for name in removed {
             if !self.profiles.iter().any(|p| &p.name == name) {
-                desired.entry(profile_key(name)).or_insert(None);
+                let key = profile_key(name);
+                desired.entry(key.clone()).or_insert(None);
+                removed_keys.insert(key);
             }
         }
-        // Если все секреты заведомо совпадают со снимком после загрузки или
-        // успешного сохранения (например, меняются только несекретные поля и
-        // список профилей), хранилище не опрашивается и не изменяется. При
-        // любом изменении, удалении или неизвестном состоянии выполняется
-        // полное сравнение с хранилищем, как раньше.
-        let secrets_known_unchanged = removed.is_empty()
-            && desired.iter().all(|(key, want)| self.secret_baseline.matches(key, want.as_deref()));
         let mut sets = Vec::new();
         let mut deletes = Vec::new();
-        if !secrets_known_unchanged {
-            for (key, want) in &desired {
-                let current = secrets.get(key).map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("не удалось прочитать пароль «{}» из хранилища: {e}", display_key(key)),
-                    )
-                })?;
-                if &current == want {
-                    continue;
+        for (key, want) in &desired {
+            if !removed_keys.contains(key) && self.secret_baseline.matches(key, want.as_deref()) {
+                continue;
+            }
+            let current = secrets.get(key).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("не удалось прочитать пароль «{}» из хранилища: {e}", display_key(key)),
+                )
+            })?;
+            if &current == want {
+                continue;
+            }
+            match want {
+                Some(new) => {
+                    sets.push(SecretChange::Set { key: key.clone(), old: current, new: new.clone() })
                 }
-                match want {
-                    Some(new) => {
-                        sets.push(SecretChange::Set { key: key.clone(), old: current, new: new.clone() })
-                    }
-                    None => {
-                        if let Some(old) = current {
-                            deletes.push(SecretChange::Delete { key: key.clone(), old });
-                        }
+                None => {
+                    if let Some(old) = current {
+                        deletes.push(SecretChange::Delete { key: key.clone(), old });
                     }
                 }
             }
