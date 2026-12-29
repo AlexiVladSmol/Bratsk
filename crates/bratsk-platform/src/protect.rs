@@ -104,3 +104,6 @@ impl Dialer for ProtectedDialer {
         })
     }
 }
+
+#[cfg(test)]
+mod budget_tests;
