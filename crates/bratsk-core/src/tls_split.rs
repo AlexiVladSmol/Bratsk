@@ -34,38 +34,65 @@ where
     F: FnMut(u64),
 {
     let mut accounted = AccountingWriter { inner: writer, report, skip: 0 };
-    let mut prefix = Vec::with_capacity(MAX_RECORD + 5);
-    let mut first = [0; 1];
-    if reader.read(&mut first).await? != 0 {
-        prefix.push(first[0]);
-    }
-    if prefix == [0x16] {
-        // Bound buffering even for an incomplete TLS-looking non-TLS message.
-        // On timeout/EOF keep every byte and resume ordinary streaming.
-        tokio::time::timeout(Duration::from_secs(1), async {
-            fill(reader, &mut prefix, 6).await?;
-            if valid_header(&prefix) {
-                let size = 5 + u16::from_be_bytes([prefix[3], prefix[4]]) as usize;
-                fill(reader, &mut prefix, size).await?;
-            }
-            Ok::<_, io::Error>(())
-        })
-        .await
-        .unwrap_or(Ok(()))?;
-    }
-    if let Some((first, second)) = split(&prefix) {
-        accounted.write_all(&first).await?;
-        accounted.flush().await?;
-        accounted.skip = RECORD_HEADER_LEN;
-        accounted.write_all(&second).await?;
-        accounted.flush().await?;
-        tracing::debug!("TLS ClientHello: отправлен двумя записями");
-    } else {
-        accounted.write_all(&prefix).await?;
-    }
-    let count = prefix.len() as u64 + tokio::io::copy(reader, &mut accounted).await?;
+    let prefix_len = forward_prefix(reader, &mut accounted).await?;
+    let count = prefix_len + tokio::io::copy(reader, &mut accounted).await?;
     accounted.shutdown().await?;
     Ok(count)
+}
+
+/// Sends the optional TLS prefix. Its buffer lives only inside this function
+/// and is released before the long-lived copy starts.
+async fn forward_prefix<R, W, F>(
+    reader: &mut R,
+    writer: &mut AccountingWriter<'_, '_, W, F>,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+    F: FnMut(u64),
+{
+    let mut first = [0; 1];
+    if reader.read(&mut first).await? == 0 {
+        return Ok(0);
+    }
+    if first[0] != 0x16 {
+        writer.write_all(&first).await?;
+        return Ok(1);
+    }
+
+    // Allocate only a small header buffer first. The record buffer grows only
+    // after a valid TLS record header and only as bytes arrive.
+    let mut prefix = Vec::with_capacity(6);
+    prefix.push(first[0]);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        fill(reader, &mut prefix, 6).await?;
+        if valid_header(&prefix) {
+            let record_len = 5 + u16::from_be_bytes([prefix[3], prefix[4]]) as usize;
+            fill(reader, &mut prefix, record_len).await?;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await
+    .unwrap_or(Ok(()))?;
+
+    let len = prefix.len() as u64;
+    if let Some(cut) = split_cut(&prefix) {
+        let payload_len = u16::from_be_bytes([prefix[3], prefix[4]]) as usize;
+        let first_len = 5 + cut;
+        prefix[3..5].copy_from_slice(&(cut as u16).to_be_bytes());
+        writer.write_all(&prefix[..first_len]).await?;
+        writer.flush().await?;
+        let remaining = prefix.len() - first_len;
+        prefix.copy_within(first_len.., 5);
+        prefix[3..5].copy_from_slice(&((payload_len - cut) as u16).to_be_bytes());
+        writer.skip = RECORD_HEADER_LEN;
+        writer.write_all(&prefix[..5 + remaining]).await?;
+        writer.flush().await?;
+        tracing::debug!("TLS ClientHello: отправлен двумя записями");
+    } else {
+        writer.write_all(&prefix).await?;
+    }
+    Ok(len)
 }
 
 /// Passes writes through unchanged and reports only application bytes.
@@ -140,6 +167,11 @@ async fn fill<R: AsyncRead + Unpin + ?Sized>(r: &mut R, buf: &mut Vec<u8>, size:
         if n == 0 {
             break;
         }
+        let new_len = buf.len() + n;
+        if new_len > buf.capacity() {
+            let capacity = buf.capacity().saturating_mul(2).max(new_len).min(size);
+            buf.reserve_exact(capacity - buf.len());
+        }
         buf.extend_from_slice(&chunk[..n]);
     }
     Ok(())
@@ -154,7 +186,7 @@ fn valid_header(bytes: &[u8]) -> bool {
         && (2..=MAX_RECORD).contains(&(u16::from_be_bytes([bytes[3], bytes[4]]) as usize))
 }
 
-fn split(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+fn split_cut(bytes: &[u8]) -> Option<usize> {
     if !valid_header(bytes) || bytes.len() < 7 {
         return None;
     }
@@ -162,7 +194,14 @@ fn split(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let body = &bytes[5..];
     let available = &body[..body.len().min(size)];
     // Even a fragmented ClientHello may be split inside its handshake header.
-    let cut = sni_cut(available).unwrap_or(2).min(available.len() - 1);
+    Some(sni_cut(available).unwrap_or(2).min(available.len() - 1))
+}
+
+#[cfg(test)]
+fn split(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let cut = split_cut(bytes)?;
+    let size = u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
+    let body = &bytes[5..];
     let record = |length: usize, data: &[u8]| {
         let mut out = bytes[..3].to_vec();
         out.extend_from_slice(&(length as u16).to_be_bytes());
