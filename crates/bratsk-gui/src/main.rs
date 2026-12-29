@@ -2137,7 +2137,11 @@ mod recovery_tests {
         let output = render(&mut app, &ctx, Vec::new());
         let confirm = normalize(&ui_text(&output));
         assert!(confirm.contains("Настройки будут восстановлены из резервной копии"), "{confirm}");
-        assert!(confirm.contains("Обнаружен маркер"), "{confirm}");
+        assert!(
+            confirm.contains("Маркер")
+                && confirm.contains("будут удалены только после успешного восстановления"),
+            "подтверждение RecoverPending должно явно назвать маркер и условие его удаления: {confirm}"
+        );
         assert!(confirm.contains(&pending_path(&path).display().to_string()), "{confirm}");
         assert!(confirm.contains("затронутые пароли"), "{confirm}");
         assert_eq!(
