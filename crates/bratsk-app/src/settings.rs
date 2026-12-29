@@ -10,7 +10,8 @@ use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use bratsk_core::ProxyProfile;
 use serde::{Deserialize, Serialize};
@@ -117,12 +118,16 @@ struct SecretFingerprint {
 #[doc(hidden)]
 pub struct SecretBaseline {
     hasher: RandomState,
-    entries: Mutex<BTreeMap<String, SecretFingerprint>>,
+    entries: Arc<Mutex<BTreeMap<String, SecretFingerprint>>>,
 }
 
 impl SecretBaseline {
     fn new() -> Self {
-        Self { hasher: RandomState::new(), entries: Mutex::new(BTreeMap::new()) }
+        Self { hasher: RandomState::new(), entries: Arc::new(Mutex::new(BTreeMap::new())) }
+    }
+
+    fn shared(&self) -> Self {
+        Self { hasher: self.hasher.clone(), entries: Arc::clone(&self.entries) }
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, SecretFingerprint>> {
@@ -162,7 +167,7 @@ impl Default for SecretBaseline {
 impl Clone for SecretBaseline {
     fn clone(&self) -> Self {
         let entries = self.lock().clone();
-        Self { hasher: self.hasher.clone(), entries: Mutex::new(entries) }
+        Self { hasher: self.hasher.clone(), entries: Arc::new(Mutex::new(entries)) }
     }
 }
 
@@ -844,6 +849,18 @@ impl Settings {
         self.profiles.iter().find(|p| &p.name == name)
     }
 
+    /// Копия настроек для фонового сохранения, разделяющая снимок отпечатков
+    /// уже синхронизированных секретов с исходным экземпляром. Это позволяет
+    /// после успешной записи обновить снимок так, чтобы следующие сохранения
+    /// не обращались к хранилищу для неизменённых профилей. Сами пароли в
+    /// снимке отпечатков не хранятся.
+    #[doc(hidden)]
+    pub fn snapshot_for_save(&self) -> Self {
+        let mut snapshot = self.clone();
+        snapshot.secret_baseline = self.secret_baseline.shared();
+        snapshot
+    }
+
     /// Загружает настройки и подставляет пароли из хранилища.
     ///
     /// Нет файла — настройки по умолчанию. Повреждённый файл не изменяется:
@@ -1267,18 +1284,15 @@ impl Settings {
             let password = p.password.as_deref().filter(|v| !v.is_empty()).map(str::to_owned);
             desired.insert(profile_key(&p.name), password);
         }
-        let mut removed_keys = BTreeSet::new();
         for name in removed {
             if !self.profiles.iter().any(|p| &p.name == name) {
-                let key = profile_key(name);
-                desired.entry(key.clone()).or_insert(None);
-                removed_keys.insert(key);
+                desired.entry(profile_key(name)).or_insert(None);
             }
         }
         let mut sets = Vec::new();
         let mut deletes = Vec::new();
         for (key, want) in &desired {
-            if !removed_keys.contains(key) && self.secret_baseline.matches(key, want.as_deref()) {
+            if self.secret_baseline.matches(key, want.as_deref()) {
                 continue;
             }
             let current = secrets.get(key).map_err(|e| {
@@ -1485,6 +1499,234 @@ impl Settings {
         }
         self.secret_baseline.replace_from(&desired);
         Ok(())
+    }
+}
+
+/// Результат успешного фонового сохранения: какие имена удалённых профилей
+/// можно убрать из списка ожидающих очистки секретов.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveSuccess {
+    pub seq: u64,
+    pub removed: Vec<String>,
+}
+
+/// Ошибка фонового сохранения без значений секретов.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveFailure {
+    pub seq: u64,
+    pub kind: io::ErrorKind,
+    pub message: String,
+}
+
+/// События, накопившиеся со времени предыдущего опроса. Хранится не более
+/// одного последнего успеха и одной последней ошибки, поэтому очередь
+/// ограничена независимо от числа сохранений.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveEvents {
+    pub success: Option<SaveSuccess>,
+    pub failure: Option<SaveFailure>,
+}
+
+type SaveJobResult = Result<(), (io::ErrorKind, String)>;
+
+struct SaveJob {
+    seq: u64,
+    settings: Settings,
+    removed: Vec<String>,
+}
+
+#[derive(Default)]
+struct SaverState {
+    next_seq: u64,
+    pending: Option<SaveJob>,
+    running: bool,
+    closed: bool,
+    last_success: Option<SaveSuccess>,
+    last_error: Option<SaveFailure>,
+    waiters: BTreeMap<u64, Option<SaveJobResult>>,
+}
+
+struct SaverShared {
+    state: Mutex<SaverState>,
+    cv: Condvar,
+}
+
+impl SaverShared {
+    fn lock(&self) -> MutexGuard<'_, SaverState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Фоновое сохранение настроек: ввод и отрисовка интерфейса только ставят
+/// последний подтверждённый снимок в очередь, а синхронная запись файла и
+/// обращение к хранилищу секретов выполняются в отдельном потоке.
+///
+/// В очереди не более одного ожидающего задания: новый подтверждённый снимок
+/// заменяет ещё не начатый предыдущий, поэтому очередь не растёт. Уже начатая
+/// запись завершается, после чего выполняется последний снимок.
+#[doc(hidden)]
+pub struct SettingsSaver {
+    shared: Arc<SaverShared>,
+}
+
+impl SettingsSaver {
+    pub fn new(path: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
+        let shared = Arc::new(SaverShared { state: Mutex::new(SaverState::default()), cv: Condvar::new() });
+        let worker_shared = Arc::clone(&shared);
+        let thread_name = format!("bratsk-save-{}", path.display());
+        let spawn = std::thread::Builder::new().name(thread_name).spawn(move || loop {
+            let job = {
+                let mut state = worker_shared.lock();
+                loop {
+                    if let Some(job) = state.pending.take() {
+                        state.running = true;
+                        break job;
+                    }
+                    state.running = false;
+                    if state.closed {
+                        return;
+                    }
+                    state = worker_shared.cv.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            };
+            let SaveJob { seq, settings, removed } = job;
+            let result = match settings.save(&path, secrets.as_ref(), &removed) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let mut message = e.to_string();
+                    for profile in &settings.profiles {
+                        if let Some(secret) = profile.password.as_deref().filter(|value| !value.is_empty()) {
+                            if message.contains(secret) {
+                                message = message.replace(secret, "[скрыто]");
+                            }
+                        }
+                    }
+                    Err((e.kind(), message))
+                }
+            };
+            drop(settings);
+            let mut state = worker_shared.lock();
+            state.running = false;
+            if let Some(slot) = state.waiters.get_mut(&seq) {
+                *slot = Some(result.clone());
+            }
+            match result {
+                Ok(()) => {
+                    state.last_success = Some(SaveSuccess { seq, removed });
+                }
+                Err((kind, message)) => {
+                    state.last_error = Some(SaveFailure { seq, kind, message });
+                }
+            }
+            worker_shared.cv.notify_all();
+        });
+        if let Err(e) = spawn {
+            warn!("не удалось запустить фоновое сохранение настроек: {e}");
+            let mut state = shared.lock();
+            state.closed = true;
+        }
+        Self { shared }
+    }
+
+    /// Ставит последний подтверждённый снимок настроек в очередь. Возвращает
+    /// номер задания либо `None`, если фоновое сохранение уже остановлено.
+    pub fn enqueue(&self, settings: &Settings, removed: &[String]) -> Option<u64> {
+        let snapshot = settings.snapshot_for_save();
+        let removed = removed.to_vec();
+        let mut state = self.shared.lock();
+        if state.closed {
+            return None;
+        }
+        state.next_seq = state.next_seq.wrapping_add(1).max(1);
+        let seq = state.next_seq;
+        state.pending = Some(SaveJob { seq, settings: snapshot, removed });
+        self.shared.cv.notify_all();
+        Some(seq)
+    }
+
+    /// Забирает накопленные события сохранения, не дожидаясь завершения.
+    pub fn take_events(&self) -> SaveEvents {
+        let mut state = self.shared.lock();
+        SaveEvents { success: state.last_success.take(), failure: state.last_error.take() }
+    }
+
+    /// Ждёт, пока в очереди не останется текущего и ожидающего сохранения.
+    /// Возвращает `false` при истечении срока.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock();
+        loop {
+            if !state.running && state.pending.is_none() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .shared
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+
+    /// Ставит последний снимок и ждёт его завершения в пределах `timeout`.
+    /// События успеха и ошибки при этом не поглощаются: их можно получить
+    /// через [`SettingsSaver::take_events`].
+    pub fn flush(&self, settings: &Settings, removed: &[String], timeout: Duration) -> io::Result<()> {
+        let snapshot = settings.snapshot_for_save();
+        let removed = removed.to_vec();
+        let seq = {
+            let mut state = self.shared.lock();
+            if state.closed {
+                return Err(io::Error::other("сохранение настроек остановлено"));
+            }
+            state.next_seq = state.next_seq.wrapping_add(1).max(1);
+            let seq = state.next_seq;
+            state.pending = Some(SaveJob { seq, settings: snapshot, removed });
+            state.waiters.insert(seq, None);
+            self.shared.cv.notify_all();
+            seq
+        };
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock();
+        loop {
+            if matches!(state.waiters.get(&seq), Some(Some(_))) {
+                let result = state.waiters.remove(&seq).flatten();
+                return match result {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err((kind, message))) => Err(io::Error::new(kind, message)),
+                    None => Err(io::Error::other("сохранение настроек не дало результата")),
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                state.waiters.remove(&seq);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "превышено время ожидания сохранения настроек",
+                ));
+            }
+            let (guard, _) = self
+                .shared
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+}
+
+impl Drop for SettingsSaver {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.closed = true;
+        self.shared.cv.notify_all();
     }
 }
 

@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bratsk_app::engine::ShutdownOutcome;
+use bratsk_app::settings::{SaveEvents, SettingsSaver};
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
 use bratsk_core::inbound::check_listen_policy;
 use bratsk_core::ProxyKind;
@@ -31,6 +32,26 @@ const GRAY: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
 
 /// Общий бюджет управляемого выхода: отмена сеанса, закрытие задач и откат.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+
+/// Предельное ожидание последнего сохранения настроек при подтверждении
+/// редактирования или закрытии окна. Сама запись и обращение к хранилищу
+/// выполняются в фоновом потоке.
+const SAVE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn savers() -> &'static Mutex<HashMap<PathBuf, Arc<SettingsSaver>>> {
+    static SAVERS: OnceLock<Mutex<HashMap<PathBuf, Arc<SettingsSaver>>>> = OnceLock::new();
+    SAVERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn saver_map_lock() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<SettingsSaver>>> {
+    savers().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Clone)]
+struct ListenEdit {
+    synced: SocketAddr,
+    text: String,
+}
 
 /// Создаёт движок и до показа окна откатывает изменения аварийного сеанса.
 /// Каталог состояния и `SystemOps` передаются параметрами, чтобы запуск можно
@@ -367,15 +388,68 @@ impl BratskApp {
         self.notice = Some((text.into(), is_error, Instant::now()));
     }
 
+    fn existing_saver(&self) -> Option<Arc<SettingsSaver>> {
+        saver_map_lock().get(&self.settings_path).cloned()
+    }
+
+    fn saver(&self) -> Arc<SettingsSaver> {
+        let mut map = saver_map_lock();
+        map.entry(self.settings_path.clone())
+            .or_insert_with(|| Arc::new(SettingsSaver::new(self.settings_path.clone(), self.secrets.clone())))
+            .clone()
+    }
+
+    /// Ставит подтверждённое состояние настроек в ограниченную фоновую
+    /// очередь сохранения. Возвращает `true`, если задание принято; ошибка
+    /// записи появится позже через уведомление после [`Self::poll`].
     fn save_settings(&mut self) -> bool {
-        match self.settings.save(&self.settings_path, self.secrets.as_ref(), &self.removed) {
-            Ok(()) => {
-                self.removed.clear();
-                true
+        let saver = self.saver();
+        match saver.enqueue(&self.settings, &self.removed) {
+            Some(_) => true,
+            None => {
+                error!("не удалось сохранить настройки: фоновое сохранение остановлено");
+                self.notify("Не удалось сохранить настройки: фоновое сохранение остановлено", true);
+                false
             }
+        }
+    }
+
+    fn apply_save_events(&mut self, events: SaveEvents) -> bool {
+        let mut had_failure = false;
+        if let Some(failure) = events.failure {
+            had_failure = true;
+            error!("не удалось сохранить настройки: {}", failure.message);
+            self.notify(format!("Не удалось сохранить настройки: {}", failure.message), true);
+        }
+        if let Some(success) = events.success {
+            self.removed.retain(|name| !success.removed.contains(name));
+        }
+        had_failure
+    }
+
+    fn poll_save_results(&mut self) {
+        let Some(saver) = self.existing_saver() else { return };
+        let events = saver.take_events();
+        self.apply_save_events(events);
+    }
+
+    /// Дожидается последнего подтверждённого снимка настроек в пределах
+    /// [`SAVE_FLUSH_TIMEOUT`], не выполняя синхронную запись в UI-потоке.
+    pub(crate) fn flush_settings(&mut self) -> bool {
+        let (result, events) = {
+            let saver = self.saver();
+            let result = saver.flush(&self.settings, &self.removed, SAVE_FLUSH_TIMEOUT);
+            let events = saver.take_events();
+            (result, events)
+        };
+        let had_failure = self.apply_save_events(events);
+        match result {
+            Ok(()) => true,
             Err(e) => {
-                error!("не удалось сохранить настройки: {e}");
-                self.notify(format!("Не удалось сохранить настройки: {e}"), true);
+                if !had_failure {
+                    error!("не удалось сохранить настройки: {e}");
+                    self.notify(format!("Не удалось сохранить настройки: {e}"), true);
+                }
                 false
             }
         }
@@ -506,6 +580,7 @@ impl BratskApp {
     }
 
     fn poll(&mut self) {
+        self.poll_save_results();
         let new = self.log.since(self.log_seq);
         if let Some(last) = new.last() {
             self.log_seq = last.seq;
@@ -988,49 +1063,83 @@ impl BratskApp {
 
     fn advanced_section(&mut self, ui: &mut egui::Ui) {
         let running = self.engine.status().is_active();
+        let listen_id = egui::Id::unique(("bratsk-listen-edit", self.settings_path.clone()));
         egui::CollapsingHeader::new(RichText::new("Дополнительно").strong()).id_salt("advanced").show(
             ui,
             |ui| {
-                ui.add_enabled_ui(!running, |ui| {
-                    let mut changed = false;
+                let mut commit = false;
+                let response = ui.add_enabled_ui(!running, |ui| {
                     egui::Grid::new("adv").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                         ui.label("Локальный прокси");
-                        let mut s = self.settings.listen.to_string();
-                        if ui.add(egui::TextEdit::singleline(&mut s).desired_width(180.0)).changed() {
-                            if let Ok(a) = s.trim().parse::<SocketAddr>() {
+                        let mut edit = ui
+                            .ctx()
+                            .data(|data| data.get_temp::<ListenEdit>(listen_id))
+                            .unwrap_or_else(|| ListenEdit {
+                                synced: self.settings.listen,
+                                text: self.settings.listen.to_string(),
+                            });
+                        if edit.synced != self.settings.listen {
+                            edit.synced = self.settings.listen;
+                            edit.text = self.settings.listen.to_string();
+                        }
+                        let listen_resp =
+                            ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(180.0));
+                        if listen_resp.changed() {
+                            if let Ok(a) = edit.text.trim().parse::<SocketAddr>() {
                                 if self.settings.listen != a {
                                     self.pending_external_start = None;
                                 }
                                 self.settings.listen = a;
-                                changed = true;
+                                edit.synced = a;
                             }
                         }
+                        if listen_resp.lost_focus() {
+                            edit.synced = self.settings.listen;
+                            edit.text = self.settings.listen.to_string();
+                            commit = true;
+                        }
+                        ui.ctx().data_mut(|data| data.insert_temp(listen_id, edit));
                         ui.end_row();
+
                         ui.label("Без прокси для");
-                        changed |= ui
+                        let bypass_resp = ui
                             .add(egui::TextEdit::singleline(&mut self.settings.bypass).desired_width(360.0))
                             .on_hover_text(if cfg!(target_os = "linux") {
                                 "Адреса через «;»: localhost;127.0.0.0/8;::1;*.corp.ru"
                             } else {
                                 "Адреса через «;», формат Windows: <local>;10.*;*.corp.ru"
-                            })
-                            .changed();
+                            });
+                        if bypass_resp.lost_focus() {
+                            commit = true;
+                        }
                         ui.end_row();
+
                         ui.label("Адрес для проверки");
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.settings.check_target)
-                                    .desired_width(180.0),
-                            )
-                            .changed();
+                        let target_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.check_target).desired_width(180.0),
+                        );
+                        if target_resp.lost_focus() {
+                            commit = true;
+                        }
                         ui.end_row();
                     });
-                    if changed {
-                        self.save_settings();
+                    if ui
+                        .button("Сохранить настройки")
+                        .on_hover_text("Подтвердить изменения дополнительных настроек")
+                        .clicked()
+                    {
+                        if let Some(mut edit) = ui.ctx().data(|data| data.get_temp::<ListenEdit>(listen_id)) {
+                            edit.synced = self.settings.listen;
+                            edit.text = self.settings.listen.to_string();
+                            ui.ctx().data_mut(|data| data.insert_temp(listen_id, edit));
+                        }
+                        commit = true;
                     }
-                })
-                .response
-                .on_disabled_hover_text("Остановите, чтобы изменить");
+                });
+                response.response.on_disabled_hover_text("Остановите, чтобы изменить");
+                if commit {
+                    self.save_settings();
+                }
                 ui.weak(format!("Файл настроек: {}", self.settings_path.display()));
                 #[cfg(target_os = "linux")]
                 ui.weak("Пароли: Secret Service (хранилище паролей вашего рабочего стола).");
@@ -1146,6 +1255,15 @@ impl eframe::App for BratskApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Закрытие окна: единый путь остановки с ограниченным ожиданием отката.
         let _ = self.shutdown.stop_and_wait();
+        // Последнее корректное состояние настроек не теряется при выходе.
+        let _ = self.flush_settings();
+    }
+}
+
+impl Drop for BratskApp {
+    fn drop(&mut self) {
+        let saver = saver_map_lock().remove(&self.settings_path);
+        drop(saver);
     }
 }
 
