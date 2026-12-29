@@ -349,3 +349,53 @@ fn repeated_loads_reflect_external_password_changes_without_cache() {
     assert!(deletes.is_empty(), "{deletes:?}");
     assert_no_secret_in_text(&fs::read_to_string(&path).unwrap(), "файл настроек");
 }
+
+#[test]
+fn removing_profile_clears_externally_added_secret_even_with_empty_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = SpyStore::with_secrets(&[]);
+    let external_secret = "synthetic-p17-ghost-external";
+
+    // Профиль загружается без пароля: в снимке отпечатков фиксируется None.
+    let mut initial = Settings::default();
+    initial.profiles.push(profile("office", Some(OFFICE_OLD)));
+    initial.profiles.push(profile("ghost", None));
+    initial.active_profile = Some("office".into());
+    initial.save(&path, store.as_ref(), &[]).unwrap();
+    store.clear_log();
+
+    let mut loaded = load_known(&path, &store);
+    assert_eq!(
+        loaded.profiles.iter().find(|p| p.name == "ghost").unwrap().password,
+        None,
+        "профиль ghost должен быть загружен без пароля"
+    );
+
+    // Внешнее средство добавляет пароль удалённому позже профилю.
+    store.state.lock().unwrap().map.insert("Bratsk/ghost".into(), external_secret.into());
+    store.clear_log();
+
+    loaded.profiles.retain(|p| p.name != "ghost");
+    loaded.save(&path, store.as_ref(), &["ghost".to_string()]).unwrap();
+
+    let (gets, sets, deletes) = store.log();
+    assert!(
+        gets.iter().any(|key| key == "Bratsk/ghost"),
+        "явно удаляемый ключ должен читаться из хранилища даже при пустом снимке отпечатков: {gets:?}"
+    );
+    assert_eq!(
+        deletes,
+        vec!["Bratsk/ghost".to_string()],
+        "пароль удалённого профиля, добавленный внешним средством, должен быть удалён"
+    );
+    assert_eq!(store.value("Bratsk/ghost"), None, "внешний пароль остался в хранилище");
+    assert_eq!(store.value("Bratsk/office").as_deref(), Some(OFFICE_OLD));
+    assert!(
+        !sets.iter().any(|(key, _)| key == "Bratsk/office" || key == "Bratsk/ghost"),
+        "неизменённые и удаляемые ключи не должны перезаписываться: {sets:?}"
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(external_secret), "секрет в файле настроек: {text}");
+    assert_no_secret_in_text(&text, "файл настроек после удаления профиля");
+}

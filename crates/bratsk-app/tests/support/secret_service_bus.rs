@@ -115,6 +115,27 @@ impl IsolatedBus {
         next
     }
 
+    fn signal_keyring(&self, signal: &str) {
+        let pid = self.keyring.id().to_string();
+        let status = Command::new("kill")
+            .args([signal, &pid])
+            .status()
+            .expect("не удалось отправить сигнал gnome-keyring-daemon");
+        assert!(status.success(), "не удалось отправить сигнал {signal} gnome-keyring-daemon");
+    }
+
+    /// Приостанавливает службу Secret Service, имитируя зависание D-Bus-метода.
+    pub fn suspend_keyring(&self) {
+        self.signal_keyring("-STOP");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    /// Возобновляет работу приостановленной службы Secret Service.
+    pub fn resume_keyring(&self) {
+        self.signal_keyring("-CONT");
+        thread::sleep(Duration::from_millis(100));
+    }
+
     fn stop_children(&mut self) {
         let _ = self.keyring.kill();
         let _ = self.keyring.wait();

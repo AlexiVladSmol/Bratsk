@@ -3998,4 +3998,137 @@ mod p1_6_tests {
         assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
         assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
     }
+
+    #[test]
+    fn poll_does_not_show_stale_failure_after_newer_success() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-stale-poll");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        // seq = 1 завершается ошибкой и остаётся непрочитанным.
+        spy.set_fail(true);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        app.commit_form();
+        wait_saver_idle(&app, "первая ошибочная запись");
+
+        // seq = 2 успевает сохраниться до следующего poll().
+        spy.set_fail(false);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_LATEST.into();
+        app.commit_form();
+        wait_saver_idle(&app, "вторая успешная запись");
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(OFFICE_LATEST));
+
+        let buffer = LogBuffer::new(64);
+        let subscriber = tracing_subscriber::registry().with(buffer.layer());
+        tracing::subscriber::with_default(subscriber, || app.poll());
+        let logs = buffer.since(0);
+
+        assert!(
+            app.notice.as_ref().is_none_or(|(_, is_error, _)| !is_error),
+            "успешное сохранение новее ошибки не должно показывать ложную ошибку: {:?}",
+            app.notice
+        );
+        assert!(
+            logs.iter().all(|line| line.level != Level::ERROR),
+            "в журнале не должно быть устаревшей ошибки сохранения: {logs:?}"
+        );
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_LATEST));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+
+    #[test]
+    fn flush_does_not_report_stale_failure_after_newer_success() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-stale-flush");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        // seq = 1 завершается ошибкой и не забирается через poll().
+        spy.set_fail(true);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        app.commit_form();
+        wait_saver_idle(&app, "ошибочная запись перед flush");
+
+        // Более новый снимок сохраняется успешно в flush(): возврат true не
+        // должен сопровождаться уведомлением об устаревшей ошибке.
+        spy.set_fail(false);
+        app.settings.bypass = "flush-after-stale-error".into();
+        let started = Instant::now();
+        let saved = app.flush_settings();
+        assert!(saved, "flush должен вернуть true после успешной записи более нового снимка");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "flush не должен ждать лишнего: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            app.notice.as_ref().is_none_or(|(_, is_error, _)| !is_error),
+            "flush не должен показывать уведомление об устаревшей ошибке: {:?}",
+            app.notice
+        );
+
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.bypass, "flush-after-stale-error");
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_NEW));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_no_secret_in_text(&text, "файл настроек после flush");
+    }
+
+    #[test]
+    fn invalid_listen_input_is_reported_on_focus_loss_without_changing_address() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-invalid-listen");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let expected: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        let ctx = egui::Context::default();
+        open_advanced(&mut app, &ctx);
+        let (bypass_pos, _, listen_pos) = field_positions(&ctx, &mut app);
+
+        click_at(&mut app, &ctx, listen_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text("x".into())]);
+        assert_eq!(
+            app.settings.listen, expected,
+            "некорректный ввод не должен применять недопустимый SocketAddr"
+        );
+
+        // Уход фокуса с некорректным значением не должен быть молчаливым.
+        click_at(&mut app, &ctx, bypass_pos);
+        if let Some(saver) = app.existing_saver() {
+            assert!(saver.wait_idle(Duration::from_secs(5)), "очередь сохранения не опустела");
+        }
+        app.poll();
+
+        let (message, is_error, _) =
+            app.notice.clone().expect("некорректный адрес локального прокси должен дать уведомление");
+        assert!(is_error, "уведомление о некорректном адресе должно быть ошибкой: {message}");
+        assert!(!message.is_empty(), "уведомление об ошибке не должно быть пустым");
+        assert_eq!(
+            app.settings.listen, expected,
+            "некорректный ввод не должен менять последний корректный адрес"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("18080x"), "некорректный адрес не должен попадать в файл: {text}");
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.listen, expected);
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_OLD));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
 }
