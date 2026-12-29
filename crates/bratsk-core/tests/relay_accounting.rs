@@ -1,0 +1,1000 @@
+//! B10 (#18): учёт переданных байтов, классификация ошибок по стадиям и
+//! освобождение сессий в локальном прокси (HTTP CONNECT и SOCKS5).
+//!
+//! Все сценарии идут только по loopback: клиент → LocalProxy → подменный
+//! upstream-прокси (или цель) → тестовый сервер. Внешние слушатели и
+//! зависимости не используются; все ожидания ограничены по времени.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bratsk_core::dialer::DirectDialer;
+use bratsk_core::inbound::LocalProxy;
+use bratsk_core::relay::{Stats, StatsSnapshot};
+use bratsk_core::{ProxyKind, ProxyProfile, Upstream};
+use common::*;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::layer::{Context as TracingContext, Layer};
+use tracing_subscriber::prelude::*;
+
+const STEP: Duration = Duration::from_secs(5);
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Ограничивает весь сценарий, чтобы возможная ошибка не подвесила тест.
+async fn bounded<F: std::future::Future>(f: F) -> F::Output {
+    tokio::time::timeout(TEST_TIMEOUT, f).await.expect("тест не завершился за ограниченное время")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inbound {
+    HttpConnect,
+    Socks5,
+}
+
+impl Inbound {
+    fn all() -> [Self; 2] {
+        [Self::HttpConnect, Self::Socks5]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpstreamKind {
+    Http,
+    Socks5,
+}
+
+impl UpstreamKind {
+    fn all() -> [Self; 2] {
+        [Self::Http, Self::Socks5]
+    }
+
+    fn profile_kind(self) -> ProxyKind {
+        match self {
+            Self::Http => ProxyKind::Http,
+            Self::Socks5 => ProxyKind::Socks5,
+        }
+    }
+}
+
+fn profile(kind: ProxyKind, addr: SocketAddr) -> ProxyProfile {
+    ProxyProfile {
+        name: "accounting-test".into(),
+        kind,
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        // Без логина/пароля, чтобы startup-предупреждение о TLS не смешивалось
+        // с событиями проверяемой сессии.
+        username: None,
+        password: None,
+        tls: false,
+        tls_server_name: None,
+        tls_ca_file: None,
+    }
+}
+
+struct Harness {
+    stats: Arc<Stats>,
+    local: SocketAddr,
+    token: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+async fn start_local_profile(p: ProxyProfile) -> Harness {
+    let upstream = Arc::new(Upstream::new(p, Arc::new(DirectDialer::default())).unwrap());
+    let proxy = LocalProxy::new(upstream);
+    let stats = proxy.stats();
+    let listener = tokio::time::timeout(STEP, TcpListener::bind("127.0.0.1:0"))
+        .await
+        .expect("bind локального прокси")
+        .unwrap();
+    let local = listener.local_addr().unwrap();
+    let token = CancellationToken::new();
+    let shutdown = token.clone();
+    let task = tokio::spawn(async move {
+        proxy.serve(listener, shutdown).await.unwrap();
+    });
+    Harness { stats, local, token, task: Some(task) }
+}
+
+async fn start_local(kind: ProxyKind, upstream: SocketAddr) -> Harness {
+    start_local_profile(profile(kind, upstream)).await
+}
+
+impl Harness {
+    async fn stop(&mut self) {
+        self.token.cancel();
+        let task = self.task.take().expect("прокси уже остановлен");
+        tokio::time::timeout(STEP, task)
+            .await
+            .expect("локальный прокси не остановился за ограниченное время")
+            .expect("задача локального прокси завершилась паникой");
+        wait_active(&self.stats, 0).await;
+    }
+}
+
+async fn wait_active(stats: &Stats, expected: usize) {
+    let started = Instant::now();
+    loop {
+        let now = stats.snapshot().active;
+        if now == expected {
+            return;
+        }
+        assert!(started.elapsed() < STEP, "активных подключений {now}, ожидали {expected} за {STEP:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn read_head_from<S: AsyncRead + Unpin>(s: &mut S) -> Vec<u8> {
+    let mut buf = Vec::new();
+    loop {
+        let mut b = [0u8; 1];
+        let n = tokio::time::timeout(STEP, s.read(&mut b)).await.expect("таймаут чтения заголовка").unwrap();
+        if n == 0 {
+            panic!("соединение закрыто до конца заголовка: {:?}", String::from_utf8_lossy(&buf));
+        }
+        buf.push(b[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            return buf;
+        }
+        assert!(buf.len() < 8192, "слишком длинный заголовок");
+    }
+}
+
+async fn open_tunnel(local: SocketAddr, target: SocketAddr, inbound: Inbound) -> TcpStream {
+    let mut s = tokio::time::timeout(STEP, TcpStream::connect(local))
+        .await
+        .expect("таймаут подключения к локальному прокси")
+        .unwrap();
+    match inbound {
+        Inbound::HttpConnect => {
+            s.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let head = read_head_from(&mut s).await;
+            assert!(
+                head.starts_with(b"HTTP/1.1 200"),
+                "ожидали 200 на CONNECT, получено: {}",
+                String::from_utf8_lossy(&head)
+            );
+        }
+        Inbound::Socks5 => {
+            s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut method = [0u8; 2];
+            s.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [0x05, 0x00]);
+            let mut request = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+            request.extend_from_slice(&target.port().to_be_bytes());
+            s.write_all(&request).await.unwrap();
+            let mut reply = [0u8; 10];
+            s.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[0], 0x05, "SOCKS5 reply {reply:?}");
+            assert_eq!(reply[1], 0x00, "SOCKS5 CONNECT отклонён: {reply:?}");
+        }
+    }
+    s
+}
+
+fn reset_tcp(stream: TcpStream) {
+    // SO_LINGER=0 при закрытии отправляет RST, как аварийный обрыв соединения.
+    stream.set_zero_linger().expect("SO_LINGER=0");
+    drop(stream);
+}
+
+async fn spawn_upstream(kind: UpstreamKind) -> SocketAddr {
+    match kind {
+        UpstreamKind::Http => http_proxy(HttpProxyOpts::default()).await,
+        UpstreamKind::Socks5 => socks5_proxy(false).await,
+    }
+}
+
+/// Подменный upstream-прокси, который отвечает на рукопожатие успехом и
+/// дальше работает как обычный туннель до цели (HTTP CONNECT или SOCKS5).
+async fn accept_mock_tunnel(mut s: TcpStream, kind: ProxyKind) -> TcpStream {
+    match kind {
+        ProxyKind::Http => {
+            let head = read_head_from(&mut s).await;
+            assert!(head.starts_with(b"CONNECT "), "{}", String::from_utf8_lossy(&head));
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+        }
+        ProxyKind::Socks5 => {
+            let mut greeting = [0u8; 2];
+            s.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting[0], 0x05);
+            let mut methods = vec![0u8; greeting[1] as usize];
+            s.read_exact(&mut methods).await.unwrap();
+            s.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 4];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[0], 0x05);
+            assert_eq!(req[1], 0x01);
+            let addr_len = match req[3] {
+                0x01 => 4,
+                0x04 => 16,
+                0x03 => s.read_u8().await.unwrap() as usize,
+                other => panic!("неожиданный ATYP {other:#04x}"),
+            };
+            let mut rest = vec![0u8; addr_len + 2];
+            s.read_exact(&mut rest).await.unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        }
+    }
+    s
+}
+
+/// Подменный upstream-прокси, отклоняющий установление туннеля на рукопожатии.
+async fn rejecting_upstream(kind: UpstreamKind) -> SocketAddr {
+    let listener = tokio::time::timeout(STEP, TcpListener::bind("127.0.0.1:0")).await.unwrap().unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        match kind.profile_kind() {
+            ProxyKind::Http => {
+                let _ = read_head_from(&mut s).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+            ProxyKind::Socks5 => {
+                let mut greeting = [0u8; 2];
+                s.read_exact(&mut greeting).await.unwrap();
+                let mut methods = vec![0u8; greeting[1] as usize];
+                s.read_exact(&mut methods).await.unwrap();
+                s.write_all(&[0x05, 0x00]).await.unwrap();
+                let mut req = [0u8; 4];
+                s.read_exact(&mut req).await.unwrap();
+                let addr_len = match req[3] {
+                    0x01 => 4,
+                    0x04 => 16,
+                    0x03 => s.read_u8().await.unwrap() as usize,
+                    _ => 0,
+                };
+                let mut rest = vec![0u8; addr_len + 2];
+                let _ = s.read_exact(&mut rest).await;
+                let _ = s.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            }
+        }
+    });
+    addr
+}
+
+/// Цель, которая пишет `down` первой, принимает ровно `up` и затем ждёт EOF.
+async fn origin_server_first(up: &'static [u8], down: &'static [u8]) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(down).await.unwrap();
+        let mut got = vec![0u8; up.len()];
+        tokio::time::timeout(STEP, s.read_exact(&mut got)).await.expect("чтение up").unwrap();
+        assert_eq!(got, up, "искажение данных клиент→сервер");
+        let mut tail = Vec::new();
+        s.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty(), "лишние байты клиент→сервер: {tail:?}");
+    });
+    (addr, task)
+}
+
+/// Цель для полузакрытия со стороны клиента: читает до EOF, потом отвечает.
+async fn origin_client_half_close(up: &'static [u8], down: &'static [u8]) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, up, "искажение данных до полузакрытия клиента");
+        s.write_all(down).await.unwrap();
+    });
+    (addr, task)
+}
+
+/// Цель для полузакрытия со стороны сервера: отвечает и закрывает запись,
+/// продолжая читать данные клиента.
+async fn origin_server_half_close(up: &'static [u8], down: &'static [u8]) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(down).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, up, "искажение данных после полузакрытия сервера");
+    });
+    (addr, task)
+}
+
+/// Цель, которая принимает часть данных и подтверждает их, оставаясь открытой:
+/// клиент затем сбрасывает соединение (RST) в направлении клиент→сервер.
+async fn origin_for_client_reset(
+    up: &'static [u8],
+    banner: &'static [u8],
+    ack: &'static [u8],
+) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(banner).await.unwrap();
+        let mut got = vec![0u8; up.len()];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, up);
+        s.write_all(ack).await.unwrap();
+        let mut tail = Vec::new();
+        // После RST чтение может вернуть ошибку или EOF — оба варианта
+        // означают, что обрыв дошёл до цели.
+        let _ = s.read_to_end(&mut tail).await;
+    });
+    (addr, task)
+}
+
+/// Подменный upstream, который пишет `down`, принимает `up` и затем сбрасывает
+/// соединение (RST), не послав EOF: обрыв в направлении сервер→клиент.
+async fn upstream_reset_midstream(
+    kind: UpstreamKind,
+    up: &'static [u8],
+    down: &'static [u8],
+) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let kind = kind.profile_kind();
+    let task = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut s = accept_mock_tunnel(s, kind).await;
+        s.write_all(down).await.unwrap();
+        let mut got = vec![0u8; up.len()];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, up);
+        reset_tcp(s);
+    });
+    (addr, task)
+}
+
+/// Цель для отмены: принимает `up`, отвечает `down` и держит соединение, пока
+/// прокси не отменит сессию.
+async fn origin_for_cancel(up: &'static [u8], down: &'static [u8]) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut got = vec![0u8; up.len()];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, up);
+        s.write_all(down).await.unwrap();
+        let mut tail = Vec::new();
+        let _ = s.read_to_end(&mut tail).await;
+    });
+    (addr, task)
+}
+
+// --- Перехват логов -------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct LogEvent {
+    level: Level,
+    target: String,
+    message: String,
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<LogEvent>>>);
+
+impl LogBuffer {
+    fn push(&self, event: LogEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    fn events(&self) -> Vec<LogEvent> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn session_events(&self) -> Vec<LogEvent> {
+        self.events()
+            .into_iter()
+            .filter(|e| {
+                e.target.starts_with("bratsk_core::inbound") || e.target.starts_with("bratsk_core::relay")
+            })
+            .collect()
+    }
+
+    fn warnings(&self) -> Vec<LogEvent> {
+        self.session_events().into_iter().filter(|e| matches!(e.level, Level::WARN | Level::ERROR)).collect()
+    }
+
+    fn debug_closed(&self) -> Option<LogEvent> {
+        self.session_events()
+            .into_iter()
+            .rev()
+            .find(|e| e.level == Level::DEBUG && e.message.contains("закрыто"))
+    }
+
+    fn has_debug(&self) -> bool {
+        self.session_events().iter().any(|e| e.level == Level::DEBUG)
+    }
+}
+
+#[derive(Default)]
+struct MessageVisitor {
+    message: String,
+}
+
+impl Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_string();
+        }
+    }
+}
+
+struct CaptureLayer(LogBuffer);
+
+impl<S: Subscriber> Layer<S> for CaptureLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: TracingContext<'_, S>) {
+        let mut visitor = MessageVisitor::default();
+        event.record(&mut visitor);
+        self.0.push(LogEvent {
+            level: *event.metadata().level(),
+            target: event.metadata().target().to_string(),
+            message: visitor.message,
+        });
+    }
+}
+
+fn capture() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::registry().with(CaptureLayer(logs.clone()));
+    let guard = tracing::subscriber::set_default(subscriber);
+    (logs, guard)
+}
+
+fn assert_exact_counts(snap: StatsSnapshot, up: usize, down: usize, failed: u64) {
+    assert_eq!(
+        snap,
+        StatsSnapshot { active: 0, total: 1, failed, bytes_up: up as u64, bytes_down: down as u64 }
+    );
+}
+
+// --- Основные сценарии ----------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn normal_close_counts_each_direction_once_for_both_protocols() {
+    bounded(async {
+        const UP: &[u8] = b"up-request-7";
+        const DOWN: &[u8] = b"down-response-more-bytes";
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                logs.clear();
+                let upstream = spawn_upstream(upstream_kind).await;
+                let (origin, origin_task) = origin_server_first(UP, DOWN).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+
+                let mut c = open_tunnel(h.local, origin, inbound).await;
+                let mut down = vec![0u8; DOWN.len()];
+                tokio::time::timeout(STEP, c.read_exact(&mut down))
+                    .await
+                    .expect("чтение ответа")
+                    .unwrap();
+                assert_eq!(down, DOWN);
+                c.write_all(UP).await.unwrap();
+                c.shutdown().await.unwrap();
+                let mut eof = Vec::new();
+                tokio::time::timeout(STEP, c.read_to_end(&mut eof))
+                    .await
+                    .expect("EOF после закрытия")
+                    .unwrap();
+                assert!(eof.is_empty());
+                tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+                wait_active(&h.stats, 0).await;
+
+                assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+                let warns = logs.warnings();
+                assert!(
+                    warns.is_empty(),
+                    "нормальное закрытие ({upstream_kind:?}/{inbound:?}) не должно писать WARN/ERROR: {warns:?}"
+                );
+                let closed = logs
+                    .debug_closed()
+                    .unwrap_or_else(|| panic!("нет DEBUG-строки о закрытии для {upstream_kind:?}/{inbound:?}"));
+                assert!(
+                    closed.message.contains(&format!("↑{}", UP.len())),
+                    "в логе закрытия нет ↑{}: {closed:?}",
+                    UP.len()
+                );
+                assert!(
+                    closed.message.contains(&format!("↓{}", DOWN.len())),
+                    "в логе закрытия нет ↓{}: {closed:?}",
+                    DOWN.len()
+                );
+                drop(c);
+                h.stop().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn half_close_in_both_directions_preserves_data_and_counts() {
+    bounded(async {
+        const UP: &[u8] = b"half-up-9";
+        const DOWN: &[u8] = b"half-down-13-bytes";
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                // Полузакрытие инициирует клиент: сначала закрывается его запись.
+                logs.clear();
+                let upstream = spawn_upstream(upstream_kind).await;
+                let (origin, origin_task) = origin_client_half_close(UP, DOWN).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+                let mut c = open_tunnel(h.local, origin, inbound).await;
+                c.write_all(UP).await.unwrap();
+                c.shutdown().await.unwrap();
+                let mut down = Vec::new();
+                tokio::time::timeout(STEP, c.read_to_end(&mut down))
+                    .await
+                    .expect("чтение после полузакрытия клиента")
+                    .unwrap();
+                assert_eq!(down, DOWN);
+                tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+                wait_active(&h.stats, 0).await;
+                assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+                assert!(
+                    logs.warnings().is_empty(),
+                    "полузакрытие клиента {upstream_kind:?}/{inbound:?}: {:?}",
+                    logs.warnings()
+                );
+                drop(c);
+                h.stop().await;
+
+                // Полузакрытие инициирует сервер: его запись закрывается первой,
+                // но клиент ещё передаёт данные.
+                logs.clear();
+                let upstream = spawn_upstream(upstream_kind).await;
+                let (origin, origin_task) = origin_server_half_close(UP, DOWN).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+                let mut c = open_tunnel(h.local, origin, inbound).await;
+                let mut down = Vec::new();
+                tokio::time::timeout(STEP, c.read_to_end(&mut down))
+                    .await
+                    .expect("чтение после полузакрытия сервера")
+                    .unwrap();
+                assert_eq!(down, DOWN);
+                c.write_all(UP).await.unwrap();
+                c.shutdown().await.unwrap();
+                let mut eof = Vec::new();
+                let _ = tokio::time::timeout(STEP, c.read_to_end(&mut eof)).await;
+                tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+                wait_active(&h.stats, 0).await;
+                assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+                assert!(
+                    logs.warnings().is_empty(),
+                    "полузакрытие сервера {upstream_kind:?}/{inbound:?}: {:?}",
+                    logs.warnings()
+                );
+                drop(c);
+                h.stop().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reset_from_client_counts_delivered_bytes_and_stays_visible() {
+    bounded(async {
+        const UP: &[u8] = b"up-part-9";
+        const BANNER: &[u8] = b"banner-7";
+        const ACK: &[u8] = b"ack4";
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                logs.clear();
+                let upstream = spawn_upstream(upstream_kind).await;
+                let (origin, origin_task) = origin_for_client_reset(UP, BANNER, ACK).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+
+                let mut c = open_tunnel(h.local, origin, inbound).await;
+                let mut banner = vec![0u8; BANNER.len()];
+                c.read_exact(&mut banner).await.unwrap();
+                assert_eq!(banner, BANNER);
+                c.write_all(UP).await.unwrap();
+                let mut ack = vec![0u8; ACK.len()];
+                c.read_exact(&mut ack).await.unwrap();
+                assert_eq!(ack, ACK);
+                reset_tcp(c);
+                wait_active(&h.stats, 0).await;
+                tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+
+                assert_exact_counts(h.stats.snapshot(), UP.len(), BANNER.len() + ACK.len(), 1);
+                assert!(
+                    !logs.warnings().is_empty(),
+                    "сброс клиента ({upstream_kind:?}/{inbound:?}) должен оставаться видимым"
+                );
+                h.stop().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reset_from_server_counts_delivered_bytes_and_stays_visible() {
+    bounded(async {
+        const UP: &[u8] = b"up-6b";
+        const DOWN: &[u8] = b"down-payload-15";
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                logs.clear();
+                let (upstream, upstream_task) = upstream_reset_midstream(upstream_kind, UP, DOWN).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+
+                let mut c = open_tunnel(h.local, "127.0.0.1:9".parse().unwrap(), inbound).await;
+                let mut down = vec![0u8; DOWN.len()];
+                tokio::time::timeout(STEP, c.read_exact(&mut down))
+                    .await
+                    .expect("чтение down до сброса")
+                    .unwrap();
+                assert_eq!(down, DOWN);
+                c.write_all(UP).await.unwrap();
+                tokio::time::timeout(STEP, upstream_task).await.unwrap().unwrap();
+                wait_active(&h.stats, 0).await;
+
+                assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 1);
+                assert!(
+                    !logs.warnings().is_empty(),
+                    "сброс сервера ({upstream_kind:?}/{inbound:?}) должен оставаться видимым"
+                );
+                drop(c);
+                h.stop().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_counts_delivered_bytes_and_releases_active_session() {
+    bounded(async {
+        const UP: &[u8] = b"cancel-up-11";
+        const DOWN: &[u8] = b"cancel-down-15b";
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                logs.clear();
+                let upstream = spawn_upstream(upstream_kind).await;
+                let (origin, origin_task) = origin_for_cancel(UP, DOWN).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+                let local = h.local;
+
+                let mut c = open_tunnel(local, origin, inbound).await;
+                c.write_all(UP).await.unwrap();
+                let mut down = vec![0u8; DOWN.len()];
+                tokio::time::timeout(STEP, c.read_exact(&mut down))
+                    .await
+                    .expect("чтение down до отмены")
+                    .unwrap();
+                assert_eq!(down, DOWN);
+                wait_active(&h.stats, 1).await;
+
+                h.stop().await;
+                tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+
+                assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+                assert!(
+                    logs.warnings().is_empty(),
+                    "отмена ({upstream_kind:?}/{inbound:?}) не должна считаться ошибкой: {:?}",
+                    logs.warnings()
+                );
+                assert!(
+                    tokio::time::timeout(STEP, TcpStream::connect(local)).await.unwrap().is_err(),
+                    "после отмены порт не должен принимать подключения"
+                );
+                drop(c);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_of_pending_handshake_releases_session_without_failure() {
+    bounded(async {
+        let (logs, _guard) = capture();
+        let mut h = start_local(ProxyKind::Http, "127.0.0.1:9".parse().unwrap()).await;
+        let c = tokio::time::timeout(STEP, TcpStream::connect(h.local)).await.unwrap().unwrap();
+        wait_active(&h.stats, 1).await;
+        h.stop().await;
+        assert_eq!(
+            h.stats.snapshot(),
+            StatsSnapshot { active: 0, total: 1, failed: 0, bytes_up: 0, bytes_down: 0 }
+        );
+        assert!(logs.warnings().is_empty(), "{:?}", logs.warnings());
+        drop(c);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn upstream_handshake_failure_is_visible_for_both_inbound_protocols() {
+    bounded(async {
+        let (logs, _guard) = capture();
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                logs.clear();
+                let upstream = rejecting_upstream(upstream_kind).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+                let mut c = tokio::time::timeout(STEP, TcpStream::connect(h.local)).await.unwrap().unwrap();
+                match inbound {
+                    Inbound::HttpConnect => {
+                        c.write_all(
+                            format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                        let head = read_head_from(&mut c).await;
+                        assert!(
+                            head.starts_with(b"HTTP/1.1 502"),
+                            "ожидали 502: {}",
+                            String::from_utf8_lossy(&head)
+                        );
+                    }
+                    Inbound::Socks5 => {
+                        c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+                        let mut method = [0u8; 2];
+                        c.read_exact(&mut method).await.unwrap();
+                        assert_eq!(method, [0x05, 0x00]);
+                        let mut request = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+                        request.extend_from_slice(&target.port().to_be_bytes());
+                        c.write_all(&request).await.unwrap();
+                        let mut reply = [0u8; 10];
+                        c.read_exact(&mut reply).await.unwrap();
+                        assert_eq!(reply[0], 0x05);
+                        assert_ne!(reply[1], 0x00, "ошибка upstream должна дать ненулевой ответ");
+                    }
+                }
+                wait_active(&h.stats, 0).await;
+                assert_exact_counts(h.stats.snapshot(), 0, 0, 1);
+                assert!(
+                    !logs.warnings().is_empty(),
+                    "сбой рукопожатия ({upstream_kind:?}/{inbound:?}) должен быть виден в логе"
+                );
+                drop(c);
+                h.stop().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_client_handshake_is_visible_and_releases_session() {
+    bounded(async {
+        let (logs, _guard) = capture();
+        let upstream = http_proxy(HttpProxyOpts::default()).await;
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+        for inbound in Inbound::all() {
+            logs.clear();
+            let mut h = start_local(ProxyKind::Http, upstream).await;
+            let mut c = tokio::time::timeout(STEP, TcpStream::connect(h.local)).await.unwrap().unwrap();
+            match inbound {
+                Inbound::HttpConnect => {
+                    c.write_all(b"BAD\r\n\r\n").await.unwrap();
+                    let head = read_head_from(&mut c).await;
+                    assert!(
+                        head.starts_with(b"HTTP/1.1 400"),
+                        "ожидали 400: {}",
+                        String::from_utf8_lossy(&head)
+                    );
+                }
+                Inbound::Socks5 => {
+                    // Ни одного поддерживаемого метода (нужен 0x00).
+                    c.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+                    let mut reply = [0u8; 2];
+                    c.read_exact(&mut reply).await.unwrap();
+                    assert_eq!(reply, [0x05, 0xFF]);
+
+                    // Отдельное соединение с неподдерживаемой командой BIND.
+                    let mut h2 = start_local(ProxyKind::Http, upstream).await;
+                    let mut c2 =
+                        tokio::time::timeout(STEP, TcpStream::connect(h2.local)).await.unwrap().unwrap();
+                    c2.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+                    let mut method = [0u8; 2];
+                    c2.read_exact(&mut method).await.unwrap();
+                    assert_eq!(method, [0x05, 0x00]);
+                    let mut request = vec![0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1];
+                    request.extend_from_slice(&target.port().to_be_bytes());
+                    c2.write_all(&request).await.unwrap();
+                    let mut reply = [0u8; 10];
+                    c2.read_exact(&mut reply).await.unwrap();
+                    assert_eq!(reply[1], 0x07, "BIND должен получить код 0x07: {reply:?}");
+                    wait_active(&h2.stats, 0).await;
+                    assert_exact_counts(h2.stats.snapshot(), 0, 0, 1);
+                    drop(c2);
+                    h2.stop().await;
+                }
+            }
+            wait_active(&h.stats, 0).await;
+            assert_exact_counts(h.stats.snapshot(), 0, 0, 1);
+            assert!(
+                !logs.warnings().is_empty(),
+                "ошибка рукопожатия клиента ({inbound:?}) должна быть видна в логе"
+            );
+            drop(c);
+            h.stop().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pipelined_data_after_handshake_is_counted_once_for_both_protocols() {
+    bounded(async {
+        const UP: &[u8] = b"pipelined-up-12";
+        const DOWN: &[u8] = b"pipelined-down-14b";
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                logs.clear();
+                let upstream = spawn_upstream(upstream_kind).await;
+                let (origin, origin_task) = origin_server_first(UP, DOWN).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+
+                let mut c = tokio::time::timeout(STEP, TcpStream::connect(h.local)).await.unwrap().unwrap();
+                match inbound {
+                    Inbound::HttpConnect => {
+                        let mut packet =
+                            format!("CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n").into_bytes();
+                        packet.extend_from_slice(UP);
+                        c.write_all(&packet).await.unwrap();
+                        let head = read_head_from(&mut c).await;
+                        assert!(head.starts_with(b"HTTP/1.1 200"));
+                    }
+                    Inbound::Socks5 => {
+                        let mut packet = vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+                        packet.extend_from_slice(&origin.port().to_be_bytes());
+                        packet.extend_from_slice(UP);
+                        c.write_all(&packet).await.unwrap();
+                        let mut method = [0u8; 2];
+                        c.read_exact(&mut method).await.unwrap();
+                        assert_eq!(method, [0x05, 0x00]);
+                        let mut reply = [0u8; 10];
+                        c.read_exact(&mut reply).await.unwrap();
+                        assert_eq!(reply[1], 0x00);
+                    }
+                }
+                let mut down = vec![0u8; DOWN.len()];
+                c.read_exact(&mut down).await.unwrap();
+                assert_eq!(down, DOWN);
+                c.shutdown().await.unwrap();
+                let mut eof = Vec::new();
+                let _ = c.read_to_end(&mut eof).await;
+                tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+                wait_active(&h.stats, 0).await;
+
+                assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+                assert!(logs.warnings().is_empty(), "{:?}", logs.warnings());
+                drop(c);
+                h.stop().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tls_shutdown_error_after_complete_transfer_is_classified_separately() {
+    bounded(async {
+        const UP: &[u8] = b"up-after-close-notify";
+        const DOWN: &[u8] = b"down-before-shutdown";
+        let (logs, _guard) = capture();
+
+        for inbound in Inbound::all() {
+            logs.clear();
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let ca_file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(ca_file.path(), cert.cert.pem()).unwrap();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())),
+                )
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let head = read_head_from(&mut tls).await;
+                assert!(head.starts_with(b"CONNECT "));
+                tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                tls.write_all(DOWN).await.unwrap();
+                tls.flush().await.unwrap();
+                // Чистый close_notify в сторону клиента: обе стороны уже
+                // получили данные, сессия успешно передана.
+                tls.shutdown().await.unwrap();
+                let mut got = vec![0u8; UP.len()];
+                tls.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, UP);
+                let (tcp, _) = tls.get_mut();
+                tcp.set_zero_linger().unwrap();
+                drop(tls);
+            });
+
+            let p = ProxyProfile {
+                name: "tls-shutdown-test".into(),
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: upstream.port(),
+                username: None,
+                password: None,
+                tls: true,
+                tls_server_name: Some("localhost".into()),
+                tls_ca_file: Some(PathBuf::from(ca_file.path())),
+            };
+            let mut h = start_local_profile(p).await;
+            let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let mut c = open_tunnel(h.local, target, inbound).await;
+            let mut down = Vec::new();
+            tokio::time::timeout(STEP, c.read_to_end(&mut down))
+                .await
+                .expect("чтение down до close_notify")
+                .unwrap();
+            assert_eq!(down, DOWN);
+            c.write_all(UP).await.unwrap();
+            tokio::time::timeout(STEP, server_task).await.unwrap().unwrap();
+            // Даём RST дойти до локального прокси до завершающего shutdown.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c.shutdown().await.unwrap();
+            wait_active(&h.stats, 0).await;
+
+            assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+            let warns = logs.warnings();
+            assert!(
+                warns.is_empty(),
+                "ошибка shutdown после переданной сессии ({inbound:?}) не должна считаться сбоем: {warns:?}"
+            );
+            assert!(logs.has_debug(), "ошибка завершения ({inbound:?}) должна быть видна на уровне DEBUG");
+            drop(c);
+            h.stop().await;
+            drop(ca_file);
+        }
+    })
+    .await;
+}
