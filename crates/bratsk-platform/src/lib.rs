@@ -16,6 +16,7 @@ pub mod gnome;
 pub mod kde;
 #[cfg(target_os = "linux")]
 mod linux;
+mod process;
 
 pub mod emergency;
 pub mod journal;

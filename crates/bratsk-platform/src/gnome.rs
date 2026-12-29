@@ -2,8 +2,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use crate::{RouteSpec, SystemOps, SystemProxyState};
 
@@ -39,33 +38,18 @@ fn unsupported() -> io::Error {
 }
 
 fn command(program: &str, args: &[&str]) -> io::Result<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let output = crate::process::run(
+        program,
+        &mut cmd,
+        || {
             io::Error::other(format!(
                 "Не удалось запустить {program}. Установите libglib2.0-bin и dconf-cli."
             ))
-        })?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{program}: превышено время ожидания"),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child.wait_with_output()?;
+        },
+        "Слишком большой ответ утилиты GNOME",
+    )?;
     if !output.status.success() {
         return Err(io::Error::other(format!("{program}: не удалось прочитать/изменить настройки GNOME; проверьте сеанс D-Bus и ограничения администратора")));
     }
