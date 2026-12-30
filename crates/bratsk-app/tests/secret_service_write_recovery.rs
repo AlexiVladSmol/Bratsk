@@ -304,6 +304,43 @@ fn write_failure_confirms_state_without_blind_rewrite() {
     assert_eq!(duplicate_value, None);
     assert_value(&bus, KEY_B, None);
 
+    // 8a. Дубликаты, один из которых равен ожидаемому значению, и отказ до
+    //     применения CreateItem: наличие подходящей записи не превращает
+    //     первичную ошибку в успех; запись и удаление не выполняются, дубликаты
+    //     остаются до явной очистки.
+    let create_seen_before = bus.stat("seen", COLLECTION, "CreateItem");
+    let create_forwarded_before = bus.stat("forwarded", COLLECTION, "CreateItem");
+    let delete_before = bus.stat("forwarded", ITEM, "Delete");
+    bus.arm_faults(&[Fault::new(COLLECTION, "CreateItem", "error_before_apply")]);
+    let error = store
+        .set(KEY_A, VALUE_A_DUPLICATE)
+        .expect_err("отказ до записи при дубликатах не должен считать существующее значение успехом");
+    assert_service_error(&error);
+    assert_eq!(
+        delta(create_seen_before, bus.stat("seen", COLLECTION, "CreateItem")),
+        1,
+        "CreateItem не должен повторяться при дубликатах и отказе до записи"
+    );
+    assert_eq!(
+        delta(create_forwarded_before, bus.stat("forwarded", COLLECTION, "CreateItem")),
+        0,
+        "при отказе до записи новая запись не создаётся"
+    );
+    assert_eq!(delta(delete_before, bus.stat("forwarded", ITEM, "Delete")), 0);
+    bus.clear_faults();
+    assert_eq!(bus.direct_search(KEY_A), (2, None), "подтверждение не должно удалять или скрывать дубликаты");
+    assert_eq!(
+        bus.direct_search_values(KEY_A),
+        vec![VALUE_A_DUPLICATE.to_string(), VALUE_A_V5.to_string()],
+        "одна запись равна ожидаемому значению, вторая сохраняет прежнее"
+    );
+    let read_error = store.get(KEY_A).expect_err("чтение не должно скрывать дубликаты");
+    assert_eq!(read_error.kind(), ErrorKind::Other);
+    assert!(
+        !read_error.to_string().contains("bratsk-exp3"),
+        "ошибка чтения дубликатов не должна содержать значения: {read_error}"
+    );
+
     // 9. Очистка тестовых записей и повторная проверка отсутствия.
     bus.clear_faults();
     store.delete(KEY_A).unwrap();

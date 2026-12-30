@@ -267,9 +267,9 @@ impl ProxyBus {
         self.stats().get(&format!("prop.{interface}.{property}")).copied().unwrap_or(0)
     }
 
-    /// Reads the real keyring directly on the inner bus, bypassing the proxy.
-    /// Returns (number of matching items, value when there is exactly one).
-    pub fn direct_search(&self, key: &str) -> (usize, Option<String>) {
+    /// Reads all matching synthetic values directly on the inner bus, bypassing
+    /// the proxy. Values are sorted so assertions do not depend on item order.
+    pub fn direct_search_values(&self, key: &str) -> Vec<String> {
         let connection =
             zbus::block_on(zbus::connection::Builder::address(self.inner_address.as_str()).build())
                 .expect("прямое подключение к внутреннему D-Bus");
@@ -279,13 +279,24 @@ impl ProxyBus {
         collection.ensure_unlocked().expect("unlocked collection");
         let attributes = HashMap::from([("application", "bratsk"), ("profile", key)]);
         let items = collection.search_items(attributes).expect("поиск записей");
-        let value = if items.len() == 1 {
-            let bytes = items[0].get_secret().expect("чтение секрета");
-            Some(String::from_utf8(bytes).expect("UTF-8 синтетического секрета"))
-        } else {
-            None
-        };
-        (items.len(), value)
+        let mut values: Vec<String> = items
+            .iter()
+            .map(|item| {
+                let bytes = item.get_secret().expect("чтение секрета");
+                String::from_utf8(bytes).expect("UTF-8 синтетического секрета")
+            })
+            .collect();
+        values.sort();
+        values
+    }
+
+    /// Reads the real keyring directly on the inner bus, bypassing the proxy.
+    /// Returns (number of matching items, value when there is exactly one).
+    pub fn direct_search(&self, key: &str) -> (usize, Option<String>) {
+        let values = self.direct_search_values(key);
+        let count = values.len();
+        let value = if count == 1 { values.into_iter().next() } else { None };
+        (count, value)
     }
 
     /// Creates an extra synthetic item with the same profile attributes,
