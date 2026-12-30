@@ -19,8 +19,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use support::{
-    descendant_pids, kill_group, kill_pids, process_alive, recorded_pids, run_worker, thread_count,
-    wait_clean, write_script, CLEANUP_WITHIN, OPERATION_LIMIT,
+    descendant_pids, harness_thread_count, kill_group, kill_pids, process_alive, recorded_pids, run_worker,
+    wait_harness_clean, write_script, CLEANUP_WITHIN, OPERATION_LIMIT,
 };
 
 const DRIVER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -302,7 +302,7 @@ fn group_cleanup_does_not_trigger_procps_negative_pid_bug() {
     let stdout = fs::File::create(&stdout_path).unwrap();
     let stderr = fs::File::create(&stderr_path).unwrap();
     let exe = std::env::current_exe().unwrap();
-    let before = thread_count();
+    let before = harness_thread_count();
     let mut child = Command::new(exe)
         .args(["--ignored", "--exact", "group_kill_worker", "--nocapture"])
         .env("PATH", &fake.path)
@@ -349,7 +349,7 @@ fn group_cleanup_does_not_trigger_procps_negative_pid_bug() {
     assert!(status.success(), "worker завершился неуспешно: {status:?}\n{context}");
     assert!(log_text.is_empty(), "вызван внешний kill/sh: {log_text}");
     let pidfile_text = fake.pidfile.to_string_lossy().into_owned();
-    wait_clean(before, Some(&pidfile_text), "group_cleanup").unwrap();
+    wait_harness_clean(before, Some(&pidfile_text), "group_cleanup").unwrap();
 }
 
 #[test]
@@ -365,7 +365,7 @@ fn kill_group_zero_is_ignored_safely() {
         ("BRATSK_FAKE_KILL_LOG", log_text_path.as_str()),
         ("BRATSK_ZERO_MARKER", marker_text.as_str()),
     ];
-    let before = thread_count();
+    let before = harness_thread_count();
     let started = Instant::now();
     run_worker("kill_group_zero_worker", &envs, Duration::from_secs(10))
         .expect("kill_group(0) должен быть безопасным no-op в изолированной группе");
@@ -373,7 +373,7 @@ fn kill_group_zero_is_ignored_safely() {
     let log_text = read_optional(&fake.log);
     assert!(log_text.is_empty(), "вызван внешний kill/sh: {log_text}");
     assert_eq!(read_optional(&marker), "alive\n");
-    wait_clean(before, None, "kill_group_zero").unwrap();
+    wait_harness_clean(before, None, "kill_group_zero").unwrap();
 }
 
 #[test]
@@ -389,7 +389,7 @@ fn kill_pids_ignores_zero_and_own_pid() {
         ("BRATSK_FAKE_KILL_LOG", log_text_path.as_str()),
         ("BRATSK_FILTER_MARKER", marker_text.as_str()),
     ];
-    let before = thread_count();
+    let before = harness_thread_count();
     let started = Instant::now();
     run_worker("kill_pids_filter_target", &envs, Duration::from_secs(10))
         .expect("kill_pids должен игнорировать 0 и собственный PID");
@@ -397,7 +397,7 @@ fn kill_pids_ignores_zero_and_own_pid() {
     let log_text = read_optional(&fake.log);
     assert!(log_text.is_empty(), "вызван внешний kill/sh: {log_text}");
     assert_eq!(read_optional(&marker), "alive\n");
-    wait_clean(before, None, "kill_pids_filter").unwrap();
+    wait_harness_clean(before, None, "kill_pids_filter").unwrap();
 }
 
 #[test]
@@ -406,7 +406,7 @@ fn run_worker_timeout_cleans_descendant_without_external_kill() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = fake_kill_env(tmp.path());
     let self_pidfile = tmp.path().join("worker.self.pid");
-    let before = thread_count();
+    let before = harness_thread_count();
     let outcome =
         drive_worker(tmp.path(), "run_worker_timeout_target", Duration::from_secs(2), &fake, &self_pidfile);
     let context = outcome.detail();
@@ -425,7 +425,7 @@ fn run_worker_timeout_cleans_descendant_without_external_kill() {
     assert!(outcome.leftovers.is_empty(), "после run_worker остались живые процессы: {context}");
     assert!(outcome.cleanup_errors.is_empty(), "ошибки уборки: {context}");
     assert!(outcome.elapsed < OPERATION_LIMIT, "сценарий занял {:?}: {context}", outcome.elapsed);
-    wait_clean(before, Some(&pidfile_text), "run_worker_timeout").unwrap();
+    wait_harness_clean(before, Some(&pidfile_text), "run_worker_timeout").unwrap();
 }
 
 #[test]
@@ -434,7 +434,7 @@ fn run_worker_nonzero_exit_cleans_descendant_without_hang() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = fake_kill_env(tmp.path());
     let self_pidfile = tmp.path().join("worker.self.pid");
-    let before = thread_count();
+    let before = harness_thread_count();
     let outcome =
         drive_worker(tmp.path(), "run_worker_nonzero_target", Duration::from_secs(5), &fake, &self_pidfile);
     let context = outcome.detail();
@@ -453,7 +453,7 @@ fn run_worker_nonzero_exit_cleans_descendant_without_hang() {
     assert!(outcome.leftovers.is_empty(), "после run_worker остались живые процессы: {context}");
     assert!(outcome.cleanup_errors.is_empty(), "ошибки уборки: {context}");
     assert!(outcome.elapsed < OPERATION_LIMIT, "сценарий занял {:?}: {context}", outcome.elapsed);
-    wait_clean(before, Some(&pidfile_text), "run_worker_nonzero").unwrap();
+    wait_harness_clean(before, Some(&pidfile_text), "run_worker_nonzero").unwrap();
 }
 
 #[test]
@@ -462,7 +462,7 @@ fn run_worker_success_unclosed_pipe_preserves_partial_output_and_cleans_descenda
     let tmp = tempfile::tempdir().unwrap();
     let fake = fake_kill_env(tmp.path());
     let self_pidfile = tmp.path().join("worker.self.pid");
-    let before = thread_count();
+    let before = harness_thread_count();
     let started = Instant::now();
     let outcome = drive_worker(
         tmp.path(),
@@ -488,7 +488,7 @@ fn run_worker_success_unclosed_pipe_preserves_partial_output_and_cleans_descenda
     assert!(outcome.leftovers.is_empty(), "после run_worker остались живые процессы: {context}");
     assert!(outcome.cleanup_errors.is_empty(), "ошибки уборки: {context}");
     assert!(elapsed < OPERATION_LIMIT, "сценарий занял {elapsed:?}: {context}");
-    wait_clean(before, Some(&pidfile_text), "run_worker_unclosed_success").unwrap();
+    wait_harness_clean(before, Some(&pidfile_text), "run_worker_unclosed_success").unwrap();
 }
 
 #[test]
@@ -498,7 +498,7 @@ fn run_worker_timeout_unclosed_pipe_preserves_partial_output_and_cleans() {
     let fake = fake_kill_env(tmp.path());
     let self_pidfile = tmp.path().join("worker.self.pid");
     let escape_pidfile = tmp.path().join("escape.pids");
-    let before = thread_count();
+    let before = harness_thread_count();
     let started = Instant::now();
     let outcome = drive_worker(
         tmp.path(),
@@ -532,7 +532,7 @@ fn run_worker_timeout_unclosed_pipe_preserves_partial_output_and_cleans() {
     assert!(outcome.leftovers.is_empty(), "после run_worker остались живые записанные процессы: {context}");
     assert!(outcome.cleanup_errors.is_empty(), "ошибки уборки: {context}");
     assert!(elapsed < OPERATION_LIMIT, "сценарий занял {elapsed:?}: {context}");
-    wait_clean(before, Some(&pidfile_text), "run_worker_unclosed_timeout").unwrap();
+    wait_harness_clean(before, Some(&pidfile_text), "run_worker_unclosed_timeout").unwrap();
 }
 
 #[test]

@@ -32,8 +32,42 @@ pub fn write_script(dir: &Path, name: &str, body: &str) {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+const HARNESS_THREAD_PREFIX: &str = "bratsk-";
+
 pub fn thread_count() -> usize {
     fs::read_dir("/proc/self/task").expect("Linux /proc/self/task").count()
+}
+
+/// Число потоков, созданных тестовой обвязкой или проверяемым кодом.
+///
+/// libtest называет потоки тестов их функциями и в многопоточном режиме
+/// может создать поток следующего теста уже после снятия базового замера.
+/// Поэтому в тестовом процессе с несколькими тестами общий счётчик потоков
+/// непригоден для проверки уборки; свои потоки имеют префикс `bratsk-`.
+pub fn harness_thread_count() -> usize {
+    fs::read_dir("/proc/self/task")
+        .expect("Linux /proc/self/task")
+        .flatten()
+        .filter(|entry| {
+            fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|comm| comm.starts_with(HARNESS_THREAD_PREFIX))
+        })
+        .count()
+}
+
+fn thread_names() -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir("/proc/self/task")
+        .expect("Linux /proc/self/task")
+        .flatten()
+        .map(|entry| {
+            fs::read_to_string(entry.path().join("comm"))
+                .unwrap_or_else(|_| "<нет comm>".to_owned())
+                .trim()
+                .to_owned()
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 #[derive(Clone, Copy)]
@@ -151,12 +185,15 @@ pub fn recorded_pids(pidfile: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Ждёт возврата числа потоков и отсутствия дочерних/записанных потомков
-/// в пределах [`CLEANUP_WITHIN`].
-pub fn wait_clean(threads_before: usize, pidfile: Option<&str>, context: &str) -> Result<(), String> {
+fn wait_clean_with(
+    threads_before: usize,
+    pidfile: Option<&str>,
+    context: &str,
+    threads_now: fn() -> usize,
+) -> Result<(), String> {
     let deadline = Instant::now() + CLEANUP_WITHIN;
     loop {
-        let threads = thread_count();
+        let threads = threads_now();
         let children = direct_children();
         let alive: Vec<u32> = pidfile
             .map(recorded_pids)
@@ -169,11 +206,26 @@ pub fn wait_clean(threads_before: usize, pidfile: Option<&str>, context: &str) -
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "{context}: за {CLEANUP_WITHIN:?} ресурсы не освободились: потоков {threads} (было {threads_before}), дочерние {children:?}, живые потомки {alive:?}"
+                "{context}: за {CLEANUP_WITHIN:?} ресурсы не освободились: потоков {threads} (было {threads_before}), дочерние {children:?}, живые потомки {alive:?}, потоки {:?}",
+                thread_names()
             ));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Ждёт возврата общего числа потоков и отсутствия дочерних/записанных
+/// потомков в пределах [`CLEANUP_WITHIN`]. Используется в процессе, где
+/// запущен ровно один тест (например, worker-процессе).
+pub fn wait_clean(threads_before: usize, pidfile: Option<&str>, context: &str) -> Result<(), String> {
+    wait_clean_with(threads_before, pidfile, context, thread_count)
+}
+
+/// Как [`wait_clean`], но учитывает только потоки тестовой обвязки и
+/// проверяемого кода — для многопоточного прогона libtest, который может
+/// добавлять потоки других тестов во время замера.
+pub fn wait_harness_clean(threads_before: usize, pidfile: Option<&str>, context: &str) -> Result<(), String> {
+    wait_clean_with(threads_before, pidfile, context, harness_thread_count)
 }
 
 fn ancestor_pids() -> HashSet<u32> {
