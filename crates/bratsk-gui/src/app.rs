@@ -5704,6 +5704,8 @@ mod palette_ui_tests {
     use bratsk_app::secrets::MemoryStore;
     use egui::{Color32, Theme, ThemePreference};
 
+    const URI_SECRET: &str = "synthetic-99-uri-secret";
+
     fn app_fixture(mode: Mode) -> (tokio::runtime::Runtime, TempDir, BratskApp) {
         let rt = runtime();
         let dir = TempDir::new("palette-ui");
@@ -5771,6 +5773,61 @@ mod palette_ui_tests {
                 app.profiles_panel(ui);
             });
         })
+    }
+
+    fn render_editor(app: &mut BratskApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1200.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.editor(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn click_editor_at(app: &mut BratskApp, ctx: &egui::Context, center: egui::Pos2) {
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_editor(app, ctx, vec![egui::Event::PointerMoved(center)]);
+        let _ = render_editor(app, ctx, vec![pointer(true)]);
+        let _ = render_editor(app, ctx, vec![pointer(false)]);
+    }
+
+    fn click_editor_text(app: &mut BratskApp, ctx: &egui::Context, label: &str) {
+        let output = render_editor(app, ctx, Vec::new());
+        let center = find_text(&rendered_texts(&output), label).rect.center();
+        click_editor_at(app, ctx, center);
+    }
+
+    fn type_uri_in_editor(app: &mut BratskApp, ctx: &egui::Context, uri: &str) {
+        let output = render_editor(app, ctx, Vec::new());
+        let center = find_text(&rendered_texts(&output), "http://, https:// или socks5://").rect.center();
+        click_editor_at(app, ctx, center);
+        let _ = render_editor(app, ctx, vec![egui::Event::Text(uri.to_string())]);
+        let _ = render_editor(app, ctx, Vec::new());
+    }
+
+    fn assert_readable_on_background(
+        output: &egui::FullOutput,
+        text: &RenderedText,
+        color: Color32,
+        theme: &str,
+        label: &str,
+    ) {
+        let background = background_at(output, text.rect.center())
+            .unwrap_or_else(|| panic!("{theme}: не найден фон под «{label}»"));
+        let ratio = contrast_ratio(color, background);
+        assert!(
+            ratio >= 4.5,
+            "{theme}: «{label}» имеет контраст {ratio:.2} (< 4,5), цвет {color:?}, фон {background:?}"
+        );
     }
 
     #[derive(Clone, Debug)]
@@ -6113,6 +6170,140 @@ mod palette_ui_tests {
                 style.spacing.button_padding,
                 egui::vec2(10.0, 4.0),
                 "отступы кнопок должны сохраняться для {theme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn main_integration_wpad_ca_and_uri_errors_follow_palette_in_both_themes() {
+        let (_rt, dir, mut app) = app_fixture(Mode::SystemProxy);
+        for (theme, preference, palette) in themes() {
+            let ctx = egui::Context::default();
+            ctx.set_theme(preference);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+            // #97: предупреждение WPAD в системном режиме берёт цвет из палитры.
+            app.settings.mode = Mode::SystemProxy;
+            let output = run_frame(&ctx, Vec::new(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.top_bar(ui));
+            });
+            let texts = rendered_texts(&output);
+            let wpad = find_text(&texts, "Предупреждение WPAD");
+            assert_eq!(
+                section_color(wpad, "Предупреждение WPAD"),
+                palette.warning,
+                "{theme}: предупреждение WPAD должно использовать warning из палитры"
+            );
+            assert_readable_on_background(&output, wpad, palette.warning, theme, "предупреждение WPAD");
+
+            // #77 и #67: предупреждение TLS, ошибка CA и ошибка импорта URI.
+            app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+            app.form.as_mut().unwrap().tls = true;
+            app.form_error = None;
+
+            let output = render_editor(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let tls_warning =
+                find_text(&texts, "При TLS до прокси-сервера разделение вложенного ClientHello");
+            assert_eq!(
+                section_color(tls_warning, "При TLS до прокси-сервера"),
+                palette.warning,
+                "{theme}: предупреждение TLS должно использовать warning из палитры"
+            );
+            assert_readable_on_background(&output, tls_warning, palette.warning, theme, "предупреждение TLS");
+
+            let missing = dir.path().join(format!("missing-ca-{theme}.pem"));
+            app.apply_ca_file_choice(Some(missing.clone()));
+            let ca_error = app.form_error.clone().expect("отсутствующий CA должен дать ошибку");
+            assert!(ca_error.contains("не найден"), "{theme}: {ca_error}");
+            let output = render_editor(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let ca_text = find_text(&texts, &ca_error);
+            assert_eq!(
+                section_color(ca_text, &ca_error),
+                palette.error,
+                "{theme}: ошибка выбора CA должна использовать error из палитры"
+            );
+            assert_readable_on_background(&output, ca_text, palette.error, theme, "ошибка CA");
+
+            app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+            app.form_error = None;
+            let before = app.form.clone();
+            type_uri_in_editor(&mut app, &ctx, &format!("http://alice:{URI_SECRET}@proxy.example:0"));
+            click_editor_text(&mut app, &ctx, "Заполнить");
+            assert_eq!(app.form, before, "{theme}: ошибочный URI не должен менять форму");
+            let uri_error = app.form_error.clone().expect("ошибочный URI должен дать ошибку");
+            assert!(!uri_error.contains(URI_SECRET), "{theme}: ошибка раскрыла пароль: {uri_error}");
+            let output = render_editor(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let error_text = find_text(&texts, &uri_error);
+            assert_eq!(
+                section_color(error_text, &uri_error),
+                palette.error,
+                "{theme}: ошибка импорта URI должна использовать error из палитры"
+            );
+            assert_readable_on_background(&output, error_text, palette.error, theme, "ошибка URI");
+            let joined = all_text(&texts);
+            assert!(!joined.contains(URI_SECRET), "{theme}: пароль URI показан в редакторе: {joined}");
+        }
+    }
+
+    #[test]
+    fn valid_uri_import_clears_stale_ca_error_and_uses_theme_palette() {
+        let (_rt, dir, mut app) = app_fixture(Mode::LocalOnly);
+        let stale_ca = dir.path().join("stale-missing-ca.pem");
+        for (theme, preference, palette) in themes() {
+            let ctx = egui::Context::default();
+            ctx.set_theme(preference);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+            app.settings.mode = Mode::LocalOnly;
+            app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+            {
+                let form = app.form.as_mut().unwrap();
+                form.tls = true;
+                form.tls_server_name = "old.invalid".into();
+                form.tls_ca_file = stale_ca.display().to_string();
+            }
+            app.form_error = None;
+            app.apply_ca_file_choice(Some(stale_ca.clone()));
+            assert!(
+                app.form_error.as_deref().is_some_and(|e| e.contains("не найден")),
+                "{theme}: прежняя ошибка CA должна быть установлена"
+            );
+            let _ = render_editor(&mut app, &ctx, Vec::new());
+
+            type_uri_in_editor(&mut app, &ctx, &format!("https://alice:{URI_SECRET}@new.example"));
+            click_editor_text(&mut app, &ctx, "Заполнить");
+            let form = app.form.as_ref().expect("форма должна остаться открытой");
+            assert_eq!(form.host, "new.example", "{theme}");
+            assert_eq!(form.port, "443", "{theme}");
+            assert!(form.tls, "{theme}");
+            assert_eq!(form.tls_server_name, "", "{theme}: старое имя должно быть очищено");
+            assert_eq!(form.tls_ca_file, "", "{theme}: старый путь CA должен быть очищен");
+            assert_eq!(form.password, URI_SECRET, "{theme}");
+            assert!(!form.show_password, "{theme}: импортированный пароль должен быть скрыт");
+            assert!(app.form_error.is_none(), "{theme}: успешный импорт снимает ошибку CA");
+
+            let output = render_editor(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let joined = all_text(&texts);
+            assert!(joined.contains("Корневой сертификат"), "{theme}: нет поля CA: {joined}");
+            assert!(joined.contains("Выбрать файл…"), "{theme}: нет кнопки выбора CA: {joined}");
+            assert!(!joined.contains(URI_SECRET), "{theme}: пароль показан в редакторе: {joined}");
+            assert!(!joined.contains("не найден"), "{theme}: старая ошибка CA осталась: {joined}");
+            let warning = find_text(&texts, "При TLS до прокси-сервера разделение вложенного ClientHello");
+            assert_eq!(
+                section_color(warning, "При TLS до прокси-сервера"),
+                palette.warning,
+                "{theme}: предупреждение TLS после импорта URI"
+            );
+            assert_readable_on_background(
+                &output,
+                warning,
+                palette.warning,
+                theme,
+                "предупреждение TLS после импорта",
             );
         }
     }
