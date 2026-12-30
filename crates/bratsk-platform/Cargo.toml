@@ -4,6 +4,7 @@ description = "Bratsk: ОС-зависимая часть — защищённы
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 bratsk-core = { path = "../bratsk-core" }
