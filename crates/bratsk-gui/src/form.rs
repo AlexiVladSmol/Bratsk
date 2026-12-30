@@ -17,6 +17,25 @@ pub(crate) enum CaSelection {
     Rejected(String),
 }
 
+/// Ошибка доступа к CA-файлу. На Windows std не относит блокировку файла
+/// другим процессом (`ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`)
+/// к `PermissionDenied`, поэтому учитываем эти коды отдельно.
+fn ca_access_denied(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        matches!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Быстрая проверка CA-файла: существует, является обычным файлом и читается.
 /// Содержимое файла никогда не попадает в текст ошибки.
 pub(crate) fn validate_ca_file(path: &Path) -> Result<(), String> {
@@ -25,6 +44,9 @@ pub(crate) fn validate_ca_file(path: &Path) -> Result<(), String> {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(format!("файл сертификата CA не найден: {display}"));
+        }
+        Err(e) if ca_access_denied(&e) => {
+            return Err(format!("файл сертификата CA недоступен для чтения: {display}"));
         }
         Err(_) => {
             return Err(format!("не удалось проверить файл сертификата CA: {display}"));
@@ -38,7 +60,7 @@ pub(crate) fn validate_ca_file(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(format!("файл сертификата CA не найден: {display}"));
         }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+        Err(e) if ca_access_denied(&e) => {
             return Err(format!("файл сертификата CA недоступен для чтения: {display}"));
         }
         Err(_) => return Err(format!("не удалось открыть файл сертификата CA: {display}")),
@@ -47,6 +69,9 @@ pub(crate) fn validate_ca_file(path: &Path) -> Result<(), String> {
     match file.read_exact(&mut probe) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(e) if ca_access_denied(&e) => {
+            Err(format!("файл сертификата CA недоступен для чтения: {display}"))
+        }
         Err(_) => Err(format!("не удалось прочитать файл сертификата CA: {display}")),
     }
 }
