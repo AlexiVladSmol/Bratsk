@@ -4906,7 +4906,14 @@ mod ca_file_ui_tests {
 
         let message = app.form_error.clone().expect("нечитаемый файл должен дать ошибку");
         assert!(message.contains("файл сертификата CA"), "нет понятной причины: {message}");
+        #[cfg(unix)]
         assert!(message.contains("недоступен для чтения"), "нет причины отказа: {message}");
+        #[cfg(windows)]
+        assert!(
+            message.contains("не удалось открыть файл сертификата CA")
+                || message.contains("недоступен для чтения"),
+            "нет причины отказа: {message}"
+        );
         assert!(!message.contains(SECRET_CA_CONTENT), "содержимое файла раскрыто в сообщении: {message}");
         assert_eq!(app.form.as_ref().unwrap().tls_ca_file, path.display().to_string());
 
