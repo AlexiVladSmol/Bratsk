@@ -15,8 +15,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use support::{
-    kill_group, kill_pids, process_alive, recorded_pids, session_of, session_pids, thread_count, wait_clean,
-    write_script, CLEANUP_WITHIN, OPERATION_LIMIT,
+    harness_thread_count, kill_group, kill_pids, process_alive, recorded_pids, session_of, session_pids,
+    wait_harness_clean, write_script, CLEANUP_WITHIN, OPERATION_LIMIT,
 };
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -314,7 +314,7 @@ fn run_interrupt_scenario(signal: &str, expected_code: i32, early: bool) {
     let script = workflow_test_script();
     let tmp = tempfile::tempdir().unwrap();
     let paths = paths(tmp.path());
-    let before = thread_count();
+    let before = harness_thread_count();
     let started = Instant::now();
     let (mut step, _path) = spawn_step(&paths, &script, early, "hang");
     let step_pid = step.id();
@@ -377,7 +377,7 @@ fn run_interrupt_scenario(signal: &str, expected_code: i32, early: bool) {
     let detail = fixture_detail(status, &leftovers, still_present, &cleanup, &paths);
 
     assert!(cleanup.is_none(), "не удалось убрать процессы сценария: {detail}");
-    wait_clean(before, None, "release_workflow_cleanup").unwrap_or_else(|error| {
+    wait_harness_clean(before, None, "release_workflow_cleanup").unwrap_or_else(|error| {
         panic!("{error}: {detail}");
     });
     assert_eq!(
@@ -414,7 +414,7 @@ fn workflow_step_preserves_failing_cargo_status_after_cleanup() {
     let script = workflow_test_script();
     let tmp = tempfile::tempdir().unwrap();
     let paths = paths(tmp.path());
-    let before = thread_count();
+    let before = harness_thread_count();
     let started = Instant::now();
     let (mut step, _path) = spawn_step(&paths, &script, false, "fail");
     let step_pid = step.id();
@@ -444,7 +444,7 @@ fn workflow_step_preserves_failing_cargo_status_after_cleanup() {
     let cleanup = cleanup_scenario(&recorded, &[step_sid, sid]);
     let detail = fixture_detail(Some(status), &leftovers, still_present, &cleanup, &paths);
     assert!(cleanup.is_none(), "не удалось убрать процессы сценария: {detail}");
-    wait_clean(before, None, "release_workflow_cleanup").unwrap_or_else(|error| {
+    wait_harness_clean(before, None, "release_workflow_cleanup").unwrap_or_else(|error| {
         panic!("{error}: {detail}");
     });
     assert_eq!(status.code(), Some(7), "код отказа cargo не сохранён: {detail}");
