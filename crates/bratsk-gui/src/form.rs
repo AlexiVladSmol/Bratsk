@@ -321,6 +321,44 @@ mod tests {
     }
 
     #[test]
+    fn ca_access_denied_classifies_permission_and_platform_lock_errors() {
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        assert!(ca_access_denied(&denied));
+        assert!(!ca_access_denied(&missing));
+
+        let sharing_violation = io::Error::from_raw_os_error(32);
+        let lock_violation = io::Error::from_raw_os_error(33);
+        #[cfg(windows)]
+        {
+            assert!(
+                ca_locked_by_other_process(&sharing_violation),
+                "ERROR_SHARING_VIOLATION должен считаться блокировкой файла"
+            );
+            assert!(
+                ca_locked_by_other_process(&lock_violation),
+                "ERROR_LOCK_VIOLATION должен считаться блокировкой файла"
+            );
+            assert!(ca_access_denied(&sharing_violation));
+            assert!(ca_access_denied(&lock_violation));
+            assert!(!ca_access_denied(&io::Error::from_raw_os_error(2)));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(
+                !ca_locked_by_other_process(&sharing_violation),
+                "на Unix код 32 не является блокировкой файла Windows"
+            );
+            assert!(
+                !ca_locked_by_other_process(&lock_violation),
+                "на Unix код 33 не является блокировкой файла Windows"
+            );
+            assert!(!ca_access_denied(&sharing_violation));
+            assert!(!ca_access_denied(&lock_violation));
+        }
+    }
+
+    #[test]
     fn ca_selection_cancel_keeps_form_unchanged() {
         let mut form = ca_form(true);
         form.tls_ca_file = "existing-ca.pem".into();
@@ -438,6 +476,10 @@ mod tests {
         match apply_ca_selection(&mut form, Some(path.clone())) {
             CaSelection::Rejected(message) => {
                 assert!(message.contains("файл сертификата CA"), "нет понятной причины: {message}");
+                assert!(
+                    message.contains("недоступен для чтения"),
+                    "блокировка другим процессом должна считаться отказом доступа: {message}"
+                );
                 assert!(
                     !message.contains(SECRET_CA_CONTENT),
                     "содержимое файла раскрыто в сообщении: {message}"
