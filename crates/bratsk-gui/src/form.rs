@@ -1,10 +1,251 @@
 //! Форма редактирования профиля: строки как ввёл пользователь + проверка.
 
+use std::fmt;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 
 use bratsk_core::{ProxyKind, ProxyProfile};
 
-#[derive(Clone, Debug, PartialEq)]
+/// Разобранные из URI поля профиля. Пароль не показывается в отладочном выводе.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProxyUri {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub tls: bool,
+}
+
+impl fmt::Debug for ProxyUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyUri")
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+/// Разбирает URI прокси `http://`, `https://` или `socks5://`.
+///
+/// Поддерживаются IPv6 в квадратных скобках, процентное кодирование логина,
+/// пароля и адреса, а также порт по умолчанию для схемы. Текст ошибки не
+/// содержит исходный URI и секреты.
+pub fn parse_proxy_uri(input: &str) -> Result<ProxyUri, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("вставьте URI прокси, например http://user:pass@10.0.0.5:3128".into());
+    }
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URI прокси не должен содержать пробелы и управляющие символы".into());
+    }
+    let Some((scheme_raw, rest)) = s.split_once("://") else {
+        return Err("URI прокси должен начинаться со схемы http://, https:// или socks5://".into());
+    };
+    if scheme_raw.is_empty()
+        || !scheme_raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Err("URI прокси должен начинаться со схемы http://, https:// или socks5://".into());
+    }
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let (kind, tls, default_port) = match scheme.as_str() {
+        "http" => (ProxyKind::Http, false, 80),
+        "https" => (ProxyKind::Http, true, 443),
+        "socks5" => (ProxyKind::Socks5, false, 1080),
+        _ => return Err("поддерживаются только URI http://, https:// и socks5://".into()),
+    };
+
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if !(tail.is_empty() || tail == "/") {
+        return Err("URI прокси не должен содержать путь, параметры или фрагмент".into());
+    }
+    if authority.is_empty() {
+        return Err("в URI прокси не указан адрес сервера".into());
+    }
+
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, authority),
+    };
+    if hostport.is_empty() {
+        return Err("в URI прокси не указан адрес сервера".into());
+    }
+    let (host, port) = parse_host_port(hostport, default_port)?;
+    let (username, password) = match userinfo {
+        Some(raw) => parse_userinfo(raw, kind)?,
+        None => (None, None),
+    };
+
+    Ok(ProxyUri { kind, host, port, username, password, tls })
+}
+
+fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), String> {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let close =
+            rest.find(']').ok_or_else(|| "не закрыта квадратная скобка в IPv6-адресе URI".to_string())?;
+        let raw_host = &rest[..close];
+        let after = &rest[close + 1..];
+        if raw_host.is_empty() {
+            return Err("пустой IPv6-адрес в URI прокси".into());
+        }
+        let host = percent_decode(raw_host, "адресе")?;
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err("некорректный IPv6-адрес в URI прокси".into());
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(raw_port) = after.strip_prefix(':') {
+            parse_port(raw_port)?
+        } else {
+            return Err("после IPv6-адреса в URI прокси ожидается «:порт»".into());
+        };
+        return Ok((host, port));
+    }
+    if hostport.contains('[') || hostport.contains(']') {
+        return Err("некорректные квадратные скобки в адресе URI прокси".into());
+    }
+    let (raw_host, port) = match hostport.rsplit_once(':') {
+        Some((host, raw_port)) => {
+            if host.contains(':') {
+                return Err("IPv6-адрес в URI прокси указывается в квадратных скобках".into());
+            }
+            (host, parse_port(raw_port)?)
+        }
+        None => (hostport, default_port),
+    };
+    if raw_host.is_empty() {
+        return Err("в URI прокси не указан адрес сервера".into());
+    }
+    let host = percent_decode(raw_host, "адресе")?;
+    validate_host(&host)?;
+    Ok((host, port))
+}
+
+fn parse_port(raw: &str) -> Result<u16, String> {
+    let err = || "порт в URI прокси — число от 1 до 65535".to_string();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err());
+    }
+    let port: u16 = raw.parse().map_err(|_| err())?;
+    if port == 0 {
+        return Err(err());
+    }
+    Ok(port)
+}
+
+fn validate_host(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 255 {
+        return Err("некорректный адрес прокси в URI".into());
+    }
+    if host.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']' | ':' | '%')
+    }) {
+        return Err("некорректный адрес прокси в URI".into());
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err("некорректный IPv4-адрес в URI прокси".into());
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return Err("некорректный адрес прокси в URI".into());
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return Err("некорректный адрес прокси в URI".into());
+        }
+        if !label.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            return Err("некорректный адрес прокси в URI".into());
+        }
+    }
+    Ok(())
+}
+
+fn parse_userinfo(raw: &str, kind: ProxyKind) -> Result<(Option<String>, Option<String>), String> {
+    if raw.is_empty() {
+        return Err("пустые учётные данные в URI прокси".into());
+    }
+    let (user_raw, pass_raw) = match raw.split_once(':') {
+        Some((user, pass)) => (user, Some(pass)),
+        None => (raw, None),
+    };
+    let username = percent_decode(user_raw, "логине")?;
+    if username.trim().is_empty() {
+        return Err("в URI прокси не указан логин".into());
+    }
+    if username.chars().any(|c| c.is_control()) {
+        return Err("некорректный логин в URI прокси".into());
+    }
+    if username != username.trim() {
+        return Err("логин в URI прокси не должен начинаться или заканчиваться пробелом".into());
+    }
+    let password = match pass_raw {
+        Some(raw_password) => {
+            let value = percent_decode(raw_password, "пароле")?;
+            if value.chars().any(|c| c.is_control()) {
+                return Err("некорректный пароль в URI прокси".into());
+            }
+            (!value.is_empty()).then_some(value)
+        }
+        None => None,
+    };
+    if kind == ProxyKind::Socks5
+        && (username.len() > 255 || password.as_deref().is_some_and(|p| p.len() > 255))
+    {
+        return Err("для SOCKS5 логин и пароль не должны быть длиннее 255 байт".into());
+    }
+    Ok((Some(username), password))
+}
+
+fn percent_decode(input: &str, field: &str) -> Result<String, String> {
+    if !input.contains('%') {
+        return Ok(input.to_string());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(format!("некорректное процентное кодирование в {field} URI прокси"));
+            }
+            let Some(hi) = hex_value(bytes[i + 1]) else {
+                return Err(format!("некорректное процентное кодирование в {field} URI прокси"));
+            };
+            let Some(lo) = hex_value(bytes[i + 2]) else {
+                return Err(format!("некорректное процентное кодирование в {field} URI прокси"));
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("некорректная UTF-8 последовательность в {field} URI прокси"))
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ProfileForm {
     /// Имя профиля до редактирования (`None` — новый профиль).
     pub original_name: Option<String>,
@@ -19,6 +260,25 @@ pub struct ProfileForm {
     pub tls_server_name: String,
     pub tls_ca_file: String,
     pub tls_split: bool,
+}
+
+impl fmt::Debug for ProfileForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileForm")
+            .field("original_name", &self.original_name)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &(!self.password.is_empty()).then_some("***"))
+            .field("show_password", &self.show_password)
+            .field("tls", &self.tls)
+            .field("tls_server_name", &self.tls_server_name)
+            .field("tls_ca_file", &self.tls_ca_file)
+            .field("tls_split", &self.tls_split)
+            .finish()
+    }
 }
 
 impl ProfileForm {
@@ -101,6 +361,20 @@ impl ProfileForm {
         };
         p.validate().map_err(|e| e.to_string())?;
         Ok(p)
+    }
+
+    /// Заполняет поля профиля из URI (`http://`, `https://`, `socks5://`) без
+    /// сохранения настроек. При ошибке форма остаётся прежней.
+    pub fn apply_proxy_uri(&mut self, input: &str) -> Result<(), String> {
+        let parsed = parse_proxy_uri(input)?;
+        self.kind = parsed.kind;
+        self.host = parsed.host;
+        self.port = parsed.port.to_string();
+        self.username = parsed.username.unwrap_or_default();
+        self.password = parsed.password.unwrap_or_default();
+        self.show_password = false;
+        self.tls = parsed.tls;
+        Ok(())
     }
 }
 

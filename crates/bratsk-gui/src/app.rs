@@ -867,8 +867,54 @@ impl BratskApp {
 
     // ---------- редактор профиля ----------
 
+    fn uri_import_row(&mut self, ui: &mut egui::Ui) {
+        let Some(form) = self.form.as_ref() else { return };
+        let id = egui::Id::unique(("bratsk-profile-uri-import", form.original_name.clone()));
+        let mut uri = ui.ctx().data(|data| data.get_temp::<String>(id)).unwrap_or_default();
+        let mut apply = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Импорт из URI");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut uri)
+                    .hint_text("http://, https:// или socks5://")
+                    .password(true)
+                    .desired_width(340.0),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                apply = true;
+            }
+            if ui
+                .button("Заполнить")
+                .on_hover_text(
+                    "Разобрать URI прокси и заполнить поля формы. Настройки не сохраняются до нажатия «Сохранить».",
+                )
+                .clicked()
+            {
+                apply = true;
+            }
+        });
+        if apply {
+            let result = match self.form.as_mut() {
+                Some(form) => form.apply_proxy_uri(&uri),
+                None => return,
+            };
+            match result {
+                Ok(()) => {
+                    uri.clear();
+                    self.form_error = None;
+                    self.notify("URI прокси разобран — проверьте поля и нажмите «Сохранить»", false);
+                }
+                Err(e) => self.form_error = Some(e),
+            }
+        }
+        let Some(form) = self.form.as_ref() else { return };
+        let id = egui::Id::unique(("bratsk-profile-uri-import", form.original_name.clone()));
+        ui.ctx().data_mut(|data| data.insert_temp(id, uri));
+        ui.weak("URI заполняет поля без сохранения; пароль в форме и в поле импорта остаётся скрытым.");
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui) {
-        let Some(form) = self.form.as_mut() else {
+        let Some(form) = self.form.as_ref() else {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
                 ui.weak("Выберите профиль слева или добавьте новый.");
@@ -881,6 +927,9 @@ impl BratskApp {
             "Новый профиль"
         });
         ui.add_space(4.0);
+        self.uri_import_row(ui);
+        ui.add_space(4.0);
+        let Some(form) = self.form.as_mut() else { return };
 
         egui::Grid::new("profile_form").num_columns(2).spacing([12.0, 8.0]).striped(false).show(ui, |ui| {
             ui.label("Название");
