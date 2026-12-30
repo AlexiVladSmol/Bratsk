@@ -27,68 +27,37 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Искусственно запрещает обновление/удаление `journal.json`, сохраняя уже
-/// записанный файл читаемым. На Unix каталог становится недоступен для
-/// создания/удаления файлов. На Windows атрибут «только чтение» не мешает
-/// `fs::remove_file` (std удаляет такой файл через POSIX-удаление), поэтому
-/// на месте журнала временно создаётся непустой каталог: его нельзя удалить
-/// как файл и на него нельзя заменить временный файл; исходный журнал
-/// возвращается на место при снятии блокировки.
+/// Искусственно запрещает обновление/удаление `journal.json`: на время
+/// блокировки исходный файл убирается в `journal.json.blocked`, а на его
+/// месте создаётся непустой каталог. Его нельзя удалить как файл и на него
+/// нельзя заменить временный файл; это работает и на Unix, и на Windows,
+/// не полагаясь на права каталога (которые `ensure_dir` способен восстановить).
 struct JournalWriteBlock {
-    #[cfg(unix)]
-    dir: PathBuf,
-    #[cfg(unix)]
-    dir_permissions: Option<fs::Permissions>,
-    #[cfg(windows)]
     journal_path: PathBuf,
-    #[cfg(windows)]
     saved_journal: Option<PathBuf>,
 }
 
 impl JournalWriteBlock {
     fn acquire(dir: &Path) -> Self {
-        #[cfg(unix)]
-        {
-            let permissions = fs::metadata(dir).expect("каталог журнала должен существовать").permissions();
-            let mut readonly = permissions.clone();
-            readonly.set_readonly(true);
-            fs::set_permissions(dir, readonly).expect("не удалось закрыть каталог журнала на запись");
-            Self { dir: dir.to_path_buf(), dir_permissions: Some(permissions) }
-        }
-        #[cfg(windows)]
-        {
-            let journal_path = dir.join("journal.json");
-            let saved_journal = if journal_path.exists() {
-                let saved = dir.join("journal.json.blocked");
-                fs::rename(&journal_path, &saved).expect("не удалось временно убрать журнал");
-                Some(saved)
-            } else {
-                None
-            };
-            fs::create_dir(&journal_path).expect("не удалось занять путь журнала каталогом");
-            fs::write(journal_path.join("blocker"), b"").expect("не удалось заполнить блокировщик");
-            Self { journal_path, saved_journal }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = dir;
-            panic!("искусственный отказ журнала не реализован для этой ОС")
-        }
+        let journal_path = dir.join("journal.json");
+        let saved_journal = if journal_path.exists() {
+            let saved = dir.join("journal.json.blocked");
+            fs::rename(&journal_path, &saved).expect("не удалось временно убрать журнал");
+            Some(saved)
+        } else {
+            None
+        };
+        fs::create_dir(&journal_path).expect("не удалось занять путь журнала каталогом");
+        fs::write(journal_path.join("blocker"), b"").expect("не удалось заполнить блокировщик");
+        Self { journal_path, saved_journal }
     }
 }
 
 impl Drop for JournalWriteBlock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(permissions) = self.dir_permissions.take() {
-            let _ = fs::set_permissions(&self.dir, permissions);
-        }
-        #[cfg(windows)]
-        {
-            let _ = fs::remove_dir_all(&self.journal_path);
-            if let Some(saved) = self.saved_journal.take() {
-                let _ = fs::rename(saved, &self.journal_path);
-            }
+        let _ = fs::remove_dir_all(&self.journal_path);
+        if let Some(saved) = self.saved_journal.take() {
+            let _ = fs::rename(saved, &self.journal_path);
         }
     }
 }
@@ -117,6 +86,9 @@ impl Drop for TempPathBlocker {
 struct FakeState {
     routes: BTreeSet<String>,
     delete_calls: Vec<String>,
+    fail_next_add: bool,
+    fail_next_delete: bool,
+    fail_next_proxy_write: bool,
     block_journal_on_already_exists: Option<PathBuf>,
     block_journal_on_delete: Option<PathBuf>,
     journal_block: Option<JournalWriteBlock>,
@@ -140,6 +112,18 @@ impl FakeOps {
 
     fn preinsert_foreign_route(&self, route: &RouteSpec) {
         self.lock().routes.insert(route.to_string());
+    }
+
+    fn fail_next_add(&self) {
+        self.lock().fail_next_add = true;
+    }
+
+    fn fail_next_delete(&self) {
+        self.lock().fail_next_delete = true;
+    }
+
+    fn fail_next_proxy_write(&self) {
+        self.lock().fail_next_proxy_write = true;
     }
 
     fn block_journal_on_already_exists(&self, dir: &Path) {
@@ -174,12 +158,27 @@ impl SystemOps for FakeOps {
     }
 
     fn write_system_proxy(&self, _: &SystemProxyState) -> io::Result<()> {
+        let mut state = self.lock();
+        if state.fail_next_proxy_write {
+            state.fail_next_proxy_write = false;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "синтетический отказ записи системного прокси",
+            ));
+        }
         Ok(())
     }
 
     fn add_route(&self, route: &RouteSpec) -> io::Result<()> {
         let mut state = self.lock();
         let key = route.to_string();
+        if state.fail_next_add {
+            state.fail_next_add = false;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "синтетический отказ добавления маршрута",
+            ));
+        }
         if state.routes.contains(&key) {
             if let Some(dir) = state.block_journal_on_already_exists.take() {
                 state.journal_block = Some(JournalWriteBlock::acquire(&dir));
@@ -194,6 +193,13 @@ impl SystemOps for FakeOps {
         let mut state = self.lock();
         let key = route.to_string();
         state.delete_calls.push(key.clone());
+        if state.fail_next_delete {
+            state.fail_next_delete = false;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "синтетический отказ удаления маршрута",
+            ));
+        }
         if let Some(dir) = state.block_journal_on_delete.take() {
             state.journal_block = Some(JournalWriteBlock::acquire(&dir));
         }
@@ -384,6 +390,144 @@ fn unavailable_journal_does_not_leave_unconfirmed_own_route() {
 }
 
 #[test]
+fn own_route_save_failure_and_failed_compensation_are_reported_and_retried_on_drop() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new();
+    let own = route("203.0.113.21/32");
+
+    let (mut session, report) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    assert!(report.is_none());
+    let blocker = TempPathBlocker::block(dir.path());
+    ops.fail_next_delete();
+
+    let err = session
+        .add_route(own.clone())
+        .expect_err("при несохранённом журнале и неудачном удалении нужна ошибка");
+    assert!(
+        err.to_string().contains("неоднознач"),
+        "ошибка должна сообщать о неоднозначном состоянии: {err}"
+    );
+    assert!(ops.has_route(&own), "созданный ОС маршрут остаётся до повторной попытки удаления");
+    assert_eq!(
+        ops.delete_calls(),
+        vec![own.to_string()],
+        "компенсация должна была попытаться удалить маршрут"
+    );
+    assert_eq!(
+        session.changes(),
+        &[Change::Route { route: own.clone() }],
+        "подтверждённый ОС собственный маршрут остаётся в памяти для повтора удаления"
+    );
+    assert!(!journal_path(dir.path()).exists(), "недоступный журнал не должен появиться на диске");
+    drop(blocker);
+
+    drop(session);
+    assert!(!ops.has_route(&own), "уничтожение сеанса должно повторить удаление собственного маршрута");
+    assert_eq!(ops.delete_calls(), vec![own.to_string(), own.to_string()]);
+    assert!(!journal_path(dir.path()).exists(), "после успешного удаления журнал не остаётся");
+    assert!(!dir.path().join("journal.json.tmp").exists(), "временный файл журнала не должен оставаться");
+}
+
+#[test]
+fn add_route_failure_other_than_already_exists_leaves_no_journal_or_delete() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new();
+    let own = route("203.0.113.22/32");
+
+    let (mut session, report) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    assert!(report.is_none());
+    ops.fail_next_add();
+
+    let err = session.add_route(own.clone()).expect_err("отказ ОС должен вернуться вызывающему");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!ops.has_route(&own));
+    assert!(session.changes().is_empty(), "неудачное добавление не должно попадать в откат");
+    assert!(ops.delete_calls().is_empty(), "отсутствие созданного маршрута не повод вызывать удаление");
+    assert!(!journal_path(dir.path()).exists(), "журнал не должен создаваться для неудачного добавления");
+
+    let report = session.rollback();
+    assert!(report.is_clean(), "{:?}", report.failed);
+    assert!(ops.delete_calls().is_empty());
+    assert!(!journal_path(dir.path()).exists());
+}
+
+#[test]
+fn already_exists_keeps_journal_snapshot_and_returns_false_when_write_is_blocked() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new();
+    let foreign = route("198.51.100.24/32");
+    ops.preinsert_foreign_route(&foreign);
+
+    let (mut session, report) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    assert!(report.is_none());
+    session.set_system_proxy(&SystemProxyState::default()).unwrap();
+    let before = fs::read_to_string(journal_path(dir.path())).unwrap();
+    ops.block_journal_on_already_exists(dir.path());
+
+    let created = session.add_route(foreign.clone()).expect("AlreadyExists не является ошибкой");
+    assert!(!created, "уже существовавший маршрут нельзя считать созданным Bratsk");
+    assert!(ops.has_route(&foreign));
+    assert!(ops.delete_calls().is_empty());
+    assert_eq!(session.changes().len(), 1, "AlreadyExists не должен менять список отката");
+    ops.release_journal_block();
+    assert_eq!(
+        fs::read_to_string(journal_path(dir.path())).unwrap(),
+        before,
+        "AlreadyExists не должен перезаписывать уже сохранённый журнал"
+    );
+
+    let report = session.rollback();
+    assert!(report.is_clean(), "{:?}", report.failed);
+    assert!(ops.has_route(&foreign), "чужой маршрут остаётся после штатного отката");
+    assert!(ops.delete_calls().is_empty(), "чужой маршрут нельзя удалять: {:?}", ops.delete_calls());
+    assert!(!journal_path(dir.path()).exists());
+}
+
+#[test]
+fn foreign_route_survives_two_recoveries_while_own_route_is_undone() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new();
+    let foreign = route("198.51.100.25/32");
+    let own = route("203.0.113.12/32");
+    ops.preinsert_foreign_route(&foreign);
+
+    let (mut session, report) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    assert!(report.is_none());
+    assert!(session.add_route(own.clone()).unwrap(), "собственный маршрут должен быть создан");
+    ops.block_journal_on_already_exists(dir.path());
+    assert!(!session.add_route(foreign.clone()).expect("AlreadyExists не является ошибкой"));
+    assert!(ops.has_route(&foreign));
+    assert!(ops.delete_calls().is_empty());
+    session.keep_journal_for_recovery();
+    ops.release_journal_block();
+
+    let (first, report_first) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    let report_first = report_first.expect("журнал собственного маршрута должен быть найден");
+    assert!(report_first.is_clean(), "{:?}", report_first.failed);
+    assert_eq!(report_first.undone.len(), 1);
+    assert!(!ops.has_route(&own), "собственный маршрут должен быть удалён");
+    assert!(ops.has_route(&foreign), "чужой маршрут должен остаться после первого восстановления");
+    assert_eq!(ops.delete_calls(), vec![own.to_string()]);
+    first.keep_journal_for_recovery();
+
+    let (second, report_second) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    assert!(report_second.is_none(), "повторное восстановление не должно находить журнал");
+    second.keep_journal_for_recovery();
+    assert!(ops.has_route(&foreign), "чужой маршрут должен остаться после второго восстановления");
+    assert_eq!(
+        ops.delete_calls(),
+        vec![own.to_string()],
+        "восстановление не должно пытаться удалить чужой маршрут: {:?}",
+        ops.delete_calls()
+    );
+    assert!(!journal_path(dir.path()).exists());
+}
+
+#[test]
 fn failed_journal_update_preserves_previous_atomic_snapshot() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
@@ -423,6 +567,64 @@ fn failed_journal_update_preserves_previous_atomic_snapshot() {
     assert!(report.is_clean(), "{:?}", report.failed);
     assert!(!ops.has_route(&first));
     assert!(!journal_path(dir.path()).exists());
+}
+
+#[test]
+fn recovery_preserves_original_journal_when_partial_rollback_save_fails() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new();
+    let own = route("203.0.113.23/32");
+
+    {
+        let (mut session, report) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+        assert!(report.is_none());
+        session
+            .set_system_proxy(&SystemProxyState {
+                enabled: true,
+                server: Some("127.0.0.1:18080".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(session.add_route(own.clone()).unwrap());
+        session.keep_journal_for_recovery();
+    }
+    let original = fs::read_to_string(journal_path(dir.path())).unwrap();
+    ops.fail_next_proxy_write();
+    ops.block_journal_on_delete(dir.path());
+
+    let (first, report) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    let report = report.expect("журнал прошлого сеанса должен быть найден");
+    assert!(!report.is_clean(), "частичный отказ должен попасть в отчёт: {report:?}");
+    assert!(
+        report.undone.iter().any(|item| item.contains(&own.to_string())),
+        "собственный маршрут должен быть удалён до отказа прокси: {report:?}"
+    );
+    assert!(
+        report.failed.iter().any(|item| item.contains("системный прокси")),
+        "неудачный откат прокси должен быть в отчёте: {report:?}"
+    );
+    assert!(
+        report.failed.iter().any(|item| item.contains("журнал")),
+        "неудачная запись журнала должна быть в отчёте: {report:?}"
+    );
+    assert!(!ops.has_route(&own), "собственный маршрут уже удалён");
+    first.keep_journal_for_recovery();
+    ops.release_journal_block();
+    assert_eq!(
+        fs::read_to_string(journal_path(dir.path())).unwrap(),
+        original,
+        "неудачная запись не должна портить прежний журнал"
+    );
+
+    let (second, report) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+    let report = report.expect("журнал должен остаться для повторного восстановления");
+    assert!(report.is_clean(), "повторное восстановление должно завершиться: {:?}", report.failed);
+    assert_eq!(report.undone.len(), 2, "{:?}", report.undone);
+    assert!(!ops.has_route(&own));
+    assert_eq!(ops.delete_calls(), vec![own.to_string(), own.to_string()]);
+    assert!(!journal_path(dir.path()).exists(), "после успешного восстановления журнал закрывается");
+    second.keep_journal_for_recovery();
 }
 
 #[test]

@@ -16,64 +16,37 @@ use bratsk_platform::{Change, RouteSpec, SystemChanges, SystemOps, SystemProxySt
 use serde::Deserialize;
 use serde_json::json;
 
-/// Искусственно запрещает обновление/удаление `journal.json`, сохраняя уже
-/// записанный файл читаемым. На Unix каталог становится недоступен для
-/// создания/удаления файлов, на Windows — только сам файл журнала.
+/// Искусственно запрещает обновление/удаление `journal.json`: на время
+/// блокировки исходный файл убирается в `journal.json.blocked`, а на его
+/// месте создаётся непустой каталог. Его нельзя удалить как файл и на него
+/// нельзя заменить временный файл; это работает и на Unix, и на Windows,
+/// не полагаясь на права каталога (которые `ensure_dir` способен восстановить).
 struct JournalWriteBlock {
-    #[cfg(unix)]
-    dir: PathBuf,
-    #[cfg(unix)]
-    dir_permissions: Option<fs::Permissions>,
-    #[cfg(windows)]
     journal_path: PathBuf,
-    #[cfg(windows)]
-    file_permissions: Option<fs::Permissions>,
+    saved_journal: Option<PathBuf>,
 }
 
 impl JournalWriteBlock {
     fn acquire(dir: &Path) -> Self {
-        #[cfg(unix)]
-        {
-            let permissions = fs::metadata(dir).expect("каталог журнала должен существовать").permissions();
-            let mut readonly = permissions.clone();
-            readonly.set_readonly(true);
-            fs::set_permissions(dir, readonly).expect("не удалось закрыть каталог журнала на запись");
-            Self { dir: dir.to_path_buf(), dir_permissions: Some(permissions) }
-        }
-        #[cfg(windows)]
-        {
-            let journal_path = dir.join("journal.json");
-            let file_permissions = match fs::metadata(&journal_path) {
-                Ok(metadata) => {
-                    let permissions = metadata.permissions();
-                    let mut readonly = permissions.clone();
-                    readonly.set_readonly(true);
-                    fs::set_permissions(&journal_path, readonly)
-                        .expect("не удалось закрыть журнал на запись");
-                    Some(permissions)
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => panic!("не удалось прочитать атрибуты журнала: {e}"),
-            };
-            Self { journal_path, file_permissions }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = dir;
-            panic!("искусственный отказ журнала не реализован для этой ОС")
-        }
+        let journal_path = dir.join("journal.json");
+        let saved_journal = if journal_path.exists() {
+            let saved = dir.join("journal.json.blocked");
+            fs::rename(&journal_path, &saved).expect("не удалось временно убрать журнал");
+            Some(saved)
+        } else {
+            None
+        };
+        fs::create_dir(&journal_path).expect("не удалось занять путь журнала каталогом");
+        fs::write(journal_path.join("blocker"), b"").expect("не удалось заполнить блокировщик");
+        Self { journal_path, saved_journal }
     }
 }
 
 impl Drop for JournalWriteBlock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(permissions) = self.dir_permissions.take() {
-            let _ = fs::set_permissions(&self.dir, permissions);
-        }
-        #[cfg(windows)]
-        if let Some(permissions) = self.file_permissions.take() {
-            let _ = fs::set_permissions(&self.journal_path, permissions);
+        let _ = fs::remove_dir_all(&self.journal_path);
+        if let Some(saved) = self.saved_journal.take() {
+            let _ = fs::rename(saved, &self.journal_path);
         }
     }
 }
