@@ -34,9 +34,15 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
 }
 
 async fn read_request(c: &mut TcpStream) -> Result<TargetAddr> {
-    let mut h = [0u8; 2];
-    c.read_exact(&mut h).await?;
-    let mut methods = vec![0u8; h[1] as usize];
+    let mut version = [0u8; 1];
+    c.read_exact(&mut version).await?;
+    if version[0] != 0x05 {
+        drain_incoming(c).await;
+        return Err(Error::Protocol(format!("SOCKS5: неверная версия приветствия {:#04x}", version[0])));
+    }
+    let mut n_methods = [0u8; 1];
+    c.read_exact(&mut n_methods).await?;
+    let mut methods = vec![0u8; n_methods[0] as usize];
     c.read_exact(&mut methods).await?;
     if !methods.contains(&0x00) {
         c.write_all(&[0x05, 0xFF]).await?;
@@ -47,48 +53,89 @@ async fn read_request(c: &mut TcpStream) -> Result<TargetAddr> {
     let mut req = [0u8; 4];
     c.read_exact(&mut req).await?;
     if req[0] != 0x05 {
+        reject_request(c, 0x01).await;
         return Err(Error::Protocol("SOCKS5: неверная версия запроса".into()));
     }
-    let target = read_addr(c, req[3]).await?;
     if req[1] != 0x01 {
         // UDP ASSOCIATE появится на этапе 5, BIND не нужен.
-        c.write_all(&reply(0x07)).await?;
+        reject_request(c, 0x07).await;
         return Err(Error::Protocol(format!("SOCKS5: команда {:#04x} не поддерживается", req[1])));
     }
-    Ok(target)
+    read_addr(c, req[3]).await
 }
 
 async fn read_addr(c: &mut TcpStream, atyp: u8) -> Result<TargetAddr> {
-    let t = match atyp {
+    match atyp {
         0x01 => {
             let mut b = [0u8; 4];
             c.read_exact(&mut b).await?;
-            TargetAddr::Ip(SocketAddr::new(Ipv4Addr::from(b).into(), c.read_u16().await?))
+            let port = c.read_u16().await?;
+            if port == 0 {
+                return reject_address(c, "SOCKS5: порт 0 недопустим".into()).await;
+            }
+            Ok(TargetAddr::Ip(SocketAddr::new(Ipv4Addr::from(b).into(), port)))
         }
         0x04 => {
             let mut b = [0u8; 16];
             c.read_exact(&mut b).await?;
-            TargetAddr::Ip(SocketAddr::new(Ipv6Addr::from(b).into(), c.read_u16().await?))
+            let port = c.read_u16().await?;
+            if port == 0 {
+                return reject_address(c, "SOCKS5: порт 0 недопустим".into()).await;
+            }
+            Ok(TargetAddr::Ip(SocketAddr::new(Ipv6Addr::from(b).into(), port)))
         }
         0x03 => {
             let len = c.read_u8().await? as usize;
             let mut b = vec![0u8; len];
             c.read_exact(&mut b).await?;
-            let host =
-                String::from_utf8(b).map_err(|_| Error::Protocol("SOCKS5: имя хоста не UTF-8".into()))?;
             let port = c.read_u16().await?;
-            TargetAddr::parse(&host, Some(port)).map(|t| match t {
-                // parse() мог взять порт из самой строки — используем порт из запроса
-                TargetAddr::Domain(d, _) => TargetAddr::Domain(d, port),
-                TargetAddr::Ip(a) => TargetAddr::Ip(SocketAddr::new(a.ip(), port)),
-            })?
+            let host = match String::from_utf8(b) {
+                Ok(host) => host,
+                Err(_) => return reject_address(c, "SOCKS5: имя хоста не UTF-8".into()).await,
+            };
+            if port == 0 {
+                return reject_address(c, "SOCKS5: порт 0 недопустим".into()).await;
+            }
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                return Ok(TargetAddr::Ip(SocketAddr::new(ip, port)));
+            }
+            if !crate::target::is_valid_domain(&host) {
+                return reject_address(c, format!("SOCKS5: некорректное имя хоста {host:?}")).await;
+            }
+            Ok(TargetAddr::Domain(host.to_ascii_lowercase(), port))
         }
         _ => {
-            c.write_all(&reply(0x08)).await?;
-            return Err(Error::Protocol(format!("SOCKS5: тип адреса {atyp:#04x}")));
+            reject_request(c, 0x08).await;
+            Err(Error::Protocol(format!("SOCKS5: тип адреса {atyp:#04x}")))
         }
-    };
-    Ok(t)
+    }
+}
+
+/// Отправляет код отказа и дочитывает уже присланный запрос, чтобы закрытие
+/// сокета с непрочитанными данными не превращалось в RST и не теряло ответ.
+async fn reject_request(c: &mut TcpStream, code: u8) {
+    if c.write_all(&reply(code)).await.is_err() {
+        return;
+    }
+    drain_incoming(c).await;
+}
+
+/// Ограниченно дочитывает уже присланные клиентом байты перед закрытием,
+/// чтобы непрочитанные данные не превратили закрытие в RST.
+async fn drain_incoming(c: &mut TcpStream) {
+    let mut buf = [0u8; 512];
+    let mut drained = 0usize;
+    while drained < 4096 {
+        match tokio::time::timeout(std::time::Duration::from_millis(100), c.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => drained += n,
+        }
+    }
+}
+
+async fn reject_address(c: &mut TcpStream, msg: String) -> Result<TargetAddr> {
+    let _ = c.write_all(&reply(0x01)).await;
+    Err(Error::Protocol(msg))
 }
 
 fn reply(code: u8) -> [u8; 10] {
