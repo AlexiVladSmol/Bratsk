@@ -1,8 +1,69 @@
 //! Форма редактирования профиля: строки как ввёл пользователь + проверка.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use bratsk_core::{ProxyKind, ProxyProfile};
+
+/// Результат применения выбора файла в диалоге.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CaSelection {
+    /// Диалог закрыт без выбора: форму и прежнее сообщение не меняем.
+    Cancelled,
+    /// Файл выбран и доступен для чтения.
+    Accepted,
+    /// Файл выбран, но не прошёл быструю проверку; текст безопасен для показа.
+    Rejected(String),
+}
+
+/// Быстрая проверка CA-файла: существует, является обычным файлом и читается.
+/// Содержимое файла никогда не попадает в текст ошибки.
+pub(crate) fn validate_ca_file(path: &Path) -> Result<(), String> {
+    let display = path.display();
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(format!("файл сертификата CA не найден: {display}"));
+        }
+        Err(_) => {
+            return Err(format!("не удалось проверить файл сертификата CA: {display}"));
+        }
+    };
+    if !metadata.is_file() {
+        return Err(format!("файл сертификата CA не является обычным файлом: {display}"));
+    }
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(format!("файл сертификата CA не найден: {display}"));
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(format!("файл сертификата CA недоступен для чтения: {display}"));
+        }
+        Err(_) => return Err(format!("не удалось открыть файл сертификата CA: {display}")),
+    };
+    let mut probe = [0u8; 1];
+    match file.read_exact(&mut probe) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(_) => Err(format!("не удалось прочитать файл сертификата CA: {display}")),
+    }
+}
+
+/// Применяет результат диалога выбора к форме. При отмене форма остаётся
+/// прежней; выбранный путь сохраняется в поле, даже если быстрая проверка
+/// не прошла, чтобы пользователь видел, какой файл недоступен.
+pub(crate) fn apply_ca_selection(form: &mut ProfileForm, choice: Option<PathBuf>) -> CaSelection {
+    let Some(path) = choice else {
+        return CaSelection::Cancelled;
+    };
+    form.tls_ca_file = path.display().to_string();
+    match validate_ca_file(&path) {
+        Ok(()) => CaSelection::Accepted,
+        Err(message) => CaSelection::Rejected(message),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileForm {
@@ -99,6 +160,11 @@ impl ProfileForm {
             tls_ca_file: opt(&self.tls_ca_file).filter(|_| self.tls).map(PathBuf::from),
             tls_split: self.tls_split,
         };
+        if p.tls {
+            if let Some(path) = p.tls_ca_file.as_deref() {
+                validate_ca_file(path)?;
+            }
+        }
         p.validate().map_err(|e| e.to_string())?;
         Ok(p)
     }
