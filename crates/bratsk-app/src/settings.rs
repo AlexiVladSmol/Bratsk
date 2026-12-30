@@ -12,6 +12,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use bratsk_core::config::{default_bypass, default_listen};
 use bratsk_core::ProxyProfile;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -172,16 +173,6 @@ impl fmt::Debug for SecretBaseline {
     }
 }
 
-fn default_listen() -> SocketAddr {
-    "127.0.0.1:18080".parse().unwrap()
-}
-fn default_bypass() -> String {
-    if cfg!(target_os = "linux") {
-        "localhost;127.0.0.0/8;::1".into()
-    } else {
-        "<local>;localhost;127.*;[::1]".into()
-    }
-}
 fn default_check_target() -> String {
     "www.google.com:443".into()
 }
