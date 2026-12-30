@@ -3011,3 +3011,217 @@ mod tests {
         rt.shutdown_timeout(Duration::from_millis(200));
     }
 }
+
+#[cfg(test)]
+mod theme_tests {
+    //! #79: окно восстановления использует палитру светлой и тёмной темы,
+    //! переключение темы отражается на цветах без перезапуска, а настройка
+    //! интервалов конструктора сохраняется для обеих тем.
+
+    use super::*;
+    use crate::app::test_support::{make_engine, prior_proxy, runtime, FakeOps, TempDir};
+    use crate::palette::{Palette, DARK, LIGHT};
+    use bratsk_app::secrets::MemoryStore;
+    use egui::{Color32, Theme, ThemePreference};
+
+    fn recovery_fixture() -> (tokio::runtime::Runtime, TempDir, RecoveryApp) {
+        let rt = runtime();
+        let dir = TempDir::new("theme-recovery");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(app::ShutdownController::new(engine.clone()));
+        let app = RecoveryApp {
+            engine,
+            shutdown,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(MemoryStore::default()),
+            error: "синтетическая ошибка загрузки".into(),
+            confirm: None,
+            notice: None,
+            resolved: false,
+            resolved_note: None,
+        };
+        (rt, dir, app)
+    }
+
+    fn render(app: &mut RecoveryApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        output.textures_delta.clear();
+        output
+    }
+
+    #[derive(Clone, Debug)]
+    struct RenderedText {
+        text: String,
+        sections: Vec<(String, egui::TextFormat)>,
+        fallback_color: Color32,
+        override_text_color: Option<Color32>,
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<RenderedText>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let job = &text.galley.job;
+                let sections = job
+                    .sections
+                    .iter()
+                    .map(|section| {
+                        let range = section.byte_range.start.0..section.byte_range.end.0;
+                        (job.text[range].to_string(), section.format.clone())
+                    })
+                    .collect();
+                out.push(RenderedText {
+                    text: job.text.clone(),
+                    sections,
+                    fallback_color: text.fallback_color,
+                    override_text_color: text.override_text_color,
+                });
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<RenderedText> {
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn normalize(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn find_text<'a>(texts: &'a [RenderedText], needle: &str) -> &'a RenderedText {
+        let needle = normalize(needle);
+        texts.iter().find(|text| normalize(&text.text).contains(&needle)).unwrap_or_else(|| {
+            panic!(
+                "не найден текст «{needle}»; отрисовано: {:#?}",
+                texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+            )
+        })
+    }
+
+    fn section_color(text: &RenderedText, needle: &str) -> Color32 {
+        let needle = normalize(needle);
+        let (_, format) = text
+            .sections
+            .iter()
+            .find(|(section, _)| normalize(section).contains(&needle))
+            .unwrap_or_else(|| panic!("в «{}» нет секции «{needle}»: {:?}", text.text, text.sections));
+        if let Some(color) = text.override_text_color {
+            color
+        } else if format.color == Color32::PLACEHOLDER {
+            text.fallback_color
+        } else {
+            format.color
+        }
+    }
+
+    fn themes() -> [(&'static str, ThemePreference, Palette); 2] {
+        [("light", ThemePreference::Light, LIGHT), ("dark", ThemePreference::Dark, DARK)]
+    }
+
+    #[test]
+    fn recovery_ui_uses_palette_in_both_themes_and_switches_live() {
+        let (_rt, _dir, mut app) = recovery_fixture();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        for (theme, preference, palette) in themes() {
+            ctx.set_theme(preference);
+            app.confirm = None;
+            app.resolved = false;
+            app.resolved_note = None;
+            app.notice = Some("синтетическое уведомление".into());
+
+            let output = render(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let heading = find_text(&texts, "Не удалось безопасно загрузить настройки");
+            assert_eq!(
+                section_color(heading, "Не удалось безопасно загрузить настройки"),
+                palette.error,
+                "{theme}: заголовок ошибки должен использовать error из палитры"
+            );
+            let notice = find_text(&texts, "синтетическое уведомление");
+            assert_eq!(section_color(notice, "синтетическое уведомление"), palette.error);
+
+            app.notice = None;
+            app.confirm = Some(RecoveryAction::RecoverPending);
+            let output = render(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let backup_warning = find_text(&texts, "не найдена — будут возвращены настройки по умолчанию");
+            assert_eq!(
+                section_color(backup_warning, "не найдена — будут возвращены"),
+                palette.warning,
+                "{theme}: предупреждение об отсутствии резервной копии"
+            );
+            let danger = find_text(&texts, "Внимание: затронутые пароли");
+            assert_eq!(
+                section_color(danger, "Внимание: затронутые пароли"),
+                palette.error,
+                "{theme}: предупреждение об удалении паролей должно быть error"
+            );
+
+            app.confirm = None;
+            app.resolved = true;
+            app.resolved_note = Some("синтетическая заметка".into());
+            let output = render(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let success = find_text(&texts, "Настройки восстановлены и согласованы");
+            assert_eq!(
+                section_color(success, "Настройки восстановлены и согласованы"),
+                palette.success,
+                "{theme}: успешное завершение восстановления должно быть success"
+            );
+            let note = find_text(&texts, "синтетическая заметка");
+            assert_eq!(
+                section_color(note, "синтетическая заметка"),
+                palette.warning,
+                "{theme}: заметка после восстановления должна быть warning"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_constructor_keeps_spacing_for_both_themes() {
+        let rt = runtime();
+        let dir = TempDir::new("theme-recovery-spacing");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(app::ShutdownController::new(engine.clone()));
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let _recovery = RecoveryApp::new(
+            &cc,
+            engine,
+            shutdown,
+            dir.path().join("settings.toml"),
+            Arc::new(MemoryStore::default()),
+            "синтетическая ошибка".into(),
+        );
+        for theme in [Theme::Light, Theme::Dark] {
+            let style = cc.egui_ctx.style_of(theme);
+            assert_eq!(
+                style.spacing.item_spacing,
+                egui::vec2(8.0, 6.0),
+                "интервалы окна восстановления должны сохраняться для {theme:?}"
+            );
+            assert_eq!(
+                style.spacing.button_padding,
+                egui::vec2(10.0, 4.0),
+                "отступы кнопок окна восстановления должны сохраняться для {theme:?}"
+            );
+        }
+    }
+}

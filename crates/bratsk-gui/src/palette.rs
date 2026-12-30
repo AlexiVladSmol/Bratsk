@@ -73,3 +73,135 @@ impl Palette {
 pub(crate) fn current(ui: &egui::Ui) -> Palette {
     Palette::for_visuals(ui.visuals())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(value: u8) -> f64 {
+        let value = f64::from(value) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(color: Color32) -> f64 {
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let (hi, lo) = {
+            let (la, lb) = (relative_luminance(a), relative_luminance(b));
+            if la >= lb {
+                (la, lb)
+            } else {
+                (lb, la)
+            }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn palette_in_frame(ctx: &egui::Context, system_theme: Option<egui::Theme>) -> Palette {
+        let mut seen = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0))),
+            system_theme,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            seen = Some(current(ui));
+        });
+        output.drop_without_applying_deltas();
+        seen.expect("палитра должна определиться в кадре")
+    }
+
+    #[test]
+    fn palette_selection_follows_visuals_and_runtime_theme_switches() {
+        assert_eq!(Palette::for_dark_mode(false), LIGHT);
+        assert_eq!(Palette::for_dark_mode(true), DARK);
+        assert_eq!(Palette::for_visuals(&egui::Visuals::light()), LIGHT);
+        assert_eq!(Palette::for_visuals(&egui::Visuals::dark()), DARK);
+
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::ThemePreference::Light);
+        assert_eq!(palette_in_frame(&ctx, None), LIGHT);
+        ctx.set_theme(egui::ThemePreference::Dark);
+        assert_eq!(palette_in_frame(&ctx, None), DARK);
+
+        // В режиме «как в системе» смена системной темы должна подхватываться
+        // без перезапуска и без ручного выбора темы в приложении.
+        ctx.set_theme(egui::ThemePreference::System);
+        assert_eq!(palette_in_frame(&ctx, Some(egui::Theme::Light)), LIGHT);
+        assert_eq!(palette_in_frame(&ctx, Some(egui::Theme::Dark)), DARK);
+        assert_eq!(palette_in_frame(&ctx, Some(egui::Theme::Light)), LIGHT);
+    }
+
+    #[test]
+    fn semantic_colors_are_distinct_in_both_themes() {
+        for palette in [LIGHT, DARK] {
+            let states = [palette.success, palette.warning, palette.error, palette.muted];
+            for i in 0..states.len() {
+                for j in i + 1..states.len() {
+                    assert_ne!(
+                        states[i], states[j],
+                        "семантические состояния должны различаться цветом: {palette:?}"
+                    );
+                }
+            }
+            assert_ne!(palette.success_fill, palette.error_fill);
+            assert_ne!(palette.success_fill, palette.neutral_fill);
+            assert_ne!(palette.error_fill, palette.neutral_fill);
+        }
+        assert_ne!(LIGHT.success, DARK.success);
+        assert_ne!(LIGHT.warning, DARK.warning);
+        assert_ne!(LIGHT.error, DARK.error);
+        assert_ne!(LIGHT.muted, DARK.muted);
+        assert_ne!(LIGHT.warning_bg, DARK.warning_bg);
+    }
+
+    #[test]
+    fn semantic_text_and_button_fills_meet_contrast_on_theme_surfaces() {
+        let cases = [("light", LIGHT, egui::Visuals::light()), ("dark", DARK, egui::Visuals::dark())];
+        for (theme, palette, visuals) in cases {
+            let surfaces = [
+                ("panel_fill", visuals.panel_fill),
+                ("window_fill", visuals.window_fill),
+                ("widgets.noninteractive.bg_fill", visuals.widgets.noninteractive.bg_fill),
+                ("widgets.inactive.weak_bg_fill", visuals.widgets.inactive.weak_bg_fill),
+                ("widgets.open.weak_bg_fill", visuals.widgets.open.weak_bg_fill),
+            ];
+            for (surface_name, surface) in surfaces {
+                for (state, foreground) in [
+                    ("success", palette.success),
+                    ("warning", palette.warning),
+                    ("error", palette.error),
+                    ("muted", palette.muted),
+                ] {
+                    let ratio = contrast_ratio(foreground, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme}: {state} на {surface_name} имеет контраст {ratio:.2} (< 4,5)"
+                    );
+                }
+            }
+
+            for (fill_name, fill) in [
+                ("success_fill", palette.success_fill),
+                ("error_fill", palette.error_fill),
+                ("neutral_fill", palette.neutral_fill),
+            ] {
+                let ratio = contrast_ratio(palette.on_fill, fill);
+                assert!(ratio >= 4.5, "{theme}: текст на {fill_name} имеет контраст {ratio:.2} (< 4,5)");
+            }
+
+            let badge = contrast_ratio(palette.warning, palette.warning_bg);
+            assert!(badge >= 4.5, "{theme}: текст бейджа «в разработке» имеет контраст {badge:.2} (< 4,5)");
+            assert_ne!(
+                palette.warning_bg, visuals.panel_fill,
+                "{theme}: подложка бейджа должна отличаться от фона панели"
+            );
+        }
+    }
+}
