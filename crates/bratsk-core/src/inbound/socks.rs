@@ -27,7 +27,8 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
     };
     c.write_all(&reply(0x00)).await?;
     info!("{peer} → {target} [SOCKS5] через «{}»", up.profile().name);
-    let (u, d) = relay_tunnel_with_stats_split(&mut c, &mut server, stats, up.profile().tls_split).await?;
+    let (u, d) =
+        relay_tunnel_with_stats_split(&mut c, &mut server, stats, up.profile().effective_tls_split()).await?;
     log_closed(peer, &target, u, d);
     Ok(())
 }

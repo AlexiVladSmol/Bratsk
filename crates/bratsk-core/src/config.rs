@@ -40,7 +40,9 @@ pub struct ProxyProfile {
     /// Делить первый TLS ClientHello туннеля на две записи.
     ///
     /// По умолчанию включено: старые профили без этого поля сохраняют
-    /// прежнее поведение, в том числе для TLS до прокси-сервера.
+    /// прежнее поведение. Для защищённого upstream (`tls = true`) разделение
+    /// вложенного ClientHello пока сохраняется всегда, в том числе при явном
+    /// `false`, до отдельного решения; см. [`ProxyProfile::effective_tls_split`].
     #[serde(default = "default_tls_split")]
     pub tls_split: bool,
 }
@@ -56,6 +58,16 @@ impl ProxyProfile {
             (Some(u), p) if !u.is_empty() => Some((u.as_str(), p.as_deref().unwrap_or(""))),
             _ => None,
         }
+    }
+
+    /// Действует ли разделение первого TLS ClientHello для этого профиля.
+    ///
+    /// Для защищённого upstream (`tls = true`) прежнее разделение вложенного
+    /// ClientHello сохраняется при обоих значениях `tls_split`, включая явное
+    /// `false`, до отдельного архитектурного решения. В остальных режимах
+    /// используется значение `tls_split`.
+    pub fn effective_tls_split(&self) -> bool {
+        self.tls || self.tls_split
     }
 
     /// Краткое описание типа для UI и лога: «HTTP», «SOCKS5+TLS», ...

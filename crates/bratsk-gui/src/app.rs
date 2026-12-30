@@ -925,10 +925,23 @@ impl BratskApp {
             ui.end_row();
 
             ui.label("Разделение TLS");
-            ui.checkbox(&mut form.tls_split, "Делить первый ClientHello на две записи").on_hover_text(
+            let forced_by_tls = form.tls;
+            let mut split_checked = forced_by_tls || form.tls_split;
+            ui.add_enabled(
+                !forced_by_tls,
+                egui::Checkbox::new(&mut split_checked, "Делить первый ClientHello на две записи"),
+            )
+            .on_hover_text(
                 "Помогает при фильтрации TLS на пути к серверу. По умолчанию включено; \
-                     для старых профилей прежнее поведение сохраняется.",
+                 для старых профилей прежнее поведение сохраняется.",
+            )
+            .on_disabled_hover_text(
+                "При TLS до прокси-сервера разделение вложенного ClientHello пока сохраняется \
+                 всегда, независимо от tls_split, до отдельного решения.",
             );
+            if !forced_by_tls {
+                form.tls_split = split_checked;
+            }
             ui.end_row();
 
             if form.tls {
@@ -950,6 +963,13 @@ impl BratskApp {
             }
         });
 
+        if form.tls {
+            ui.colored_label(
+                YELLOW,
+                "При TLS до прокси-сервера разделение вложенного ClientHello пока сохраняется \
+                 всегда (tls_split не действует) — до отдельного решения.",
+            );
+        }
         if !form.username.trim().is_empty() && !form.tls {
             ui.colored_label(
                 YELLOW,

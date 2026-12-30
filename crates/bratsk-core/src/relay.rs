@@ -351,6 +351,8 @@ where
 }
 
 /// Пересылка туннеля с явным выбором разделения первого TLS ClientHello.
+/// Вызывающий передаёт действующий режим профиля (`effective_tls_split`):
+/// для защищённого upstream разделение сохраняется при обоих значениях настройки.
 pub(crate) async fn relay_tunnel_with_stats_split<A, B>(
     client: &mut A,
     server: &mut B,
