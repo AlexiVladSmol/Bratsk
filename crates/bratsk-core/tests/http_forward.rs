@@ -40,6 +40,7 @@ fn profile(kind: ProxyKind, addr: SocketAddr) -> ProxyProfile {
         tls: false,
         tls_server_name: None,
         tls_ca_file: None,
+        tls_split: true,
     }
 }
 
@@ -769,6 +770,37 @@ async fn unsupported_transfer_encoding_is_refused_explicitly_without_upstream() 
             assert!(
                 (400..=599).contains(&code),
                 "{kind:?}: неподдерживаемый Transfer-Encoding должен получить явный HTTP-отказ, \
+                 получено {code}: {}",
+                String::from_utf8_lossy(&resp)
+            );
+            assert_eq!(capture.connection_count(), 0, "{kind:?}: запрос дошёл до upstream");
+            assert!(capture.requests().is_empty(), "{kind:?}: upstream получил данные запроса");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn http_1_0_with_chunked_transfer_encoding_is_refused_with_400_without_upstream() {
+    bounded(async {
+        for kind in [ProxyKind::Http, ProxyKind::Socks5] {
+            let capture = start_capture_server().await;
+            let (uri, host) = match kind {
+                ProxyKind::Http => ("http://example.test/upload".to_string(), "example.test".to_string()),
+                ProxyKind::Socks5 => {
+                    let port = capture.addr.port();
+                    (format!("http://127.0.0.1:{port}/upload"), format!("127.0.0.1:{port}"))
+                }
+            };
+            let req = format!("POST {uri} HTTP/1.0\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .into_bytes();
+
+            let resp = forward_http(kind, &capture, &req).await;
+            let code = status_code(&resp);
+            assert_eq!(
+                code,
+                400,
+                "{kind:?}: HTTP/1.0 с Transfer-Encoding: chunked должен получить явный 400 Bad Request, \
                  получено {code}: {}",
                 String::from_utf8_lossy(&resp)
             );
