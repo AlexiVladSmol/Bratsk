@@ -153,11 +153,13 @@ pub struct ListenConfig {
     pub bypass: String,
 }
 
-fn default_listen() -> SocketAddr {
+/// Адрес локального прокси по умолчанию (HTTP и SOCKS5 на одном порту).
+pub fn default_listen() -> SocketAddr {
     "127.0.0.1:18080".parse().unwrap()
 }
 
-fn default_bypass() -> String {
+/// Исключения системного прокси по умолчанию для текущей ОС.
+pub fn default_bypass() -> String {
     if cfg!(target_os = "linux") {
         "localhost;127.0.0.0/8;::1".into()
     } else {

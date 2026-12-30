@@ -608,6 +608,7 @@ name = "bratsk-platform"
 version = "0.2.1"
 dependencies = [
  "bratsk-core",
+ "libc",
  "raw-window-handle",
  "serde",
  "serde_json",

@@ -7,11 +7,11 @@ use std::fs;
 use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
+use bratsk_core::config::{default_bypass, default_listen};
 use bratsk_core::ProxyProfile;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -117,12 +117,16 @@ struct SecretFingerprint {
 #[doc(hidden)]
 pub struct SecretBaseline {
     hasher: RandomState,
-    entries: Mutex<BTreeMap<String, SecretFingerprint>>,
+    entries: Arc<Mutex<BTreeMap<String, SecretFingerprint>>>,
 }
 
 impl SecretBaseline {
     fn new() -> Self {
-        Self { hasher: RandomState::new(), entries: Mutex::new(BTreeMap::new()) }
+        Self { hasher: RandomState::new(), entries: Arc::new(Mutex::new(BTreeMap::new())) }
+    }
+
+    fn shared(&self) -> Self {
+        Self { hasher: self.hasher.clone(), entries: Arc::clone(&self.entries) }
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, SecretFingerprint>> {
@@ -162,7 +166,7 @@ impl Default for SecretBaseline {
 impl Clone for SecretBaseline {
     fn clone(&self) -> Self {
         let entries = self.lock().clone();
-        Self { hasher: self.hasher.clone(), entries: Mutex::new(entries) }
+        Self { hasher: self.hasher.clone(), entries: Arc::new(Mutex::new(entries)) }
     }
 }
 
@@ -172,16 +176,6 @@ impl fmt::Debug for SecretBaseline {
     }
 }
 
-fn default_listen() -> SocketAddr {
-    "127.0.0.1:18080".parse().unwrap()
-}
-fn default_bypass() -> String {
-    if cfg!(target_os = "linux") {
-        "localhost;127.0.0.0/8;::1".into()
-    } else {
-        "<local>;localhost;127.*;[::1]".into()
-    }
-}
 fn default_check_target() -> String {
     "www.google.com:443".into()
 }
@@ -207,6 +201,11 @@ impl Default for Settings {
 /// Типаж выделен, чтобы проверять отказы записи, синхронизации, замены файла
 /// и отката подменной реализацией без изменения реальной файловой системы.
 pub trait SettingsFs {
+    /// Проверка безопасности пути перед операциями (реализация по умолчанию
+    /// сохраняет совместимость с подменными файловыми системами в тестах).
+    fn validate_path(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
     fn create_dir_all(&self, dir: &Path) -> io::Result<()>;
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()>;
@@ -220,61 +219,43 @@ pub trait SettingsFs {
 pub struct RealFs;
 
 impl SettingsFs for RealFs {
+    fn validate_path(&self, path: &Path) -> io::Result<()> {
+        bratsk_platform::private_fs::validate_file(path)
+    }
+
     fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
-        fs::create_dir_all(dir)
+        bratsk_platform::private_fs::ensure_dir(dir)
     }
 
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
-        fs::read(path)
+        bratsk_platform::private_fs::read_file(path)
     }
 
     fn write_file(&self, path: &Path, data: &[u8]) -> io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
-        #[cfg(unix)]
-        {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
+        let mut file = bratsk_platform::private_fs::create_file(path)?;
         file.write_all(data)?;
         file.flush()
     }
 
     fn sync_file(&self, path: &Path) -> io::Result<()> {
         if path.is_dir() {
-            #[cfg(unix)]
-            {
-                return fs::File::open(path)?.sync_all();
-            }
-            #[cfg(not(unix))]
-            {
-                return Ok(());
-            }
+            return bratsk_platform::private_fs::sync_dir(path);
         }
-        fs::OpenOptions::new().write(true).open(path)?.sync_all()
+        bratsk_platform::private_fs::sync_file(path)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        bratsk_platform::private_fs::validate_file(from)?;
+        bratsk_platform::private_fs::validate_file(to)?;
         fs::rename(from, to)
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            fs::File::open(dir)?.sync_all()
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = dir;
-            Ok(())
-        }
+        bratsk_platform::private_fs::sync_dir(dir)
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
+        bratsk_platform::private_fs::validate_file(path)?;
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -460,17 +441,27 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
 
 fn move_to_corrupt(path: &Path) -> io::Result<()> {
     let corrupt = corrupt_backup_path(path);
-    if !path.exists() {
-        return Ok(());
+    bratsk_platform::private_fs::validate_file(&corrupt)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "не удалось сохранить копию текущего файла {}: путь не является файлом",
+                    path.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     }
-    if !path.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("не удалось сохранить копию текущего файла {}: путь не является файлом", path.display()),
-        ));
-    }
+    bratsk_platform::private_fs::validate_file(path)?;
     match fs::rename(path, &corrupt) {
-        Ok(()) => sync_parent_dir(path),
+        Ok(()) => {
+            let _ = bratsk_platform::private_fs::tighten_file(&corrupt);
+            sync_parent_dir(path)
+        }
         Err(first_err) if first_err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(first_err) => {
             if !corrupt.is_file() {
@@ -501,6 +492,7 @@ fn replace_corrupt_preserving_previous(path: &Path, corrupt: &Path, first_err: i
         }
         match fs::rename(corrupt, &candidate) {
             Ok(()) => {
+                let _ = bratsk_platform::private_fs::tighten_file(&candidate);
                 aside = Some(candidate);
                 break;
             }
@@ -531,6 +523,7 @@ fn replace_corrupt_preserving_previous(path: &Path, corrupt: &Path, first_err: i
     }
     match fs::rename(path, corrupt) {
         Ok(()) => {
+            let _ = bratsk_platform::private_fs::tighten_file(corrupt);
             if let Some(aside) = aside {
                 let _ = fs::remove_file(&aside);
             }
@@ -844,6 +837,18 @@ impl Settings {
         self.profiles.iter().find(|p| &p.name == name)
     }
 
+    /// Копия настроек для фонового сохранения, разделяющая снимок отпечатков
+    /// уже синхронизированных секретов с исходным экземпляром. Это позволяет
+    /// после успешной записи обновить снимок так, чтобы следующие сохранения
+    /// не обращались к хранилищу для неизменённых профилей. Сами пароли в
+    /// снимке отпечатков не хранятся.
+    #[doc(hidden)]
+    pub fn snapshot_for_save(&self) -> Self {
+        let mut snapshot = self.clone();
+        snapshot.secret_baseline = self.secret_baseline.shared();
+        snapshot
+    }
+
     /// Загружает настройки и подставляет пароли из хранилища.
     ///
     /// Нет файла — настройки по умолчанию. Повреждённый файл не изменяется:
@@ -855,6 +860,7 @@ impl Settings {
 
     /// То же, что [`Settings::load`], но с подменяемой файловой системой.
     pub fn load_with(path: &Path, secrets: &dyn SecretStore, fs: &dyn SettingsFs) -> io::Result<Self> {
+        fs.validate_path(path)?;
         let pending = read_pending_state(fs, path);
         let pending_present = pending.is_present();
         let bytes = match fs.read_file(path) {
@@ -965,8 +971,9 @@ impl Settings {
     /// настройки по умолчанию, готовые к сохранению. Без явного вызова оригинала
     /// не трогается.
     pub fn reset_corrupt(path: &Path) -> io::Result<Self> {
-        move_to_corrupt(path)?;
         let fs = RealFs;
+        fs.validate_path(path)?;
+        move_to_corrupt(path)?;
         fs.remove_file(&temp_path(path))?;
         fs.remove_file(&temp_backup_path(path))?;
         fs.remove_file(&temp_pending_path(path))?;
@@ -988,6 +995,7 @@ impl Settings {
     pub fn restore_backup(path: &Path, secrets: &dyn SecretStore) -> io::Result<Self> {
         let bak = backup_path(path);
         let fs = RealFs;
+        fs.validate_path(path)?;
         let bytes = fs.read_file(&bak).map_err(|e| {
             io::Error::new(e.kind(), format!("не удалось прочитать резервную копию {}: {e}", bak.display()))
         })?;
@@ -1078,6 +1086,7 @@ impl Settings {
     /// безопасен.
     pub fn recover_pending(path: &Path, secrets: &dyn SecretStore) -> io::Result<Self> {
         let fs = RealFs;
+        fs.validate_path(path)?;
         let pending = read_pending_state(&fs, path);
         let keys = match pending {
             PendingState::Absent => {
@@ -1191,6 +1200,7 @@ impl Settings {
         removed: &[String],
         fs: &dyn SettingsFs,
     ) -> io::Result<()> {
+        fs.validate_path(path)?;
         if let Some(err) = &self.file_load_error {
             return Err(io::Error::other(format!(
                 "Файл настроек повреждён и защищён от перезаписи ({err}). Исправьте файл {} или \
@@ -1278,6 +1288,9 @@ impl Settings {
         let mut sets = Vec::new();
         let mut deletes = Vec::new();
         for (key, want) in &desired {
+            // Для явно удаляемого профиля проверяем хранилище даже при
+            // совпавшем отпечатке: внешнее добавление пароля после загрузки
+            // не должно оставлять запись после удаления профиля.
             if !removed_keys.contains(key) && self.secret_baseline.matches(key, want.as_deref()) {
                 continue;
             }
@@ -1488,6 +1501,237 @@ impl Settings {
     }
 }
 
+/// Результат успешного фонового сохранения: какие имена удалённых профилей
+/// можно убрать из списка ожидающих очистки секретов.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveSuccess {
+    pub seq: u64,
+    pub removed: Vec<String>,
+}
+
+/// Ошибка фонового сохранения без значений секретов.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveFailure {
+    pub seq: u64,
+    pub kind: io::ErrorKind,
+    pub message: String,
+}
+
+/// События, накопившиеся со времени предыдущего опроса. Хранится не более
+/// одного последнего успеха и одной последней ошибки, поэтому очередь
+/// ограничена независимо от числа сохранений.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveEvents {
+    pub success: Option<SaveSuccess>,
+    pub failure: Option<SaveFailure>,
+}
+
+type SaveJobResult = Result<(), (io::ErrorKind, String)>;
+
+struct SaveJob {
+    seq: u64,
+    settings: Settings,
+    removed: Vec<String>,
+}
+
+#[derive(Default)]
+struct SaverState {
+    next_seq: u64,
+    pending: Option<SaveJob>,
+    running: bool,
+    closed: bool,
+    last_success: Option<SaveSuccess>,
+    last_error: Option<SaveFailure>,
+    waiters: BTreeMap<u64, Option<SaveJobResult>>,
+}
+
+struct SaverShared {
+    state: Mutex<SaverState>,
+    cv: Condvar,
+}
+
+impl SaverShared {
+    fn lock(&self) -> MutexGuard<'_, SaverState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Фоновое сохранение настроек: ввод и отрисовка интерфейса только ставят
+/// последний подтверждённый снимок в очередь, а синхронная запись файла и
+/// обращение к хранилищу секретов выполняются в отдельном потоке.
+///
+/// В очереди не более одного ожидающего задания: новый подтверждённый снимок
+/// заменяет ещё не начатый предыдущий, поэтому очередь не растёт. Уже начатая
+/// запись завершается, после чего выполняется последний снимок.
+#[doc(hidden)]
+pub struct SettingsSaver {
+    shared: Arc<SaverShared>,
+}
+
+impl SettingsSaver {
+    pub fn new(path: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
+        let shared = Arc::new(SaverShared { state: Mutex::new(SaverState::default()), cv: Condvar::new() });
+        let worker_shared = Arc::clone(&shared);
+        let thread_name = format!("bratsk-save-{}", path.display());
+        let spawn = std::thread::Builder::new().name(thread_name).spawn(move || loop {
+            let job = {
+                let mut state = worker_shared.lock();
+                loop {
+                    if let Some(job) = state.pending.take() {
+                        state.running = true;
+                        break job;
+                    }
+                    state.running = false;
+                    if state.closed {
+                        return;
+                    }
+                    state = worker_shared.cv.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            };
+            let SaveJob { seq, settings, removed } = job;
+            let result = match settings.save(&path, secrets.as_ref(), &removed) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let mut message = e.to_string();
+                    for profile in &settings.profiles {
+                        if let Some(secret) = profile.password.as_deref().filter(|value| !value.is_empty()) {
+                            if message.contains(secret) {
+                                message = message.replace(secret, "[скрыто]");
+                            }
+                        }
+                    }
+                    Err((e.kind(), message))
+                }
+            };
+            drop(settings);
+            let mut state = worker_shared.lock();
+            state.running = false;
+            if let Some(slot) = state.waiters.get_mut(&seq) {
+                *slot = Some(result.clone());
+            }
+            match result {
+                Ok(()) => {
+                    // Более новое успешное сохранение делает прежнюю ошибку
+                    // устаревшей: её нельзя показывать после успешной записи.
+                    state.last_error = None;
+                    state.last_success = Some(SaveSuccess { seq, removed });
+                }
+                Err((kind, message)) => {
+                    state.last_error = Some(SaveFailure { seq, kind, message });
+                }
+            }
+            worker_shared.cv.notify_all();
+        });
+        if let Err(e) = spawn {
+            warn!("не удалось запустить фоновое сохранение настроек: {e}");
+            let mut state = shared.lock();
+            state.closed = true;
+        }
+        Self { shared }
+    }
+
+    /// Ставит последний подтверждённый снимок настроек в очередь. Возвращает
+    /// номер задания либо `None`, если фоновое сохранение уже остановлено.
+    pub fn enqueue(&self, settings: &Settings, removed: &[String]) -> Option<u64> {
+        let snapshot = settings.snapshot_for_save();
+        let removed = removed.to_vec();
+        let mut state = self.shared.lock();
+        if state.closed {
+            return None;
+        }
+        state.next_seq = state.next_seq.wrapping_add(1).max(1);
+        let seq = state.next_seq;
+        state.pending = Some(SaveJob { seq, settings: snapshot, removed });
+        self.shared.cv.notify_all();
+        Some(seq)
+    }
+
+    /// Забирает накопленные события сохранения, не дожидаясь завершения.
+    pub fn take_events(&self) -> SaveEvents {
+        let mut state = self.shared.lock();
+        SaveEvents { success: state.last_success.take(), failure: state.last_error.take() }
+    }
+
+    /// Ждёт, пока в очереди не останется текущего и ожидающего сохранения.
+    /// Возвращает `false` при истечении срока.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock();
+        loop {
+            if !state.running && state.pending.is_none() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .shared
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+
+    /// Ставит последний снимок и ждёт его завершения в пределах `timeout`.
+    /// События успеха и ошибки при этом не поглощаются: их можно получить
+    /// через [`SettingsSaver::take_events`].
+    pub fn flush(&self, settings: &Settings, removed: &[String], timeout: Duration) -> io::Result<()> {
+        let snapshot = settings.snapshot_for_save();
+        let removed = removed.to_vec();
+        let seq = {
+            let mut state = self.shared.lock();
+            if state.closed {
+                return Err(io::Error::other("сохранение настроек остановлено"));
+            }
+            state.next_seq = state.next_seq.wrapping_add(1).max(1);
+            let seq = state.next_seq;
+            state.pending = Some(SaveJob { seq, settings: snapshot, removed });
+            state.waiters.insert(seq, None);
+            self.shared.cv.notify_all();
+            seq
+        };
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock();
+        loop {
+            if matches!(state.waiters.get(&seq), Some(Some(_))) {
+                let result = state.waiters.remove(&seq).flatten();
+                return match result {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err((kind, message))) => Err(io::Error::new(kind, message)),
+                    None => Err(io::Error::other("сохранение настроек не дало результата")),
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                state.waiters.remove(&seq);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "превышено время ожидания сохранения настроек",
+                ));
+            }
+            let (guard, _) = self
+                .shared
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+}
+
+impl Drop for SettingsSaver {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.closed = true;
+        self.shared.cv.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1659,5 +1903,352 @@ mod tests {
         s.save(&path, &store, &[]).unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("manual"));
         assert_eq!(store.get("Bratsk/x").unwrap().as_deref(), Some("manual"));
+    }
+    const SAVER_OFFICE_OLD: &str = "synthetic-saver-office-old";
+    const SAVER_OFFICE_NEW: &str = "synthetic-saver-office-new";
+    const SAVER_HOME: &str = "synthetic-saver-home-secret";
+    const SAVER_PANEL: &str = "synthetic-saver-panel-secret";
+
+    fn saver_profile(name: &str, pw: Option<&str>) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Http,
+            host: "10.0.0.5".into(),
+            port: 3128,
+            username: Some("ivan".into()),
+            password: pw.map(Into::into),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+        }
+    }
+
+    struct SaverGate {
+        reached: std::sync::atomic::AtomicBool,
+        released: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl SaverGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                reached: std::sync::atomic::AtomicBool::new(false),
+                released: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn enter(&self) {
+            self.reached.store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut released = self.released.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let started = Instant::now();
+            while !*released {
+                let left = Duration::from_secs(10).saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                let (guard, _) =
+                    self.cv.wait_timeout(released, left).unwrap_or_else(|poisoned| poisoned.into_inner());
+                released = guard;
+            }
+        }
+
+        fn wait_reached(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            while !self.reached.load(std::sync::atomic::Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        }
+
+        fn release(&self) {
+            let mut released = self.released.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *released = true;
+            self.cv.notify_all();
+        }
+    }
+
+    #[derive(Default)]
+    struct SaverSpyState {
+        map: std::collections::HashMap<String, String>,
+        fail_set: bool,
+        set_gate: Option<Arc<SaverGate>>,
+        gets: Vec<String>,
+        sets: Vec<(String, String)>,
+        deletes: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct SaverSpy {
+        state: Mutex<SaverSpyState>,
+    }
+
+    impl SaverSpy {
+        fn lock(&self) -> MutexGuard<'_, SaverSpyState> {
+            self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn value(&self, key: &str) -> Option<String> {
+            self.lock().map.get(key).cloned()
+        }
+
+        fn clear_log(&self) {
+            let mut state = self.lock();
+            state.gets.clear();
+            state.sets.clear();
+            state.deletes.clear();
+        }
+
+        fn log(&self) -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
+            let state = self.lock();
+            (state.gets.clone(), state.sets.clone(), state.deletes.clone())
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.lock().fail_set = fail;
+        }
+
+        fn block_set(&self, gate: Arc<SaverGate>) {
+            self.lock().set_gate = Some(gate);
+        }
+    }
+
+    impl SecretStore for SaverSpy {
+        fn get(&self, key: &str) -> io::Result<Option<String>> {
+            let mut state = self.lock();
+            state.gets.push(key.to_string());
+            Ok(state.map.get(key).cloned())
+        }
+
+        fn set(&self, key: &str, secret: &str) -> io::Result<()> {
+            let gate = {
+                let mut state = self.lock();
+                state.sets.push((key.to_string(), secret.to_string()));
+                if state.fail_set {
+                    return Err(io::Error::other(format!(
+                        "синтетический отказ записи пароля для значения {secret}"
+                    )));
+                }
+                state.set_gate.take()
+            };
+            if let Some(gate) = gate {
+                gate.enter();
+            }
+            self.lock().map.insert(key.to_string(), secret.to_string());
+            Ok(())
+        }
+
+        fn delete(&self, key: &str) -> io::Result<()> {
+            let mut state = self.lock();
+            state.deletes.push(key.to_string());
+            state.map.remove(key);
+            Ok(())
+        }
+
+        fn persistent(&self) -> bool {
+            true
+        }
+    }
+
+    fn seed_saver_settings(path: &Path, spy: &Arc<SaverSpy>) -> Settings {
+        let settings = Settings {
+            profiles: vec![
+                saver_profile("office", Some(SAVER_OFFICE_OLD)),
+                saver_profile("home", Some(SAVER_HOME)),
+                saver_profile("panel", Some(SAVER_PANEL)),
+            ],
+            active_profile: Some("office".into()),
+            ..Settings::default()
+        };
+        settings.save(path, spy.as_ref(), &[]).unwrap();
+        spy.clear_log();
+        let loaded = Settings::load(path, spy.as_ref()).unwrap();
+        assert!(loaded.file_load_error.is_none(), "{:?}", loaded.file_load_error);
+        assert!(loaded.secret_load_errors.is_empty(), "{:?}", loaded.secret_load_errors);
+        spy.clear_log();
+        loaded
+    }
+
+    fn assert_no_secret_in_message(message: &str) {
+        for secret in [SAVER_OFFICE_OLD, SAVER_OFFICE_NEW, SAVER_HOME, SAVER_PANEL] {
+            assert!(!message.contains(secret), "секрет в тексте ошибки: {message}");
+        }
+    }
+
+    #[test]
+    fn background_saver_coalesces_snapshots_and_touches_only_changed_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let spy = Arc::new(SaverSpy::default());
+        let mut current = seed_saver_settings(&path, &spy);
+        let saver = SettingsSaver::new(path.clone(), spy.clone());
+
+        let gate = SaverGate::new();
+        spy.block_set(gate.clone());
+        current.profiles[0].password = Some(SAVER_OFFICE_NEW.into());
+        let first_seq = saver.enqueue(&current, &[]).expect("задание должно приняться");
+        assert_eq!(first_seq, 1);
+        assert!(gate.wait_reached(Duration::from_secs(5)), "первая запись должна дойти до хранилища");
+
+        // Пока рабочая запись заблокирована, поток ввода/подтверждения только
+        // заменяет один ожидающий снимок и не ждёт хранилище.
+        let mut last_seq = first_seq;
+        for i in 0..30 {
+            current.profiles[0].password = Some(format!("synthetic-saver-latest-{i}"));
+            current.bypass = format!("localhost;*.saver-{i}.invalid");
+            let started = Instant::now();
+            let seq = saver.enqueue(&current, &[]).expect("очередь не должна закрываться");
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "постановка снимка не должна ждать хранилище: {:?}",
+                started.elapsed()
+            );
+            last_seq = seq;
+        }
+        {
+            let state = saver.shared.lock();
+            assert!(state.running, "первая запись ещё выполняется");
+            assert!(state.pending.is_some(), "должен остаться один ожидающий снимок");
+            assert!(state.waiters.is_empty(), "без flush ожидающих результата быть не должно");
+            let pending = state.pending.as_ref().unwrap();
+            assert_eq!(
+                pending.settings.profiles[0].password.as_deref(),
+                Some("synthetic-saver-latest-29"),
+                "в очереди должен быть только последний подтверждённый снимок"
+            );
+        }
+
+        gate.release();
+        assert!(saver.wait_idle(Duration::from_secs(5)), "очередь должна опустеть после разблокировки");
+
+        let (gets, sets, deletes) = spy.log();
+        assert_eq!(
+            gets,
+            vec!["Bratsk/office".to_string(), "Bratsk/office".to_string()],
+            "читать разрешено только изменённый профиль: {gets:?}"
+        );
+        assert_eq!(
+            sets,
+            vec![
+                ("Bratsk/office".to_string(), SAVER_OFFICE_NEW.to_string()),
+                ("Bratsk/office".to_string(), "synthetic-saver-latest-29".to_string()),
+            ],
+            "должны выполниться только первая запись и последний снимок: {sets:?}"
+        );
+        assert!(deletes.is_empty(), "удалений быть не должно: {deletes:?}");
+
+        let events = saver.take_events();
+        assert!(events.failure.is_none(), "{:?}", events.failure);
+        let success = events.success.expect("успешное сохранение должно быть видно");
+        assert_eq!(success.seq, last_seq);
+        assert!(success.removed.is_empty());
+
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some("synthetic-saver-latest-29"));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(SAVER_HOME));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(SAVER_PANEL));
+        let text = fs::read_to_string(&path).unwrap();
+        for secret in [SAVER_OFFICE_OLD, SAVER_OFFICE_NEW, SAVER_HOME, SAVER_PANEL] {
+            assert!(!text.contains(secret), "секрет попал в файл настроек: {text}");
+        }
+        assert!(!text.contains("synthetic-saver-latest-29"));
+
+        // Общий снимок отпечатков после успешной записи: последующее
+        // сохранение только несекретных полей не обращается к хранилищу.
+        spy.clear_log();
+        current.bypass = "localhost;*.after-background-save.invalid".into();
+        assert!(saver.enqueue(&current, &[]).is_some());
+        assert!(saver.wait_idle(Duration::from_secs(5)));
+        let (gets, sets, deletes) = spy.log();
+        assert!(gets.is_empty(), "неизменённые секреты не читаются: {gets:?}");
+        assert!(sets.is_empty(), "неизменённые секреты не пишутся: {sets:?}");
+        assert!(deletes.is_empty(), "{deletes:?}");
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.bypass, "localhost;*.after-background-save.invalid");
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some("synthetic-saver-latest-29"));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(SAVER_HOME));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(SAVER_PANEL));
+    }
+
+    #[test]
+    fn flush_timeout_is_bounded_and_keeps_operation_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let spy = Arc::new(SaverSpy::default());
+        let mut current = seed_saver_settings(&path, &spy);
+        let saver = SettingsSaver::new(path.clone(), spy.clone());
+
+        let gate = SaverGate::new();
+        spy.block_set(gate.clone());
+        current.profiles[0].password = Some(SAVER_OFFICE_NEW.into());
+        let started = Instant::now();
+        let err = saver
+            .flush(&current, &[], Duration::from_millis(150))
+            .expect_err("заблокированное хранилище обязано упереться в срок flush");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(2),
+            "flush должен ждать не дольше заданного срока: {elapsed:?}"
+        );
+        assert_no_secret_in_message(&err.to_string());
+        assert!(saver.shared.lock().waiters.is_empty(), "ожидание по таймауту должно быть убрано");
+
+        gate.release();
+        assert!(saver.wait_idle(Duration::from_secs(5)));
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(SAVER_OFFICE_NEW));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(SAVER_HOME));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(SAVER_PANEL));
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(SAVER_OFFICE_NEW));
+        assert!(saver.take_events().success.is_some(), "отложенная запись должна завершиться успешно");
+        assert!(saver.take_events().success.is_none(), "события забираются один раз");
+    }
+
+    #[test]
+    fn flush_failure_is_sanitized_and_keeps_last_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let spy = Arc::new(SaverSpy::default());
+        let mut current = seed_saver_settings(&path, &spy);
+        let original_file = fs::read(&path).unwrap();
+        let saver = SettingsSaver::new(path.clone(), spy.clone());
+
+        spy.set_fail(true);
+        current.profiles[0].password = Some(SAVER_OFFICE_NEW.into());
+        let err = saver
+            .flush(&current, &[], Duration::from_secs(5))
+            .expect_err("отказ хранилища должен вернуться из flush");
+        let message = err.to_string();
+        assert_eq!(err.kind(), io::ErrorKind::Other, "{message}");
+        assert_no_secret_in_message(&message);
+        assert!(message.contains("[скрыто]"), "значение секрета должно быть скрыто: {message}");
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(SAVER_OFFICE_OLD));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(SAVER_HOME));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(SAVER_PANEL));
+        assert_eq!(fs::read(&path).unwrap(), original_file, "при ошибке прежний файл не меняется");
+
+        let events = saver.take_events();
+        let failure = events.failure.expect("ошибка фонового сохранения должна быть видна");
+        assert_eq!(failure.kind, io::ErrorKind::Other);
+        assert_no_secret_in_message(&failure.message);
+        assert!(events.success.is_none());
+
+        spy.set_fail(false);
+        current.profiles[0].password = Some("synthetic-saver-office-latest".into());
+        saver
+            .flush(&current, &[], Duration::from_secs(5))
+            .expect("после устранения отказа сохранение проходит");
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some("synthetic-saver-office-latest"));
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some("synthetic-saver-office-latest"));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(SAVER_HOME));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(SAVER_PANEL));
+        let text = fs::read_to_string(&path).unwrap();
+        for secret in [SAVER_OFFICE_NEW, SAVER_HOME, SAVER_PANEL, "synthetic-saver-office-latest"] {
+            assert!(!text.contains(secret), "секрет в файле настроек: {text}");
+        }
     }
 }

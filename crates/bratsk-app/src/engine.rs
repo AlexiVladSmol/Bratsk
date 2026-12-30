@@ -239,8 +239,8 @@ impl Engine {
         let protect = self.protect;
         self.rt.spawn(async move {
             let res = async {
-                let target =
-                    TargetAddr::parse(&target, Some(443)).map_err(|e| redact_check_error(&profile, e))?;
+                let target = TargetAddr::parse(target.trim(), Some(443))
+                    .map_err(|e| redact_check_error(&profile, e))?;
                 let dialer = make_dialer(protect, &[&profile]).await;
                 let check_profile = profile.clone();
                 let up = tokio::task::spawn_blocking(move || Upstream::new(check_profile, dialer))
