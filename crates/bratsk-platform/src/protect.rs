@@ -77,9 +77,15 @@ impl ProtectedDialer {
         }
         let own_deadline = TokioInstant::now() + self.connect_timeout;
         let deadline = external.map_or(own_deadline, |deadline| deadline.min(own_deadline));
+        // `timeout_at` сначала опрашивает будущее, поэтому при уже истёкшем
+        // дедлайне системный резолвер успевает запуститься и на Windows может
+        // вернуть свою ошибку раньше таймера. Не начинаем разрешение имени.
+        if deadline <= TokioInstant::now() {
+            return Err(dns_timeout());
+        }
         let lookup = tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "таймаут разрешения имени"))??;
+            .map_err(|_| dns_timeout())??;
         Ok(dedup_ips(lookup.map(|a| a.ip()).collect()))
     }
 
@@ -186,6 +192,10 @@ impl ProtectedDialer {
         }
         Err(DialError::Tcp { addr: format!("{host}:{port}"), source: last }.into_io())
     }
+}
+
+fn dns_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "таймаут разрешения имени")
 }
 
 fn tcp_timeout() -> io::Error {
