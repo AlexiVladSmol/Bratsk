@@ -56,6 +56,15 @@ pub fn system_proxy_addr(listen: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, listen.port())
 }
 
+/// Уменьшает `stats.active` при любом завершении сессии, включая панику.
+struct ActiveGuard<'a>(&'a Stats);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct LocalProxy {
     upstream: Arc<Upstream>,
     stats: Arc<Stats>,
@@ -123,6 +132,7 @@ impl LocalProxy {
             tracker.spawn(async move {
                 let _permit = permit;
                 stats.active.fetch_add(1, Ordering::Relaxed);
+                let _active = ActiveGuard(&stats);
                 stats.total.fetch_add(1, Ordering::Relaxed);
                 tokio::select! {
                     _ = token.cancelled() => {}
@@ -131,7 +141,6 @@ impl LocalProxy {
                         warn!("{peer}: {e}");
                     }
                 }
-                stats.active.fetch_sub(1, Ordering::Relaxed);
             });
         }
         drop(listener);
