@@ -239,14 +239,20 @@ impl Engine {
         let protect = self.protect;
         self.rt.spawn(async move {
             let res = async {
-                let target = TargetAddr::parse(target.trim(), Some(443)).map_err(|e| e.to_string())?;
+                let target = TargetAddr::parse(target.trim(), Some(443))
+                    .map_err(|e| redact_check_error(&profile, e))?;
                 let dialer = make_dialer(protect, &[&profile]).await;
                 let check_profile = profile.clone();
                 let up = tokio::task::spawn_blocking(move || Upstream::new(check_profile, dialer))
                     .await
-                    .map_err(|e| format!("не удалось подготовить подключение: {e}"))?
-                    .map_err(|e| e.to_string())?;
-                up.probe(&target).await.map_err(|e| e.to_string())
+                    .map_err(|e| {
+                        format!(
+                            "не удалось подготовить подключение: {}",
+                            profile.redact_secrets(&e.to_string())
+                        )
+                    })?
+                    .map_err(|e| redact_check_error(&profile, e))?;
+                up.probe(&target).await.map_err(|e| redact_check_error(&profile, e))
             }
             .await;
             match &res {
@@ -257,6 +263,11 @@ impl Engine {
         });
         rx
     }
+}
+
+/// Редактирует секреты только в полезной нагрузке ошибки, сохраняя метку категории.
+fn redact_check_error(profile: &ProxyProfile, err: bratsk_core::Error) -> String {
+    err.redact(|text| profile.redact_secrets(text)).to_string()
 }
 
 /// Dialer для соединений к прокси: на Windows — защищённый (физический интерфейс),

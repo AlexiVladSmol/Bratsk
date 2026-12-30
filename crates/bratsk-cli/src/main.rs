@@ -243,7 +243,8 @@ async fn check(
             Ok(d) => println!("OK    {label} → {target}: {} мс", d.as_millis()),
             Err(e) => {
                 failed += 1;
-                println!("ОШИБКА {label} → {target}: {e}");
+                let text = e.redact(|text| p.redact_secrets(text)).to_string();
+                println!("ОШИБКА {label} → {target}: {text}");
             }
         }
     }

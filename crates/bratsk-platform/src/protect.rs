@@ -12,9 +12,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bratsk_core::dialer::{DialFuture, Dialer};
+use bratsk_core::dialer::{DialError, DialFuture, Dialer};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpSocket, TcpStream};
+use tokio::time::Instant as TokioInstant;
 use tracing::debug;
 
 use crate::routing::InterfaceSelector;
@@ -62,23 +63,56 @@ impl ProtectedDialer {
         Ok(ips)
     }
 
-    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+    async fn resolve_until(
+        &self,
+        host: &str,
+        port: u16,
+        external: Option<TokioInstant>,
+    ) -> io::Result<Vec<IpAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
         if let Some(v) = self.pinned.lock().unwrap().get(&host.to_ascii_lowercase()) {
             return Ok(dedup_ips(v.clone()));
         }
-        let ips: Vec<IpAddr> = tokio::net::lookup_host((host, port)).await?.map(|a| a.ip()).collect();
-        Ok(dedup_ips(ips))
+        let own_deadline = TokioInstant::now() + self.connect_timeout;
+        let deadline = external.map_or(own_deadline, |deadline| deadline.min(own_deadline));
+        let lookup = tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "таймаут разрешения имени"))??;
+        Ok(dedup_ips(lookup.map(|a| a.ip()).collect()))
+    }
+
+    #[cfg(test)]
+    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+        self.resolve_until(host, port, None).await
     }
 
     /// Соединение с конкретным адресом через физический интерфейс.
     pub async fn connect_addr(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        self.connect_addr_with_timeout(addr, self.connect_timeout).await
+        self.connect_addr_until(addr, None).await
+    }
+
+    async fn connect_addr_until(
+        &self,
+        addr: SocketAddr,
+        external: Option<TokioInstant>,
+    ) -> io::Result<TcpStream> {
+        let own_deadline = TokioInstant::now() + self.connect_timeout;
+        let deadline = external.map_or(own_deadline, |deadline| deadline.min(own_deadline));
+        self.connect_addr_with_deadline(addr, deadline).await
     }
 
     async fn connect_addr_with_timeout(&self, addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+        let deadline = TokioInstant::now() + timeout;
+        self.connect_addr_with_deadline(addr, deadline).await
+    }
+
+    async fn connect_addr_with_deadline(
+        &self,
+        addr: SocketAddr,
+        deadline: TokioInstant,
+    ) -> io::Result<TcpStream> {
         let connect = async {
             let route = self.selector.route_for_async(addr.ip()).await?;
             let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
@@ -89,9 +123,54 @@ impl ProtectedDialer {
             let std: std::net::TcpStream = sock.into();
             TcpSocket::from_std_stream(std).connect(addr).await
         };
-        tokio::time::timeout(timeout, connect)
+        tokio::time::timeout_at(deadline, connect)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения"))?
+    }
+
+    async fn dial_within(
+        &self,
+        host: &str,
+        port: u16,
+        external: Option<TokioInstant>,
+    ) -> io::Result<TcpStream> {
+        let own_deadline = TokioInstant::now() + self.connect_timeout;
+        let deadline = external.map_or(own_deadline, |deadline| deadline.min(own_deadline));
+        let ips = match self.resolve_until(host, port, Some(deadline)).await {
+            Ok(ips) if !ips.is_empty() => ips,
+            Ok(_) => {
+                return Err(DialError::Dns {
+                    host: host.to_string(),
+                    source: io::Error::new(io::ErrorKind::NotFound, format!("имя {host} не разрешилось")),
+                }
+                .into_io());
+            }
+            Err(source) => {
+                return Err(DialError::Dns { host: host.to_string(), source }.into_io());
+            }
+        };
+        let total = ips.len();
+        let mut last = io::Error::new(io::ErrorKind::NotFound, format!("имя {host} не разрешилось"));
+        for (index, ip) in ips.into_iter().enumerate() {
+            let remaining_ips = total - index;
+            let remaining = deadline.saturating_duration_since(TokioInstant::now());
+            if remaining.is_zero() {
+                last = io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения");
+                break;
+            }
+            // Делим остаток общего бюджета между оставшимися адресами,
+            // чтобы недоступные адреса не израсходовали время рабочего.
+            let share_count = u32::try_from(remaining_ips).unwrap_or(u32::MAX);
+            // В самом хвосте бюджета не отдаём попытке Duration::ZERO:
+            // иначе timeout() завершится мгновенно, даже если соединение
+            // уже готово.
+            let attempt_timeout = (remaining / share_count).max(Duration::from_nanos(1));
+            match self.connect_addr_with_timeout(SocketAddr::new(ip, port), attempt_timeout).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last = e,
+            }
+        }
+        Err(DialError::Tcp { addr: format!("{host}:{port}"), source: last }.into_io())
     }
 }
 
@@ -103,39 +182,11 @@ fn dedup_ips(ips: Vec<IpAddr>) -> Vec<IpAddr> {
 
 impl Dialer for ProtectedDialer {
     fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
-        Box::pin(async move {
-            // Общий бюджет включает разрешение имени: зависший DNS не должен
-            // выходить за connect_timeout.
-            let deadline = tokio::time::Instant::now() + self.connect_timeout;
-            let ips = tokio::time::timeout_at(deadline, self.resolve(host, port))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения"))??;
-            if ips.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::NotFound, format!("имя {host} не разрешилось")));
-            }
-            let total = ips.len();
-            let mut last = io::Error::new(io::ErrorKind::NotFound, format!("имя {host} не разрешилось"));
-            for (index, ip) in ips.into_iter().enumerate() {
-                let remaining_ips = total - index;
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    last = io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения");
-                    break;
-                }
-                // Делим остаток общего бюджета между оставшимися адресами,
-                // чтобы недоступные адреса не израсходовали время рабочего.
-                let share_count = u32::try_from(remaining_ips).unwrap_or(u32::MAX);
-                // В самом хвосте бюджета не отдаём попытке Duration::ZERO:
-                // иначе timeout() завершится мгновенно, даже если соединение
-                // уже готово.
-                let attempt_timeout = (remaining / share_count).max(Duration::from_nanos(1));
-                match self.connect_addr_with_timeout(SocketAddr::new(ip, port), attempt_timeout).await {
-                    Ok(s) => return Ok(s),
-                    Err(e) => last = e,
-                }
-            }
-            Err(last)
-        })
+        Box::pin(self.dial_within(host, port, None))
+    }
+
+    fn dial_until<'a>(&'a self, host: &'a str, port: u16, deadline: TokioInstant) -> DialFuture<'a> {
+        Box::pin(self.dial_within(host, port, Some(deadline)))
     }
 }
 

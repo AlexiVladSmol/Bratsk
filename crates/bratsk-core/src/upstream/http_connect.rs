@@ -54,7 +54,7 @@ pub(super) async fn handshake(
 
     match code {
         200..=299 => Ok(with_prefix(rest, s)),
-        407 => Err(Error::ProxyAuth(format!("407 {reason}"))),
+        401 | 407 => Err(Error::ProxyAuth(format!("{code} {reason}"))),
         403 => Err(Error::ProxyDenied(format!(
             "403 {reason} — CONNECT на {authority} запрещён правилами прокси \
              (Squid по умолчанию разрешает CONNECT только на порт 443)"

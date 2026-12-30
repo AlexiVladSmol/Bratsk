@@ -78,7 +78,11 @@ pub(super) async fn handshake(
     }
     if ver_rep[1] != 0 {
         // Код отказа важнее отсутствующего или короткого BND.ADDR/PORT.
-        return Err(Error::ProxyDenied(format!("SOCKS5: {} ({target})", reply_text(ver_rep[1]))));
+        return Err(Error::ProxyDenied(format!(
+            "SOCKS5: {} (код {:#04x}, {target})",
+            reply_text(ver_rep[1]),
+            ver_rep[1]
+        )));
     }
     // В успешном ответе BND.ADDR / BND.PORT должны быть полными.
     let mut rsv_atyp = [0u8; 2];

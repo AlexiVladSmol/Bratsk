@@ -17,6 +17,6 @@ mod httputil;
 mod tls_split;
 
 pub use config::{default_bypass, default_listen, Config, ProxyKind, ProxyProfile};
-pub use error::{Error, Result};
+pub use error::{CheckErrorKind, Error, Result};
 pub use target::TargetAddr;
 pub use upstream::Upstream;

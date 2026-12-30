@@ -280,6 +280,11 @@ enum Check {
     Done(Result<Duration, String>),
 }
 
+/// Короткая категория сбоя для списка профилей (полный текст — в редакторе).
+fn error_kind(err: &str) -> &str {
+    err.split_once(':').map_or(err, |(kind, _)| kind)
+}
+
 /// Запрос разового согласия на запуск с конкретным внешним адресом.
 /// Согласие не сохраняется и не переносится на другой профиль или адрес.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -771,10 +776,12 @@ impl BratskApp {
                 for (i, p) in self.settings.profiles.iter().enumerate() {
                     let active = self.settings.active_profile.as_deref() == Some(&p.name);
                     let (mark, mark_color) = match self.checks.get(&p.name) {
-                        Some(Check::Running(_)) => (" — проверка…", ui.visuals().weak_text_color()),
-                        Some(Check::Done(Ok(_))) => (" — OK", GREEN),
-                        Some(Check::Done(Err(_))) => (" — ошибка", RED),
-                        None => ("", GRAY),
+                        Some(Check::Running(_)) => {
+                            (" — проверка…".to_string(), ui.visuals().weak_text_color())
+                        }
+                        Some(Check::Done(Ok(d))) => (format!(" — {} мс", d.as_millis()), GREEN),
+                        Some(Check::Done(Err(e))) => (format!(" — ошибка: {}", error_kind(e)), RED),
+                        None => (String::new(), GRAY),
                     };
                     let fmt = |color| egui::TextFormat { color, ..Default::default() };
                     let mut text = egui::text::LayoutJob::default();
@@ -782,7 +789,7 @@ impl BratskApp {
                     if active {
                         text.append(" (активный)", 0.0, fmt(GREEN));
                     }
-                    text.append(mark, 0.0, fmt(mark_color));
+                    text.append(&mark, 0.0, fmt(mark_color));
                     text.append(
                         &format!("\n{} · {}:{}", p.kind_label(), p.host, p.port),
                         0.0,
@@ -3358,6 +3365,118 @@ mod external_access_tests {
             !app.settings_path.exists(),
             "смена адреса/профиля в памяти не должна писать настройки без сохранения"
         );
+    }
+}
+
+#[cfg(test)]
+mod check_report_tests {
+    //! #70: список профилей показывает последнюю задержку и категорию сбоя,
+    //! а не только «OK»/«ошибка»; окно не создаётся.
+
+    use super::test_support::*;
+    use super::*;
+    use bratsk_core::{ProxyKind, ProxyProfile};
+
+    fn profile(name: &str) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+        }
+    }
+
+    fn app_with_profile(rt: &tokio::runtime::Runtime, dir: &TempDir, name: &str) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let mut settings = test_settings();
+        settings.profiles = vec![profile(name)];
+        settings.active_profile = Some(name.into());
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(bratsk_app::secrets::MemoryStore::default()),
+            removed: Vec::new(),
+            selected: Some(0),
+            form: None,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(32),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_profiles(app: &mut BratskApp) -> String {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.profiles_panel(ui));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        texts.join("\n")
+    }
+
+    #[test]
+    fn profile_list_shows_latency_instead_of_only_ok() {
+        let rt = runtime();
+        let dir = TempDir::new("check-latency");
+        let mut app = app_with_profile(&rt, &dir, "профиль-70");
+        app.checks.insert("профиль-70".into(), Check::Done(Ok(Duration::from_millis(42))));
+
+        let text = render_profiles(&mut app);
+        assert!(text.contains("42 мс"), "в списке профилей нет последней задержки: {text}");
+        assert!(!text.contains("— OK"), "в списке остался только «OK» без задержки: {text}");
+    }
+
+    #[test]
+    fn profile_list_shows_error_category_for_each_class() {
+        let rt = runtime();
+        let dir = TempDir::new("check-error-kind");
+        let mut app = app_with_profile(&rt, &dir, "профиль-70");
+        for (error, expected) in [
+            ("DNS: имя не разрешилось", "ошибка: DNS"),
+            ("TCP: соединение отклонено", "ошибка: TCP"),
+            ("TLS/CA: сертификат не доверен", "ошибка: TLS/CA"),
+            ("авторизация: неверный пароль", "ошибка: авторизация"),
+            ("отказ CONNECT: 403 Forbidden", "ошибка: отказ CONNECT"),
+        ] {
+            app.checks.insert("профиль-70".into(), Check::Done(Err(error.into())));
+            let text = render_profiles(&mut app);
+            assert!(
+                text.contains(expected),
+                "в списке нет категории «{expected}» для ошибки «{error}»: {text}"
+            );
+        }
     }
 }
 
