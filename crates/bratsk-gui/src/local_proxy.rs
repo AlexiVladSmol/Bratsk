@@ -79,12 +79,16 @@ pub(crate) fn env_lines(listen: SocketAddr, shell: Shell) -> String {
 }
 
 /// Примеры команд терминала для проверки и настройки клиентов.
+///
+/// URL заключены в двойные кавычки, чтобы квадратные скобки IPv6-адреса не
+/// воспринимались как шаблон globbing в zsh и bash с `failglob`; такой синтаксис
+/// корректен для sh/bash/zsh/fish/PowerShell и cmd.exe.
 pub(crate) fn terminal_commands(listen: SocketAddr) -> String {
     let http = http_url(listen);
     let socks = socks_url(listen);
     format!(
-        "curl --proxy {http} https://example.com\n\
-         curl --proxy {socks} https://example.com\n\
-         git -c http.proxy={http} -c https.proxy={http} clone https://example.com/repo.git"
+        "curl --proxy \"{http}\" https://example.com\n\
+         curl --proxy \"{socks}\" https://example.com\n\
+         git -c http.proxy=\"{http}\" -c https.proxy=\"{http}\" clone https://example.com/repo.git"
     )
 }
