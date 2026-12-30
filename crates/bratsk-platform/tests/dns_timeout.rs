@@ -93,3 +93,22 @@ async fn protected_dialer_external_deadline_dns_timeout_is_dns_error() {
     assert!(text.starts_with("DNS:"), "ожидалась метка DNS: {text}");
     assert!(text.contains("таймаут разрешения имени"), "ожидался текст DNS-таймаута: {text}");
 }
+
+/// IP-литерал не проходит через DNS: при истёкшем дедлайне это TCP-таймаут,
+/// а не DNS-таймаут, и системный резолвер не запускается.
+#[tokio::test(start_paused = true)]
+async fn ip_literal_with_expired_deadline_is_tcp_timeout() {
+    for host in ["127.0.0.1", "::1"] {
+        let d = dialer(Duration::ZERO);
+        let err = d.dial(host, 3128).await.expect_err("нулевой таймаут не должен подключаться");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        match DialError::from_io(err) {
+            Ok(DialError::Tcp { addr, source }) => {
+                assert_eq!(addr, format!("{host}:3128"), "IP-литерал должен попасть в TCP-ошибку");
+                assert_eq!(source.kind(), io::ErrorKind::TimedOut, "{source}");
+            }
+            Ok(other) => panic!("IP-литерал {host} ошибочно классифицирован как DNS: {other}"),
+            Err(other) => panic!("ошибка IP-литерала потеряла DialError: {other}"),
+        }
+    }
+}

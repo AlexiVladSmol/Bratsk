@@ -550,3 +550,59 @@ async fn route_lookup_errors_without_timeout_are_not_replaced_by_timeout() {
     assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable, "{err}");
     assert!(binder.0.lock().unwrap().is_empty(), "без маршрута сокет не создаётся");
 }
+
+/// #92: закреплённый хост не требует DNS, поэтому истёкший общий дедлайн
+/// должен давать TCP-таймаут без создания сокета; поиск регистронезависим,
+/// а повторы удаляются с сохранением порядка.
+#[tokio::test(start_paused = true)]
+async fn pinned_addresses_ignore_expired_deadline_and_are_case_insensitive() {
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = pinned_dialer(selector(), &["127.0.0.2", "127.0.0.2", "127.0.0.1"], binder.clone());
+    dialer.connect_timeout = Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+
+    let expected: Vec<IpAddr> = vec!["127.0.0.2".parse().unwrap(), "127.0.0.1".parse().unwrap()];
+    assert_eq!(
+        dialer.resolve_until("MuLtI.TeSt", 80, Some(deadline)).await.unwrap(),
+        expected,
+        "закреплённые адреса должны находиться без DNS и без учёта регистра"
+    );
+
+    let err = dialer.dial_until("MULTI.TEST", 80, deadline).await.expect_err("истёкший дедлайн");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    match bratsk_core::dialer::DialError::from_io(err) {
+        Ok(bratsk_core::dialer::DialError::Tcp { addr, source }) => {
+            assert_eq!(addr, "MULTI.TEST:80");
+            assert_eq!(source.kind(), io::ErrorKind::TimedOut, "{source}");
+        }
+        Ok(other) => panic!("закреплённый хост ошибочно классифицирован как DNS: {other}"),
+        Err(other) => panic!("ошибка закреплённого хоста потеряла DialError: {other}"),
+    }
+    assert!(binder.0.lock().unwrap().is_empty(), "при истёкшем дедлайне сокеты не создаются");
+}
+
+/// #92: для незакреплённого имени уже истёкший общий дедлайн сразу даёт
+/// DNS-таймаут, не ожидая системный резолвер.
+#[tokio::test(start_paused = true)]
+async fn expired_deadline_for_unpinned_host_is_dns_timeout_without_lookup() {
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = dialer_with_pins(&[], binder.clone());
+    dialer.connect_timeout = Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+
+    let err = dialer
+        .dial_until("bratsk-pr92-expired.invalid", 3128, deadline)
+        .await
+        .expect_err("истёкший дедлайн должен давать ошибку DNS");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    match bratsk_core::dialer::DialError::from_io(err) {
+        Ok(bratsk_core::dialer::DialError::Dns { host, source }) => {
+            assert_eq!(host, "bratsk-pr92-expired.invalid");
+            assert_eq!(source.kind(), io::ErrorKind::TimedOut, "{source}");
+            assert!(source.to_string().contains("таймаут разрешения имени"), "{source}");
+        }
+        Ok(other) => panic!("истёкший дедлайн имени должен быть DNS-таймаутом: {other}"),
+        Err(other) => panic!("ошибка DNS потеряла DialError: {other}"),
+    }
+    assert!(binder.0.lock().unwrap().is_empty(), "при истёкшем дедлайне сокеты не создаются");
+}
