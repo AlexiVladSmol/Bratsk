@@ -21,19 +21,19 @@ pub(crate) enum CaSelection {
 /// другим процессом (`ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`)
 /// к `PermissionDenied`, поэтому учитываем эти коды отдельно.
 fn ca_access_denied(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-        matches!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION))
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    error.kind() == io::ErrorKind::PermissionDenied || ca_locked_by_other_process(error)
+}
+
+#[cfg(windows)]
+fn ca_locked_by_other_process(error: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    matches!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION))
+}
+
+#[cfg(not(windows))]
+fn ca_locked_by_other_process(_error: &io::Error) -> bool {
+    false
 }
 
 /// Быстрая проверка CA-файла: существует, является обычным файлом и читается.
