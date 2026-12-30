@@ -256,6 +256,11 @@ enum Check {
     Done(Result<Duration, String>),
 }
 
+/// Короткая категория сбоя для списка профилей (полный текст — в редакторе).
+fn error_kind(err: &str) -> &str {
+    err.split_once(':').map_or(err, |(kind, _)| kind)
+}
+
 /// Запрос разового согласия на запуск с конкретным внешним адресом.
 /// Согласие не сохраняется и не переносится на другой профиль или адрес.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -686,10 +691,12 @@ impl BratskApp {
                 for (i, p) in self.settings.profiles.iter().enumerate() {
                     let active = self.settings.active_profile.as_deref() == Some(&p.name);
                     let (mark, mark_color) = match self.checks.get(&p.name) {
-                        Some(Check::Running(_)) => (" — проверка…", ui.visuals().weak_text_color()),
-                        Some(Check::Done(Ok(_))) => (" — OK", GREEN),
-                        Some(Check::Done(Err(_))) => (" — ошибка", RED),
-                        None => ("", GRAY),
+                        Some(Check::Running(_)) => {
+                            (" — проверка…".to_string(), ui.visuals().weak_text_color())
+                        }
+                        Some(Check::Done(Ok(d))) => (format!(" — {} мс", d.as_millis()), GREEN),
+                        Some(Check::Done(Err(e))) => (format!(" — ошибка: {}", error_kind(e)), RED),
+                        None => (String::new(), GRAY),
                     };
                     let fmt = |color| egui::TextFormat { color, ..Default::default() };
                     let mut text = egui::text::LayoutJob::default();
@@ -697,7 +704,7 @@ impl BratskApp {
                     if active {
                         text.append(" (активный)", 0.0, fmt(GREEN));
                     }
-                    text.append(mark, 0.0, fmt(mark_color));
+                    text.append(&mark, 0.0, fmt(mark_color));
                     text.append(
                         &format!("\n{} · {}:{}", p.kind_label(), p.host, p.port),
                         0.0,

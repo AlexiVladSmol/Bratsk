@@ -91,6 +91,37 @@ impl ProxyProfile {
             )
         })
     }
+
+    /// Скрывает логин, пароль и основанный на них заголовок авторизации в тексте.
+    pub fn redact_secrets(&self, text: &str) -> String {
+        use base64::Engine as _;
+
+        let mut secrets: Vec<String> = Vec::new();
+        let push = |value: &str, secrets: &mut Vec<String>| {
+            if !value.is_empty() {
+                secrets.push(value.to_string());
+            }
+        };
+        if let Some(user) = &self.username {
+            push(user, &mut secrets);
+        }
+        if let Some(password) = &self.password {
+            push(password, &mut secrets);
+        }
+        if let Some((user, password)) = self.credentials() {
+            let pair = format!("{user}:{password}");
+            push(&pair, &mut secrets);
+            let token = base64::engine::general_purpose::STANDARD.encode(pair.as_bytes());
+            push(&format!("Basic {token}"), &mut secrets);
+            push(&token, &mut secrets);
+        }
+        secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        let mut out = text.to_string();
+        for secret in secrets {
+            out = out.replace(&secret, "***");
+        }
+        out
+    }
 }
 
 impl fmt::Debug for ProxyProfile {
@@ -141,9 +172,48 @@ pub struct Config {
     pub profiles: Vec<ProxyProfile>,
 }
 
+/// Текст ошибки TOML без строки исходника: в конфигурации есть пароль.
+fn toml_error(source: &str, err: &toml::de::Error) -> String {
+    let message = mask_quoted(err.message());
+    let Some(span) = err.span() else {
+        return format!("TOML: {message}");
+    };
+    let mut offset = span.start.min(source.len());
+    while offset > 0 && !source.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let prefix = &source[..offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let column = source[line_start..offset].chars().count() + 1;
+    format!("TOML: {message} (строка {line}, столбец {column})")
+}
+
+/// Скрывает значения в кавычках из сообщения TOML-парсера.
+fn mask_quoted(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut quote: Option<char> = None;
+    for ch in message.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                out.push(ch);
+            }
+            Some(_) => {}
+            None if matches!(ch, '`' | '\'' | '"') => {
+                quote = Some(ch);
+                out.push(ch);
+                out.push_str("***");
+            }
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
 impl Config {
     pub fn from_toml(s: &str) -> Result<Self> {
-        let cfg: Config = toml::from_str(s).map_err(|e| Error::Config(e.to_string()))?;
+        let cfg: Config = toml::from_str(s).map_err(|e| Error::Config(toml_error(s, &e)))?;
         cfg.validate()?;
         Ok(cfg)
     }

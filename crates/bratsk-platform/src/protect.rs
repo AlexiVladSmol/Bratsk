@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bratsk_core::dialer::{DialFuture, Dialer};
+use bratsk_core::dialer::{DialError, DialFuture, Dialer};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpSocket, TcpStream};
 use tracing::debug;
@@ -92,7 +92,19 @@ impl ProtectedDialer {
 impl Dialer for ProtectedDialer {
     fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
         Box::pin(async move {
-            let ips = self.resolve(host, port).await?;
+            let ips = match self.resolve(host, port).await {
+                Ok(ips) if !ips.is_empty() => ips,
+                Ok(_) => {
+                    return Err(DialError::Dns {
+                        host: host.to_string(),
+                        source: io::Error::new(io::ErrorKind::NotFound, format!("имя {host} не разрешилось")),
+                    }
+                    .into_io());
+                }
+                Err(source) => {
+                    return Err(DialError::Dns { host: host.to_string(), source }.into_io());
+                }
+            };
             let mut last = io::Error::new(io::ErrorKind::NotFound, format!("имя {host} не разрешилось"));
             for ip in ips {
                 match self.connect_addr(SocketAddr::new(ip, port)).await {
@@ -100,7 +112,7 @@ impl Dialer for ProtectedDialer {
                     Err(e) => last = e,
                 }
             }
-            Err(last)
+            Err(DialError::Tcp { addr: format!("{host}:{port}"), source: last }.into_io())
         })
     }
 }

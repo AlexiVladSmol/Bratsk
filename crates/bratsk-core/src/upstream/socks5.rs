@@ -67,7 +67,11 @@ pub(super) async fn handshake(
     // BND.ADDR / BND.PORT нам не нужны, но их надо дочитать.
     skip_addr(&mut s, head[3]).await?;
     if head[1] != 0 {
-        return Err(Error::ProxyDenied(format!("SOCKS5: {} ({target})", reply_text(head[1]))));
+        return Err(Error::ProxyDenied(format!(
+            "SOCKS5: {} (код {:#04x}, {target})",
+            reply_text(head[1]),
+            head[1]
+        )));
     }
     Ok(s)
 }

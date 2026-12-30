@@ -248,7 +248,8 @@ impl Engine {
                     .map_err(|e| e.to_string())?;
                 up.probe(&target).await.map_err(|e| e.to_string())
             }
-            .await;
+            .await
+            .map_err(|e| profile.redact_secrets(&e));
             match &res {
                 Ok(d) => info!("проверка «{}»: OK, {} мс", profile.name, d.as_millis()),
                 Err(e) => warn!("проверка «{}»: {e}", profile.name),

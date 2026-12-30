@@ -100,7 +100,7 @@ fn error_code(e: &Error) -> u8 {
     match e {
         Error::ProxyDenied(_) => 0x02,
         Error::ProxyUnreachable { .. } => 0x03,
-        Error::Timeout(_) => 0x04,
+        Error::Timeout(_) | Error::Dns { .. } => 0x04,
         _ => 0x01,
     }
 }
