@@ -311,7 +311,7 @@ jobs:
       - name: Test persistent Linux credentials
         run: |
           sudo apt-get update
-          sudo apt-get install -y dbus-daemon gnome-keyring libglib2.0-bin
+          sudo apt-get install -y dbus-daemon gnome-keyring libglib2.0-bin python3 python3-gi
           bash scripts/test-secret-service-linux.sh
       - name: Test GNOME proxy and crash recovery
         run: |

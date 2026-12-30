@@ -19,3 +19,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 chrono.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "clipboard", "glow", "x11", "wayland", "accesskit"] }
+rfd = "0.17"
