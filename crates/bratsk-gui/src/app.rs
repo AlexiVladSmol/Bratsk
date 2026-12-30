@@ -4653,6 +4653,7 @@ mod local_proxy_tests {
                 tls: false,
                 tls_server_name: None,
                 tls_ca_file: None,
+                tls_split: true,
             }],
             ..Settings::default()
         }
