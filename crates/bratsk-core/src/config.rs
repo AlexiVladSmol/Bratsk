@@ -37,6 +37,17 @@ pub struct ProxyProfile {
     /// Доп. корневой сертификат (PEM) для собственного УЦ организации.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_file: Option<PathBuf>,
+    /// Делить первый TLS ClientHello туннеля на две записи.
+    ///
+    /// По умолчанию включено: старые профили без этого поля сохраняют
+    /// прежнее поведение, в том числе для TLS до прокси-сервера.
+    #[serde(default = "default_tls_split")]
+    pub tls_split: bool,
+}
+
+/// Значение `tls_split` для профилей, где поле не указано.
+fn default_tls_split() -> bool {
+    true
 }
 
 impl ProxyProfile {
@@ -136,6 +147,7 @@ impl fmt::Debug for ProxyProfile {
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("tls_server_name", &self.tls_server_name)
             .field("tls_ca_file", &self.tls_ca_file)
+            .field("tls_split", &self.tls_split)
             .finish()
     }
 }

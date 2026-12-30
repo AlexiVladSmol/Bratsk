@@ -18,6 +18,7 @@ pub struct ProfileForm {
     pub tls: bool,
     pub tls_server_name: String,
     pub tls_ca_file: String,
+    pub tls_split: bool,
 }
 
 impl ProfileForm {
@@ -40,6 +41,7 @@ impl ProfileForm {
             tls: false,
             tls_server_name: String::new(),
             tls_ca_file: String::new(),
+            tls_split: true,
         }
     }
 
@@ -56,6 +58,7 @@ impl ProfileForm {
             tls: p.tls,
             tls_server_name: p.tls_server_name.clone().unwrap_or_default(),
             tls_ca_file: p.tls_ca_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            tls_split: p.tls_split,
         }
     }
 
@@ -94,6 +97,7 @@ impl ProfileForm {
             tls: self.tls,
             tls_server_name: opt(&self.tls_server_name).filter(|_| self.tls),
             tls_ca_file: opt(&self.tls_ca_file).filter(|_| self.tls).map(PathBuf::from),
+            tls_split: self.tls_split,
         };
         p.validate().map_err(|e| e.to_string())?;
         Ok(p)

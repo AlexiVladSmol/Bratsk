@@ -17,7 +17,7 @@ use super::{log_closed, CLIENT_HANDSHAKE_TIMEOUT};
 use crate::config::ProxyKind;
 use crate::error::{Error, Result};
 use crate::httputil::{is_hop_header, read_head, ReadHeadError};
-use crate::relay::{relay_tunnel_with_stats, relay_with_stats, write_all_up, Stats};
+use crate::relay::{relay_tunnel_with_stats_split, relay_with_stats, write_all_up, Stats};
 use crate::target::TargetAddr;
 use crate::upstream::Upstream;
 
@@ -89,7 +89,8 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
         c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         info!("{peer} → {target} [CONNECT] через «{}»", up.profile().name);
         let mut client = crate::stream::Prefixed::new(rest, c);
-        let (u, d) = relay_tunnel_with_stats(&mut client, &mut server, stats).await?;
+        let (u, d) =
+            relay_tunnel_with_stats_split(&mut client, &mut server, stats, up.profile().tls_split).await?;
         log_closed(peer, &target, u, d);
         return Ok(());
     }

@@ -924,6 +924,13 @@ impl BratskApp {
             ui.checkbox(&mut form.tls, "TLS до прокси-сервера (рекомендуется)");
             ui.end_row();
 
+            ui.label("Разделение TLS");
+            ui.checkbox(&mut form.tls_split, "Делить первый ClientHello на две записи").on_hover_text(
+                "Помогает при фильтрации TLS на пути к серверу. По умолчанию включено; \
+                     для старых профилей прежнее поведение сохраняется.",
+            );
+            ui.end_row();
+
             if form.tls {
                 ui.label("Имя в сертификате");
                 ui.add(

@@ -40,6 +40,34 @@ where
     Ok(count)
 }
 
+/// Passes client -> server data unchanged when splitting is disabled.
+/// No TLS record is buffered, inspected, or reframed.
+pub(crate) async fn forward_unmodified<R, W>(reader: &mut R, writer: &mut W) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut report = |_| {};
+    forward_unmodified_with_report(reader, writer, &mut report).await
+}
+
+/// Same as [`forward_unmodified`], but reports every written application byte.
+pub(crate) async fn forward_unmodified_with_report<R, W, F>(
+    reader: &mut R,
+    writer: &mut W,
+    report: &mut F,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+    F: FnMut(u64),
+{
+    let mut accounted = AccountingWriter { inner: writer, report, skip: 0 };
+    let count = tokio::io::copy(reader, &mut accounted).await?;
+    accounted.shutdown().await?;
+    Ok(count)
+}
+
 /// Sends the optional TLS prefix. Its buffer lives only inside this function
 /// and is released before the long-lived copy starts.
 async fn forward_prefix<R, W, F>(

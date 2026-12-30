@@ -15,6 +15,7 @@ host = "10.0.0.5"
 port = 3128
 username = "ivanov"
 password = "change-me"   # на этапе 3 переедет в диспетчер учётных данных Windows
+# tls_split = true       # делить первый TLS ClientHello туннеля на две записи (по умолчанию true)
 
 [[profiles]]
 name = "squid-tls"
