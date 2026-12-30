@@ -4,6 +4,7 @@
 
 mod app;
 mod form;
+mod local_proxy;
 mod util;
 
 use std::io;

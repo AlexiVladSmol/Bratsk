@@ -23,6 +23,7 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn, Level};
 
 use crate::form::ProfileForm;
+use crate::local_proxy::{self, Shell};
 use crate::util;
 
 const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
@@ -1068,6 +1069,84 @@ impl BratskApp {
         }
     }
 
+    // ---------- локальный прокси ----------
+
+    fn local_proxy_section(&mut self, ui: &mut egui::Ui) {
+        let (listen, running) = match self.engine.status() {
+            Status::Running { listen, .. } => (listen, true),
+            _ => (self.settings.listen, false),
+        };
+        let client = local_proxy::client_addr(listen);
+        let address = client.to_string();
+
+        ui.horizontal(|ui| {
+            ui.heading("Локальный прокси");
+            ui.weak(if running {
+                "фактический адрес"
+            } else {
+                "адрес из настроек"
+            });
+        });
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Прослушивание:");
+            ui.add(egui::Label::new(RichText::new(listen.to_string()).monospace()));
+            if listen != client {
+                ui.separator();
+                ui.label("Адрес для приложений:");
+                ui.add(egui::Label::new(RichText::new(&address).monospace()));
+            }
+            if ui.button("Копировать адрес").clicked() {
+                ui.ctx().copy_text(address.clone());
+                self.notify(format!("Адрес локального прокси скопирован: {address}"), false);
+            }
+        });
+        if listen.ip().is_unspecified() {
+            ui.weak(format!(
+                "Прослушивание на всех интерфейсах заменено для приложений на этом компьютере \
+                 на loopback с тем же портом: {client}."
+            ));
+        }
+        if client.port() == 0 {
+            ui.weak(
+                "Порт 0 выбирается операционной системой при запуске — запустите прокси, \
+                 чтобы увидеть фактический порт.",
+            );
+        }
+        ui.weak(
+            "Локальный прокси принимает подключения без пароля: учётные данные прокси-сервера \
+             в примерах не нужны.",
+        );
+
+        ui.add_space(4.0);
+        for shell in Shell::ALL {
+            let text = local_proxy::env_lines(listen, shell);
+            ui.horizontal(|ui| {
+                ui.strong(format!("Переменные окружения · {}", shell.label()));
+                if ui.button(format!("Копировать {}", shell.label())).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                    self.notify(format!("Пример для {} скопирован", shell.label()), false);
+                }
+            });
+            for line in text.lines() {
+                ui.add(egui::Label::new(RichText::new(line).monospace()));
+            }
+            ui.add_space(2.0);
+        }
+
+        let commands = local_proxy::terminal_commands(listen);
+        ui.horizontal(|ui| {
+            ui.strong("Команды терминала");
+            if ui.button("Копировать команды терминала").clicked() {
+                ui.ctx().copy_text(commands.clone());
+                self.notify("Команды терминала скопированы", false);
+            }
+        });
+        for line in commands.lines() {
+            ui.add(egui::Label::new(RichText::new(line).monospace()));
+        }
+    }
+
     // ---------- приложения и дополнительные настройки ----------
 
     fn apps_section(&mut self, ui: &mut egui::Ui) {
@@ -1303,6 +1382,9 @@ impl eframe::App for BratskApp {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(6.0);
                 self.editor(ui);
+                ui.add_space(10.0);
+                ui.separator();
+                self.local_proxy_section(ui);
                 ui.add_space(10.0);
                 ui.separator();
                 self.apps_section(ui);
@@ -4537,5 +4619,624 @@ mod tls_split_ui_tests {
             assert_eq!(profile.tls_split, split);
             assert_eq!(profile.effective_tls_split(), expected_effective);
         }
+    }
+}
+
+#[cfg(test)]
+mod local_proxy_tests {
+    //! #68: адрес и примеры для локального прокси с учётом фактического
+    //! прослушивания: wildcard, IPv4, IPv6, нестандартный порт, оболочки и
+    //! отсутствие учётных данных. Только синтетический профиль и подменные Ops.
+
+    use super::test_support::{make_engine, runtime, wait_for, FakeOps, TempDir};
+    use super::*;
+    use crate::local_proxy::{self, Shell};
+    use bratsk_core::ProxyProfile;
+    use bratsk_platform::SystemProxyState;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    const USERNAME: &str = "synthetic-68-user";
+    const PASSWORD: &str = "synthetic-68-p@ss:word";
+
+    fn settings_with(listen: &str) -> Settings {
+        Settings {
+            listen: listen.parse().unwrap(),
+            mode: Mode::LocalOnly,
+            active_profile: Some("профиль-68".into()),
+            profiles: vec![ProxyProfile {
+                name: "профиль-68".into(),
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: 3128,
+                username: Some(USERNAME.into()),
+                password: Some(PASSWORD.into()),
+                tls: false,
+                tls_server_name: None,
+                tls_ca_file: None,
+            }],
+            ..Settings::default()
+        }
+    }
+
+    fn build_app(rt: &tokio::runtime::Runtime, dir: &TempDir, settings: Settings) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(SystemProxyState::default()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n));
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(bratsk_app::secrets::MemoryStore::default()),
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn render(app: &mut BratskApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 3000.0))),
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_text(out: &egui::FullOutput) -> String {
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn copy_labels(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let label = &text.galley.job.text;
+                    let is_copy = label.starts_with("Копировать") || label.starts_with("Скопировать");
+                    if is_copy && !out.iter().any(|v| v == label) {
+                        out.push(label.clone());
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut labels);
+        }
+        labels
+    }
+
+    fn click_at(app: &mut BratskApp, ctx: &egui::Context, pos: egui::Pos2) -> Vec<egui::OutputCommand> {
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut commands = Vec::new();
+        for event in [egui::Event::PointerMoved(pos), pointer(true), pointer(false)] {
+            let out = render(app, ctx, vec![event]);
+            commands.extend(out.platform_output.commands);
+        }
+        commands
+    }
+
+    /// Рисует главное окно и нажимает все найденные кнопки копирования.
+    /// Возвращает текст последнего кадра и пары «подпись кнопки → скопированный текст».
+    fn show_and_copy_all(app: &mut BratskApp, ctx: &egui::Context) -> (String, Vec<(String, String)>) {
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let first = render(app, ctx, Vec::new());
+        let text = rendered_text(&first);
+        let mut labels = copy_labels(&first.shapes);
+        assert!(!labels.is_empty(), "в окне нет кнопок копирования: {text}");
+
+        let mut copied = Vec::new();
+        while !labels.is_empty() {
+            let label = labels.remove(0);
+            let out = render(app, ctx, Vec::new());
+            let rect = find_text_rect(&out.shapes, &label)
+                .unwrap_or_else(|| panic!("кнопка «{label}» пропала из окна"));
+            let texts: Vec<String> = click_at(app, ctx, rect.center())
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                texts.len(),
+                1,
+                "кнопка «{label}» должна один раз положить текст в буфер обмена: {texts:?}"
+            );
+            copied.push((label, texts.into_iter().next().unwrap()));
+        }
+        (text, copied)
+    }
+
+    fn assert_no_credentials(text: &str, place: &str) {
+        assert!(!text.contains(USERNAME), "в {place} попал логин: {text}");
+        assert!(!text.contains(PASSWORD), "в {place} попал пароль: {text}");
+        assert!(!text.contains('@'), "в {place} найдены учётные данные/email: {text}");
+    }
+
+    #[test]
+    fn wildcard_ipv4_ipv6_and_ports_map_to_loopback_and_format_urls() {
+        let cases = [
+            ("0.0.0.0:1", "127.0.0.1:1"),
+            ("0.0.0.0:18080", "127.0.0.1:18080"),
+            ("0.0.0.0:65535", "127.0.0.1:65535"),
+            ("[::]:1", "[::1]:1"),
+            ("[::]:18080", "[::1]:18080"),
+            ("[::]:65535", "[::1]:65535"),
+            ("127.0.0.1:1", "127.0.0.1:1"),
+            ("127.0.0.1:18080", "127.0.0.1:18080"),
+            ("127.0.0.1:3129", "127.0.0.1:3129"),
+            ("[::1]:1", "[::1]:1"),
+            ("[::1]:18080", "[::1]:18080"),
+            ("[::1]:3129", "[::1]:3129"),
+            ("127.0.0.2:8080", "127.0.0.2:8080"),
+            ("192.0.2.1:8080", "192.0.2.1:8080"),
+        ];
+        for (listen, expected) in cases {
+            let listen: SocketAddr = listen.parse().unwrap();
+            let client = local_proxy::client_addr(listen);
+            assert_eq!(client.to_string(), expected, "адрес для приложений ({listen})");
+
+            let http = local_proxy::http_url(listen);
+            assert_eq!(http, format!("http://{expected}"), "HTTP URL для {listen}");
+            let socks = local_proxy::socks_url(listen);
+            assert!(
+                socks == format!("socks5h://{expected}") || socks == format!("socks5://{expected}"),
+                "SOCKS URL для {listen}: {socks}"
+            );
+            if expected.starts_with('[') {
+                assert!(http.starts_with("http://["), "IPv6 URL должен быть в скобках: {http}");
+                assert!(http.contains("]:"), "IPv6 URL без порта после скобок: {http}");
+                assert!(!http.contains("http://::"), "IPv6 URL без скобок: {http}");
+                assert!(!http.contains("[["), "двойные скобки IPv6: {http}");
+                assert!(!socks.contains("//::"), "SOCKS IPv6 URL без скобок: {socks}");
+            }
+        }
+    }
+
+    #[test]
+    fn env_examples_cover_all_variables_and_shells_with_effective_address() {
+        let listens = ["0.0.0.0:18081", "[::]:18081", "127.0.0.1:3129", "[::1]:3129"];
+        let mut categories = std::collections::BTreeSet::new();
+        for listen in listens {
+            let listen: SocketAddr = listen.parse().unwrap();
+            let expected = local_proxy::client_addr(listen).to_string();
+            let http = format!("http://{expected}");
+            for shell in Shell::ALL {
+                let label = shell.label().to_lowercase();
+                let category = if label.contains("powershell") || label.contains("pwsh") {
+                    "powershell"
+                } else if label.contains("cmd") {
+                    "cmd"
+                } else if label.contains("fish") {
+                    "fish"
+                } else {
+                    "posix"
+                };
+                categories.insert(category);
+
+                let text = local_proxy::env_lines(listen, shell);
+                let lines: Vec<&str> = text.lines().collect();
+                assert_eq!(lines.len(), 3, "{shell:?} {listen}: {text}");
+                for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                    let line = lines
+                        .iter()
+                        .find(|line| line.contains(var))
+                        .unwrap_or_else(|| panic!("{shell:?} {listen}: нет {var} в {text}"));
+                    assert!(
+                        line.contains(&expected),
+                        "{shell:?} {listen}: {var} без адреса {expected}: {line}"
+                    );
+                }
+                let line_with = |var: &str| lines.iter().find(|line| line.contains(var)).copied().unwrap();
+                assert!(line_with("HTTP_PROXY").contains(&http), "{shell:?} {listen}: {text}");
+                assert!(line_with("HTTPS_PROXY").contains(&http), "{shell:?} {listen}: {text}");
+                let all = line_with("ALL_PROXY");
+                assert!(
+                    all.contains(&format!("socks5h://{expected}"))
+                        || all.contains(&format!("socks5://{expected}"))
+                        || all.contains(&http),
+                    "{shell:?} {listen}: ALL_PROXY без URL: {all}"
+                );
+                match category {
+                    "posix" => {
+                        for line in &lines {
+                            assert!(line.starts_with("export "), "{shell:?}: {line}");
+                        }
+                    }
+                    "powershell" => {
+                        for line in &lines {
+                            assert!(line.contains("$env:"), "{shell:?}: {line}");
+                        }
+                    }
+                    "cmd" => {
+                        for line in &lines {
+                            assert!(line.starts_with("set ") && !line.contains("$env:"), "{shell:?}: {line}");
+                        }
+                    }
+                    "fish" => {
+                        for line in &lines {
+                            assert!(line.starts_with("set -gx "), "{shell:?}: {line}");
+                        }
+                    }
+                    other => panic!("неизвестная оболочка {other}: {shell:?}"),
+                }
+                assert!(!text.contains("0.0.0.0"), "{shell:?} {listen}: wildcard в примерах: {text}");
+                assert!(!text.contains("[::]:"), "{shell:?} {listen}: IPv6 wildcard в примерах: {text}");
+                assert!(!text.contains('@'), "{shell:?} {listen}: лишние учётные данные: {text}");
+                if expected.starts_with('[') {
+                    assert!(!text.contains("http://::"), "{shell:?} {listen}: IPv6 без скобок: {text}");
+                    assert!(!text.contains("[["), "{shell:?} {listen}: двойные скобки: {text}");
+                }
+            }
+        }
+        for expected in ["posix", "powershell", "cmd", "fish"] {
+            assert!(categories.contains(expected), "нет оболочки {expected}: {categories:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_commands_use_effective_address_and_no_credentials() {
+        for listen in ["0.0.0.0:18081", "[::]:18081", "127.0.0.1:18081", "[::1]:3129"] {
+            let listen: SocketAddr = listen.parse().unwrap();
+            let expected = local_proxy::client_addr(listen).to_string();
+            let text = local_proxy::terminal_commands(listen);
+            assert!(text.contains("curl"), "{listen}: нет curl в {text}");
+            assert!(text.contains("git"), "{listen}: нет git в {text}");
+            assert!(
+                text.contains(&format!("http://{expected}")),
+                "{listen}: нет HTTP-адреса {expected} в {text}"
+            );
+            assert!(
+                text.contains(&format!("socks5h://{expected}"))
+                    || text.contains(&format!("socks5://{expected}")),
+                "{listen}: нет SOCKS-адреса {expected} в {text}"
+            );
+            assert!(
+                text.lines().filter(|line| line.contains("curl")).count() >= 2,
+                "{listen}: ожидались примеры curl для HTTP и SOCKS5: {text}"
+            );
+            assert!(!text.contains("0.0.0.0"), "{listen}: wildcard в командах: {text}");
+            assert!(!text.contains("[::]:"), "{listen}: IPv6 wildcard в командах: {text}");
+            assert!(!text.contains('@'), "{listen}: учётные данные в командах: {text}");
+            if expected.starts_with('[') {
+                assert!(!text.contains("http://::"), "{listen}: IPv6 без скобок: {text}");
+                assert!(!text.contains("[["), "{listen}: двойные скобки: {text}");
+            }
+        }
+    }
+
+    /// Проверяет, что каждое вхождение `url` окружено двойными кавычками,
+    /// и возвращает число вхождений.
+    fn assert_double_quoted_urls(text: &str, url: &str, context: &str) -> usize {
+        let mut rest = text;
+        let mut count = 0;
+        while let Some(pos) = rest.find(url) {
+            let before = rest[..pos].chars().next_back();
+            let after = rest[pos + url.len()..].chars().next();
+            assert_eq!(before, Some('"'), "{context}: URL {url} должен открываться двойной кавычкой: {text}");
+            assert_eq!(after, Some('"'), "{context}: URL {url} должен закрываться двойной кавычкой: {text}");
+            count += 1;
+            rest = &rest[pos + url.len()..];
+        }
+        count
+    }
+
+    /// Разбивает команду на аргументы, снимая парные двойные кавычки так,
+    /// как это делают sh/bash/zsh/fish/PowerShell и `curl`/`git` в cmd.exe.
+    fn split_command_arguments(line: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut token_started = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    token_started = true;
+                }
+                ' ' | '\t' if !in_quotes => {
+                    if token_started {
+                        args.push(std::mem::take(&mut current));
+                        token_started = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    token_started = true;
+                }
+            }
+        }
+        assert!(!in_quotes, "незакрытая двойная кавычка в команде: {line}");
+        if token_started {
+            args.push(current);
+        }
+        args
+    }
+
+    fn assert_command_arguments(line: &str, expected: &[&str], context: &str) {
+        let args = split_command_arguments(line);
+        let actual: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(actual, expected, "{context}: {line}");
+    }
+
+    #[test]
+    fn terminal_commands_quote_urls_for_all_displayed_shells_and_globbing() {
+        let cases = ["0.0.0.0:18081", "[::]:18081", "127.0.0.1:3129", "[::1]:3129", "[2001:db8::1]:8080"];
+        for listen in cases {
+            let listen: SocketAddr = listen.parse().unwrap();
+            let http = local_proxy::http_url(listen);
+            let socks = local_proxy::socks_url(listen);
+            let text = local_proxy::terminal_commands(listen);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 3, "{listen}: ожидались три команды: {text}");
+
+            let context = format!("команды терминала {listen}");
+            let http_count = assert_double_quoted_urls(&text, &http, &context);
+            assert_eq!(http_count, 3, "{listen}: HTTP-URL должен быть в обеих командах curl и в git: {text}");
+            let socks_count = assert_double_quoted_urls(&text, &socks, &context);
+            assert_eq!(socks_count, 1, "{listen}: SOCKS-URL должен быть в команде curl: {text}");
+
+            let http_proxy = format!("http.proxy={http}");
+            let https_proxy = format!("https.proxy={http}");
+            assert_command_arguments(
+                lines[0],
+                &["curl", "--proxy", http.as_str(), "https://example.com"],
+                &context,
+            );
+            assert_command_arguments(
+                lines[1],
+                &["curl", "--proxy", socks.as_str(), "https://example.com"],
+                &context,
+            );
+            assert_command_arguments(
+                lines[2],
+                &[
+                    "git",
+                    "-c",
+                    http_proxy.as_str(),
+                    "-c",
+                    https_proxy.as_str(),
+                    "clone",
+                    "https://example.com/repo.git",
+                ],
+                &context,
+            );
+
+            let mut in_quotes = false;
+            for ch in text.chars() {
+                match ch {
+                    '"' => in_quotes = !in_quotes,
+                    '[' | ']' => assert!(
+                        in_quotes,
+                        "{listen}: квадратная скобка IPv6 вне двойных кавычек (globbing): {text}"
+                    ),
+                    _ => {}
+                }
+            }
+            assert!(!in_quotes, "{listen}: незакрытая двойная кавычка: {text}");
+            assert_no_credentials(&text, &context);
+        }
+    }
+
+    #[test]
+    fn window_shows_and_copies_wildcard_as_loopback_without_credentials() {
+        let rt = runtime();
+        let dir = TempDir::new("local-proxy-ui-wildcard");
+        let mut app = build_app(&rt, &dir, settings_with("0.0.0.0:18081"));
+        let ctx = egui::Context::default();
+        let (text, copied) = show_and_copy_all(&mut app, &ctx);
+
+        assert!(text.contains("Локальный прокси"), "нет раздела локального прокси: {text}");
+        assert!(text.contains("127.0.0.1:18081"), "в окне нет loopback-адреса: {text}");
+        for needle in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "curl", "git"] {
+            assert!(text.contains(needle), "в окне нет «{needle}»: {text}");
+        }
+        let lower = text.to_lowercase();
+        for shell in ["bash", "powershell", "cmd", "fish"] {
+            assert!(lower.contains(shell), "в окне нет поддержки оболочки {shell}: {text}");
+        }
+
+        let ordered = copied.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(copied.iter().any(|(_, value)| value == "127.0.0.1:18081"), "{copied:?}");
+        let http_line = ordered
+            .lines()
+            .find(|line| line.contains("HTTP_PROXY") && line.starts_with("export "))
+            .unwrap_or_else(|| panic!("нет POSIX-примера HTTP_PROXY: {copied:?}"));
+        assert!(http_line.contains("http://127.0.0.1:18081"), "{http_line}");
+        assert!(
+            ordered.lines().any(|line| {
+                line.contains("HTTPS_PROXY")
+                    && line.contains("http://127.0.0.1:18081")
+                    && line.starts_with("set ")
+                    && !line.contains("$env:")
+            }),
+            "нет cmd-примера HTTPS_PROXY: {copied:?}"
+        );
+        assert!(
+            ordered.lines().any(|line| {
+                line.contains("ALL_PROXY")
+                    && line.contains("127.0.0.1:18081")
+                    && line.contains("$env:")
+                    && line.starts_with("$env:")
+            }),
+            "нет PowerShell-примера ALL_PROXY: {copied:?}"
+        );
+        assert!(
+            ordered.lines().any(|line| {
+                line.contains("HTTP_PROXY")
+                    && line.contains("127.0.0.1:18081")
+                    && line.starts_with("set -gx ")
+            }),
+            "нет fish-примера HTTP_PROXY: {copied:?}"
+        );
+        let commands = copied
+            .iter()
+            .find(|(_, value)| value.contains("curl") && value.contains("git"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| panic!("нет кнопки команд терминала: {copied:?}"));
+        assert!(commands.contains("http://127.0.0.1:18081"), "{commands}");
+        assert!(commands.contains("socks5h://127.0.0.1:18081"), "{commands}");
+
+        for (label, value) in &copied {
+            assert_no_credentials(value, &format!("кнопка «{label}»"));
+            assert!(!value.contains("0.0.0.0"), "кнопка «{label}» скопировала wildcard: {value}");
+            assert!(!value.contains("[::]:"), "кнопка «{label}» скопировала IPv6 wildcard: {value}");
+        }
+    }
+
+    #[test]
+    fn window_formats_ipv4_ipv6_and_nonstandard_port_in_address_and_copies() {
+        let rt = runtime();
+        let cases = [
+            ("[::]:18082", "[::1]:18082"),
+            ("[::1]:3129", "[::1]:3129"),
+            ("127.0.0.1:3129", "127.0.0.1:3129"),
+        ];
+        for (listen, expected) in cases {
+            let dir = TempDir::new("local-proxy-ui-case");
+            let mut app = build_app(&rt, &dir, settings_with(listen));
+            let ctx = egui::Context::default();
+            let (text, copied) = show_and_copy_all(&mut app, &ctx);
+
+            assert!(text.contains(expected), "{listen}: в окне нет {expected}: {text}");
+            assert!(
+                copied.iter().any(|(_, value)| value == expected),
+                "{listen}: кнопка адреса должна копировать {expected}: {copied:?}"
+            );
+            let joined = copied.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join("\n");
+            let http = format!("http://{expected}");
+            assert!(joined.contains(&http), "{listen}: нет {http} в копиях: {joined}");
+            assert!(!joined.contains("0.0.0.0"), "{listen}: wildcard в копиях: {joined}");
+            assert!(!joined.contains("[::]:"), "{listen}: IPv6 wildcard в копиях: {joined}");
+            if expected.starts_with('[') {
+                assert!(!joined.contains("http://::"), "{listen}: IPv6 без скобок: {joined}");
+                assert!(!joined.contains("[["), "{listen}: двойные скобки: {joined}");
+            }
+            for (label, value) in &copied {
+                assert_no_credentials(value, &format!("{listen}, кнопка «{label}»"));
+            }
+        }
+    }
+
+    #[test]
+    fn displayed_examples_do_not_contain_profile_credentials() {
+        let rt = runtime();
+        let dir = TempDir::new("local-proxy-ui-creds");
+        let mut app = build_app(&rt, &dir, settings_with("0.0.0.0:18081"));
+        let ctx = egui::Context::default();
+        let first = render(&mut app, &ctx, Vec::new());
+        let text = rendered_text(&first);
+        let hints: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.contains("HTTP_PROXY")
+                    || line.contains("HTTPS_PROXY")
+                    || line.contains("ALL_PROXY")
+                    || line.contains("curl")
+                    || line.contains("git")
+                    || line.contains("127.0.0.1:18081")
+            })
+            .collect();
+        assert!(hints.iter().any(|line| line.contains("HTTP_PROXY")), "{text}");
+        assert!(hints.iter().any(|line| line.contains("curl")), "{text}");
+        for line in hints {
+            assert_no_credentials(line, "показанный пример");
+        }
+    }
+
+    #[test]
+    fn window_uses_actual_running_listen_port_instead_of_configured_zero() {
+        let rt = runtime();
+        let dir = TempDir::new("local-proxy-ui-running");
+        let mut app = build_app(&rt, &dir, settings_with("127.0.0.1:0"));
+        app.request_start();
+        let status = wait_for(&app.engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let actual = match status {
+            Status::Running { listen, .. } => listen,
+            other => panic!("ожидали Running, получили {other:?}"),
+        };
+        assert_ne!(actual.port(), 0, "движок должен сообщить фактический порт: {actual}");
+        assert_eq!(actual.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let expected = actual.to_string();
+        let ctx = egui::Context::default();
+        let (text, copied) = show_and_copy_all(&mut app, &ctx);
+        assert!(text.contains(&expected), "окно должно показывать фактический адрес {expected}: {text}");
+        assert!(
+            copied.iter().any(|(_, value)| value == &expected),
+            "кнопка адреса должна копировать фактический адрес {expected}: {copied:?}"
+        );
+        let joined = copied.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains(&format!("http://{expected}")), "{joined}");
+        assert!(!joined.contains("127.0.0.1:0"), "настроечный порт 0 не должен попадать в примеры: {joined}");
+        assert_eq!(app.settings.listen, "127.0.0.1:0".parse().unwrap());
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        wait_for(&app.engine, |s| !s.is_active(), Duration::from_secs(5));
     }
 }
