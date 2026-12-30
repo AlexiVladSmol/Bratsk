@@ -76,6 +76,18 @@ async fn no_route_outside_tunnel_is_an_error() {
     assert!(binder.0.lock().unwrap().is_empty(), "без маршрута сокет не создаётся");
 }
 
+/// `pin_host` принимает IP-литералы (IPv4 и IPv6) локально, без DNS, и
+/// возвращает ровно переданный адрес.
+#[tokio::test]
+async fn pin_host_accepts_ip_literals_without_dns() {
+    let (d, binder, _) = dialer();
+    for host in ["192.0.2.77", "2001:db8::77"] {
+        let expected: IpAddr = host.parse().unwrap();
+        assert_eq!(d.pin_host(host, 3128).await.unwrap(), vec![expected], "литерал {host} без DNS");
+    }
+    assert!(binder.0.lock().unwrap().is_empty(), "pin_host не создаёт сокетов");
+}
+
 #[tokio::test]
 async fn pinned_host_is_used_without_dns() {
     let addr = echo().await;
