@@ -165,6 +165,7 @@ mod tests {
         assert_ne!(LIGHT.error, DARK.error);
         assert_ne!(LIGHT.muted, DARK.muted);
         assert_ne!(LIGHT.warning_bg, DARK.warning_bg);
+        assert_ne!(LIGHT.selected_bg, DARK.selected_bg);
     }
 
     #[test]
@@ -177,6 +178,7 @@ mod tests {
                 ("widgets.noninteractive.bg_fill", visuals.widgets.noninteractive.bg_fill),
                 ("widgets.inactive.weak_bg_fill", visuals.widgets.inactive.weak_bg_fill),
                 ("widgets.open.weak_bg_fill", visuals.widgets.open.weak_bg_fill),
+                ("selected_bg", palette.selected_bg),
             ];
             for (surface_name, surface) in surfaces {
                 for (state, foreground) in [
@@ -207,6 +209,14 @@ mod tests {
             assert_ne!(
                 palette.warning_bg, visuals.panel_fill,
                 "{theme}: подложка бейджа должна отличаться от фона панели"
+            );
+            assert_ne!(
+                palette.selected_bg, visuals.panel_fill,
+                "{theme}: фон выбранной строки должен отличаться от фона панели"
+            );
+            assert_ne!(
+                palette.selected_bg, visuals.selection.bg_fill,
+                "{theme}: фон выбранной строки должен быть подобран палитрой, а не взят из selection"
             );
         }
     }
