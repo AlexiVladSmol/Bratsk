@@ -23,6 +23,7 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn, Level};
 
 use crate::form::ProfileForm;
+use crate::local_proxy::{self, Shell};
 use crate::util;
 
 const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
@@ -1041,6 +1042,84 @@ impl BratskApp {
         }
     }
 
+    // ---------- локальный прокси ----------
+
+    fn local_proxy_section(&mut self, ui: &mut egui::Ui) {
+        let (listen, running) = match self.engine.status() {
+            Status::Running { listen, .. } => (listen, true),
+            _ => (self.settings.listen, false),
+        };
+        let client = local_proxy::client_addr(listen);
+        let address = client.to_string();
+
+        ui.horizontal(|ui| {
+            ui.heading("Локальный прокси");
+            ui.weak(if running {
+                "фактический адрес"
+            } else {
+                "адрес из настроек"
+            });
+        });
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Прослушивание:");
+            ui.add(egui::Label::new(RichText::new(listen.to_string()).monospace()));
+            if listen != client {
+                ui.separator();
+                ui.label("Адрес для приложений:");
+                ui.add(egui::Label::new(RichText::new(&address).monospace()));
+            }
+            if ui.button("Копировать адрес").clicked() {
+                ui.ctx().copy_text(address.clone());
+                self.notify(format!("Адрес локального прокси скопирован: {address}"), false);
+            }
+        });
+        if listen.ip().is_unspecified() {
+            ui.weak(format!(
+                "Прослушивание на всех интерфейсах заменено для приложений на этом компьютере \
+                 на loopback с тем же портом: {client}."
+            ));
+        }
+        if client.port() == 0 {
+            ui.weak(
+                "Порт 0 выбирается операционной системой при запуске — запустите прокси, \
+                 чтобы увидеть фактический порт.",
+            );
+        }
+        ui.weak(
+            "Локальный прокси принимает подключения без пароля: учётные данные прокси-сервера \
+             в примерах не нужны.",
+        );
+
+        ui.add_space(4.0);
+        for shell in Shell::ALL {
+            let text = local_proxy::env_lines(listen, shell);
+            ui.horizontal(|ui| {
+                ui.strong(format!("Переменные окружения · {}", shell.label()));
+                if ui.button(format!("Копировать {}", shell.label())).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                    self.notify(format!("Пример для {} скопирован", shell.label()), false);
+                }
+            });
+            for line in text.lines() {
+                ui.add(egui::Label::new(RichText::new(line).monospace()));
+            }
+            ui.add_space(2.0);
+        }
+
+        let commands = local_proxy::terminal_commands(listen);
+        ui.horizontal(|ui| {
+            ui.strong("Команды терминала");
+            if ui.button("Копировать команды терминала").clicked() {
+                ui.ctx().copy_text(commands.clone());
+                self.notify("Команды терминала скопированы", false);
+            }
+        });
+        for line in commands.lines() {
+            ui.add(egui::Label::new(RichText::new(line).monospace()));
+        }
+    }
+
     // ---------- приложения и дополнительные настройки ----------
 
     fn apps_section(&mut self, ui: &mut egui::Ui) {
@@ -1276,6 +1355,9 @@ impl eframe::App for BratskApp {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(6.0);
                 self.editor(ui);
+                ui.add_space(10.0);
+                ui.separator();
+                self.local_proxy_section(ui);
                 ui.add_space(10.0);
                 ui.separator();
                 self.apps_section(ui);
