@@ -77,9 +77,15 @@ impl ProtectedDialer {
         }
         let own_deadline = TokioInstant::now() + self.connect_timeout;
         let deadline = external.map_or(own_deadline, |deadline| deadline.min(own_deadline));
+        // `timeout_at` сначала опрашивает будущее, поэтому при уже истёкшем
+        // дедлайне системный резолвер успевает запуститься и на Windows может
+        // вернуть свою ошибку раньше таймера. Не начинаем разрешение имени.
+        if deadline <= TokioInstant::now() {
+            return Err(dns_timeout());
+        }
         let lookup = tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "таймаут разрешения имени"))??;
+            .map_err(|_| dns_timeout())??;
         Ok(dedup_ips(lookup.map(|a| a.ip()).collect()))
     }
 
@@ -103,11 +109,6 @@ impl ProtectedDialer {
         self.connect_addr_with_deadline(addr, deadline).await
     }
 
-    async fn connect_addr_with_timeout(&self, addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-        let deadline = TokioInstant::now() + timeout;
-        self.connect_addr_with_deadline(addr, deadline).await
-    }
-
     async fn connect_addr_with_deadline(
         &self,
         addr: SocketAddr,
@@ -123,9 +124,7 @@ impl ProtectedDialer {
             let std: std::net::TcpStream = sock.into();
             TcpSocket::from_std_stream(std).connect(addr).await
         };
-        tokio::time::timeout_at(deadline, connect)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения"))?
+        tokio::time::timeout_at(deadline, connect).await.map_err(|_| tcp_timeout())?
     }
 
     async fn dial_within(
@@ -151,11 +150,14 @@ impl ProtectedDialer {
         };
         let total = ips.len();
         let mut last = io::Error::new(io::ErrorKind::NotFound, format!("имя {host} не разрешилось"));
+        let mut timed_out = false;
         for (index, ip) in ips.into_iter().enumerate() {
             let remaining_ips = total - index;
-            let remaining = deadline.saturating_duration_since(TokioInstant::now());
+            let now = TokioInstant::now();
+            let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
-                last = io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения");
+                last = tcp_timeout();
+                timed_out = true;
                 break;
             }
             // Делим остаток общего бюджета между оставшимися адресами,
@@ -165,13 +167,39 @@ impl ProtectedDialer {
             // иначе timeout() завершится мгновенно, даже если соединение
             // уже готово.
             let attempt_timeout = (remaining / share_count).max(Duration::from_nanos(1));
-            match self.connect_addr_with_timeout(SocketAddr::new(ip, port), attempt_timeout).await {
+            let attempt_deadline = deadline.min(now + attempt_timeout);
+            match self.connect_addr_with_deadline(SocketAddr::new(ip, port), attempt_deadline).await {
                 Ok(s) => return Ok(s),
-                Err(e) => last = e,
+                Err(e) => {
+                    // Таймаут одной попытки не отменяет попытки к следующим
+                    // адресам, но более поздняя не-таймаут ошибка (например,
+                    // route lookup) не должна затирать признак таймаута.
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        last = e;
+                        timed_out = true;
+                    } else if !timed_out {
+                        last = e;
+                    }
+                    if TokioInstant::now() >= deadline {
+                        last = tcp_timeout();
+                        break;
+                    }
+                }
             }
+        }
+        if timed_out {
+            last = tcp_timeout();
         }
         Err(DialError::Tcp { addr: format!("{host}:{port}"), source: last }.into_io())
     }
+}
+
+fn dns_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "таймаут разрешения имени")
+}
+
+fn tcp_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения")
 }
 
 /// Удаляет повторяющиеся адреса, сохраняя порядок первого вхождения.

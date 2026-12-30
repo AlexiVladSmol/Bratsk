@@ -52,11 +52,19 @@ fn selector() -> Arc<InterfaceSelector> {
     selector
 }
 
-fn dialer_with_pins(pins: &[&str], binder: Arc<dyn SocketBinder>) -> ProtectedDialer {
-    let dialer = ProtectedDialer::new(selector(), binder);
+fn pinned_dialer(
+    selector: Arc<InterfaceSelector>,
+    pins: &[&str],
+    binder: Arc<dyn SocketBinder>,
+) -> ProtectedDialer {
+    let dialer = ProtectedDialer::new(selector, binder);
     let ips: Vec<IpAddr> = pins.iter().map(|ip| ip.parse().unwrap()).collect();
     dialer.pinned.lock().unwrap().insert("multi.test".into(), ips);
     dialer
+}
+
+fn dialer_with_pins(pins: &[&str], binder: Arc<dyn SocketBinder>) -> ProtectedDialer {
+    pinned_dialer(selector(), pins, binder)
 }
 
 /// `resolve()` должен удалять повторяющиеся адреса, сохраняя порядок их
@@ -371,4 +379,230 @@ async fn shared_budget_cancel_leaves_no_extra_sockets_or_timers() {
     tokio::time::advance(Duration::from_secs(30)).await;
     tokio::task::yield_now().await;
     assert_eq!(binder.0.lock().unwrap().len(), attempts, "после отмены не должно быть новых попыток");
+}
+
+/// #92: после таймаута первого IP ошибка route lookup на следующем адресе
+/// не должна затирать признак таймаута: итог обязан остаться TimedOut.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn timeout_is_not_overwritten_by_later_route_lookup_error() {
+    struct HangingRouteOnly;
+    impl RouteTable for HangingRouteOnly {
+        fn snapshot(&self) -> io::Result<Vec<RouteRow>> {
+            Ok(vec![RouteRow {
+                prefix: "127.0.0.2/32".parse().unwrap(),
+                if_index: 1,
+                next_hop: None,
+                metric: 50,
+            }])
+        }
+    }
+
+    let (_listener, _fill, port) =
+        bind_hanging("127.0.0.2", 0).expect("очередь accept для 127.0.0.2 должна заполниться");
+    let selector = Arc::new(InterfaceSelector::new(Arc::new(HangingRouteOnly)));
+    // Прогреваем кэш, чтобы route lookup не зависел от `spawn_blocking`.
+    assert_eq!(selector.route_for("127.0.0.2".parse().unwrap()).unwrap().if_index, 1);
+    assert!(selector.route_for("127.0.0.3".parse().unwrap()).is_err());
+
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = pinned_dialer(selector, &["127.0.0.2", "127.0.0.3"], binder.clone());
+    dialer.connect_timeout = Duration::from_millis(300);
+
+    let started = tokio::time::Instant::now();
+    let err = dialer.dial("multi.test", port).await.expect_err("ни один адрес не доступен");
+    let elapsed = started.elapsed();
+
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "ошибка route lookup не должна затирать таймаут: {err}");
+    match bratsk_core::dialer::DialError::from_io(err) {
+        Ok(bratsk_core::dialer::DialError::Tcp { addr, source }) => {
+            assert_eq!(addr, format!("multi.test:{port}"));
+            assert_eq!(source.kind(), io::ErrorKind::TimedOut, "источник DialError: {source}");
+        }
+        Ok(other) => panic!("ожидалась DialError::Tcp, получено: {other}"),
+        Err(other) => panic!("ошибка потеряла DialError: {other}"),
+    }
+    assert_eq!(
+        *binder.0.lock().unwrap(),
+        vec![(1, false)],
+        "для адреса без маршрута сокет не должен создаваться"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(150) && elapsed <= Duration::from_millis(300),
+        "первая попытка должна получить половину бюджета: {elapsed:?}"
+    );
+}
+
+/// #92: ошибка route lookup после таймаута не прерывает перебор: следующий
+/// доступный адрес всё ещё должен подключиться в остатке общего бюджета.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn route_lookup_error_after_timeout_still_allows_later_address() {
+    struct PartialRoutes;
+    impl RouteTable for PartialRoutes {
+        fn snapshot(&self) -> io::Result<Vec<RouteRow>> {
+            Ok(vec![
+                RouteRow { prefix: "127.0.0.1/32".parse().unwrap(), if_index: 1, next_hop: None, metric: 50 },
+                RouteRow { prefix: "127.0.0.2/32".parse().unwrap(), if_index: 1, next_hop: None, metric: 50 },
+            ])
+        }
+    }
+
+    let setup = setup_hanging();
+    let selector = Arc::new(InterfaceSelector::new(Arc::new(PartialRoutes)));
+    assert_eq!(selector.route_for("127.0.0.1".parse().unwrap()).unwrap().if_index, 1);
+    assert!(selector.route_for("127.0.0.3".parse().unwrap()).is_err());
+
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = pinned_dialer(selector, &["127.0.0.2", "127.0.0.3", "127.0.0.1"], binder.clone());
+    dialer.connect_timeout = Duration::from_millis(300);
+
+    let started = tokio::time::Instant::now();
+    let stream = dialer
+        .dial("multi.test", setup.port)
+        .await
+        .expect("адрес 127.0.0.1 должен подключиться после таймаута и route-ошибки");
+    let elapsed = started.elapsed();
+    assert_eq!(stream.peer_addr().unwrap().ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+    assert!(
+        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(300),
+        "подключение к последнему адресу должно уложиться в общий бюджет: {elapsed:?}"
+    );
+    assert_eq!(
+        *binder.0.lock().unwrap(),
+        vec![(1, false), (1, false)],
+        "route-ошибка не создаёт сокет, а последний адрес привязывается к физическому интерфейсу"
+    );
+    drop(setup);
+}
+
+/// #92: общий внешний дедлайн `dial_until` ограничивает весь перебор
+/// нескольких IP, а не только одну попытку или собственный `connect_timeout`.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn external_deadline_is_shared_by_all_addresses() {
+    let setup = setup_hanging();
+    let budget = Duration::from_millis(200);
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = dialer_with_pins(&["127.0.0.2", "127.0.0.3"], binder.clone());
+    dialer.connect_timeout = Duration::from_secs(10);
+
+    let started = tokio::time::Instant::now();
+    let err = dialer
+        .dial_until("multi.test", setup.port, started + budget)
+        .await
+        .expect_err("внешний дедлайн должен прервать перебор адресов");
+    let elapsed = started.elapsed();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    assert!(
+        elapsed >= budget && elapsed <= budget + Duration::from_millis(1),
+        "общий дедлайн {budget:?} должен ограничить все попытки: {elapsed:?}"
+    );
+    let calls = binder.0.lock().unwrap().clone();
+    assert_eq!(calls, vec![(1, false), (1, false)], "оба адреса должны успеть получить свою долю бюджета");
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        binder.0.lock().unwrap().len(),
+        2,
+        "после исчерпания общего дедлайна не должно быть новых попыток"
+    );
+    drop(setup);
+}
+
+/// #92: если общий дедлайн уже истёк, перебор не должен начинать ни одной
+/// попытки подключения и создания сокета.
+#[tokio::test(start_paused = true)]
+async fn expired_external_deadline_does_not_start_any_attempt() {
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = dialer_with_pins(&["127.0.0.2", "127.0.0.3"], binder.clone());
+    dialer.connect_timeout = Duration::from_secs(10);
+
+    let deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+    let err = dialer
+        .dial_until("multi.test", 80, deadline)
+        .await
+        .expect_err("истёкший дедлайн должен вернуть ошибку");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    assert!(binder.0.lock().unwrap().is_empty(), "при истёкшем дедлайне сокеты не создаются");
+}
+
+/// #92: без таймаута ошибки route lookup должны возвращаться как есть,
+/// а не превращаться в TimedOut.
+#[tokio::test(start_paused = true)]
+async fn route_lookup_errors_without_timeout_are_not_replaced_by_timeout() {
+    struct NoRoutes;
+    impl RouteTable for NoRoutes {
+        fn snapshot(&self) -> io::Result<Vec<RouteRow>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let selector = Arc::new(InterfaceSelector::new(Arc::new(NoRoutes)));
+    // Кэшируем пустую таблицу, чтобы не зависеть от `spawn_blocking`.
+    assert!(selector.route_for("127.0.0.2".parse::<IpAddr>().unwrap()).is_err());
+
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = pinned_dialer(selector, &["127.0.0.2", "127.0.0.3"], binder.clone());
+    dialer.connect_timeout = Duration::from_secs(1);
+
+    let err = dialer.dial("multi.test", 80).await.expect_err("маршрутов до адресов нет");
+    assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable, "{err}");
+    assert!(binder.0.lock().unwrap().is_empty(), "без маршрута сокет не создаётся");
+}
+
+/// #92: закреплённый хост не требует DNS, поэтому истёкший общий дедлайн
+/// должен давать TCP-таймаут без создания сокета; поиск регистронезависим,
+/// а повторы удаляются с сохранением порядка.
+#[tokio::test(start_paused = true)]
+async fn pinned_addresses_ignore_expired_deadline_and_are_case_insensitive() {
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = pinned_dialer(selector(), &["127.0.0.2", "127.0.0.2", "127.0.0.1"], binder.clone());
+    dialer.connect_timeout = Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+
+    let expected: Vec<IpAddr> = vec!["127.0.0.2".parse().unwrap(), "127.0.0.1".parse().unwrap()];
+    assert_eq!(
+        dialer.resolve_until("MuLtI.TeSt", 80, Some(deadline)).await.unwrap(),
+        expected,
+        "закреплённые адреса должны находиться без DNS и без учёта регистра"
+    );
+
+    let err = dialer.dial_until("MULTI.TEST", 80, deadline).await.expect_err("истёкший дедлайн");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    match bratsk_core::dialer::DialError::from_io(err) {
+        Ok(bratsk_core::dialer::DialError::Tcp { addr, source }) => {
+            assert_eq!(addr, "MULTI.TEST:80");
+            assert_eq!(source.kind(), io::ErrorKind::TimedOut, "{source}");
+        }
+        Ok(other) => panic!("закреплённый хост ошибочно классифицирован как DNS: {other}"),
+        Err(other) => panic!("ошибка закреплённого хоста потеряла DialError: {other}"),
+    }
+    assert!(binder.0.lock().unwrap().is_empty(), "при истёкшем дедлайне сокеты не создаются");
+}
+
+/// #92: для незакреплённого имени уже истёкший общий дедлайн сразу даёт
+/// DNS-таймаут, не ожидая системный резолвер.
+#[tokio::test(start_paused = true)]
+async fn expired_deadline_for_unpinned_host_is_dns_timeout_without_lookup() {
+    let binder = Arc::new(RecordingBinder::default());
+    let mut dialer = dialer_with_pins(&[], binder.clone());
+    dialer.connect_timeout = Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+
+    let err = dialer
+        .dial_until("bratsk-pr92-expired.invalid", 3128, deadline)
+        .await
+        .expect_err("истёкший дедлайн должен давать ошибку DNS");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    match bratsk_core::dialer::DialError::from_io(err) {
+        Ok(bratsk_core::dialer::DialError::Dns { host, source }) => {
+            assert_eq!(host, "bratsk-pr92-expired.invalid");
+            assert_eq!(source.kind(), io::ErrorKind::TimedOut, "{source}");
+            assert!(source.to_string().contains("таймаут разрешения имени"), "{source}");
+        }
+        Ok(other) => panic!("истёкший дедлайн имени должен быть DNS-таймаутом: {other}"),
+        Err(other) => panic!("ошибка DNS потеряла DialError: {other}"),
+    }
+    assert!(binder.0.lock().unwrap().is_empty(), "при истёкшем дедлайне сокеты не создаются");
 }
