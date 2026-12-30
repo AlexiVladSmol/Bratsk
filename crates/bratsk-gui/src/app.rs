@@ -925,6 +925,26 @@ impl BratskApp {
             ui.checkbox(&mut form.tls, "TLS до прокси-сервера (рекомендуется)");
             ui.end_row();
 
+            ui.label("Разделение TLS");
+            let forced_by_tls = form.tls;
+            let mut split_checked = forced_by_tls || form.tls_split;
+            ui.add_enabled(
+                !forced_by_tls,
+                egui::Checkbox::new(&mut split_checked, "Делить первый ClientHello на две записи"),
+            )
+            .on_hover_text(
+                "Помогает при фильтрации TLS на пути к серверу. По умолчанию включено; \
+                 для старых профилей прежнее поведение сохраняется.",
+            )
+            .on_disabled_hover_text(
+                "При TLS до прокси-сервера разделение вложенного ClientHello пока сохраняется \
+                 всегда, независимо от tls_split, до отдельного решения.",
+            );
+            if !forced_by_tls {
+                form.tls_split = split_checked;
+            }
+            ui.end_row();
+
             if form.tls {
                 ui.label("Имя в сертификате");
                 ui.add(
@@ -944,6 +964,13 @@ impl BratskApp {
             }
         });
 
+        if form.tls {
+            ui.colored_label(
+                YELLOW,
+                "При TLS до прокси-сервера разделение вложенного ClientHello пока сохраняется \
+                 всегда (tls_split не действует) — до отдельного решения.",
+            );
+        }
         if !form.username.trim().is_empty() && !form.tls {
             ui.colored_label(
                 YELLOW,
@@ -1628,6 +1655,7 @@ pub(crate) mod test_support {
                 tls: false,
                 tls_server_name: None,
                 tls_ca_file: None,
+                tls_split: true,
             }],
             ..Settings::default()
         }
@@ -2952,6 +2980,7 @@ mod external_access_tests {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }
     }
 
@@ -3470,6 +3499,7 @@ mod check_report_tests {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }
     }
 
@@ -3592,6 +3622,7 @@ mod p1_6_tests {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }
     }
 
@@ -4335,6 +4366,263 @@ mod p1_6_tests {
 }
 
 #[cfg(test)]
+mod tls_split_ui_tests {
+    //! #56: интерфейс и сохранение `tls_split` при `tls = true` и `tls = false`.
+    //! Окно не создаётся: egui рисуется в память, accesskit проверяет
+    //! доступность и состояние переключателя.
+
+    use super::test_support::{make_engine, prior_proxy, runtime, FakeOps, TempDir};
+    use super::*;
+    use bratsk_app::secrets::MemoryStore;
+    use bratsk_core::ProxyProfile;
+
+    const CHECKBOX_LABEL: &str = "Делить первый ClientHello на две записи";
+
+    fn profile(tls: bool, tls_split: bool) -> ProxyProfile {
+        ProxyProfile {
+            name: "protected".into(),
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".into(),
+            port: 3128,
+            username: None,
+            password: None,
+            tls,
+            tls_server_name: tls.then(|| "localhost".into()),
+            tls_ca_file: None,
+            tls_split,
+        }
+    }
+
+    fn single_profile_settings(tls: bool, tls_split: bool) -> Settings {
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::LocalOnly,
+            active_profile: Some("protected".into()),
+            profiles: vec![profile(tls, tls_split)],
+            ..Settings::default()
+        }
+    }
+
+    fn app_with_settings(rt: &tokio::runtime::Runtime, dir: &TempDir, settings: Settings) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = (!settings.profiles.is_empty()).then_some(0);
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(MemoryStore::default()),
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(64),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn render_editor(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::epaint::ClippedShape>, Option<egui::accesskit::TreeUpdate>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.editor(ui));
+        let update = output.platform_output.accesskit_update.clone();
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        (shapes, update)
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn checkbox_node(update: Option<&egui::accesskit::TreeUpdate>) -> &egui::accesskit::Node {
+        let update = update.expect("ожидалось обновление дерева accesskit");
+        update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| {
+                node.role() == egui::accesskit::Role::CheckBox && node.label() == Some(CHECKBOX_LABEL)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "чекбокс «{CHECKBOX_LABEL}» не найден: {:?}",
+                    update
+                        .nodes
+                        .iter()
+                        .filter(|(_, node)| node.role() == egui::accesskit::Role::CheckBox)
+                        .map(|(_, node)| node.label())
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn click_text(app: &mut BratskApp, ctx: &egui::Context, label: &str) {
+        let (shapes, _) = render_editor(app, ctx, Vec::new());
+        let center = find_text_center(&shapes, label)
+            .unwrap_or_else(|| panic!("текст «{label}» не найден в редакторе"));
+        let _ = render_editor(app, ctx, vec![egui::Event::PointerMoved(center)]);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_editor(app, ctx, vec![pointer(true)]);
+        let _ = render_editor(app, ctx, vec![pointer(false)]);
+    }
+
+    #[test]
+    fn protected_profile_ui_shows_forced_checked_disabled_split_and_preserves_false() {
+        let rt = runtime();
+        let dir = TempDir::new("tls-split-ui-protected");
+        let mut app = app_with_settings(&rt, &dir, single_profile_settings(true, false));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        // Первый кадр создаёт дерево, второй стабильно отдаёт узлы виджетов.
+        let _ = render_editor(&mut app, &ctx, Vec::new());
+        let (shapes, update) = render_editor(&mut app, &ctx, Vec::new());
+        let node = checkbox_node(update.as_ref());
+        assert!(node.is_disabled(), "при tls=true переключатель tls_split должен быть заблокирован");
+        assert_eq!(
+            node.toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "при tls=true переключатель должен выглядеть включённым даже при сохранённом false"
+        );
+        assert!(
+            !app.form.as_ref().unwrap().tls_split,
+            "отображение «включено» не должно перезаписывать сохранённое tls_split=false"
+        );
+        let text = rendered_text(&shapes);
+        assert!(
+            text.contains("tls_split не действует") && text.contains("сохраняется"),
+            "в интерфейсе нет предупреждения о принудительном разделении при tls=true: {text}"
+        );
+
+        // Клик по заблокированному переключателю ничего не меняет.
+        click_text(&mut app, &ctx, CHECKBOX_LABEL);
+        assert!(
+            !app.form.as_ref().unwrap().tls_split,
+            "клик по заблокированному переключателю не должен менять tls_split=false"
+        );
+        let (_, update) = render_editor(&mut app, &ctx, Vec::new());
+        let node = checkbox_node(update.as_ref());
+        assert!(node.is_disabled());
+        assert_eq!(node.toggled(), Some(egui::accesskit::Toggled::True));
+
+        // Без TLS переключатель снова активен и показывает сохранённое false.
+        app.form.as_mut().unwrap().tls = false;
+        let (shapes, update) = render_editor(&mut app, &ctx, Vec::new());
+        let node = checkbox_node(update.as_ref());
+        assert!(!node.is_disabled(), "без TLS переключатель должен быть доступен");
+        assert_eq!(
+            node.toggled(),
+            Some(egui::accesskit::Toggled::False),
+            "после снятия TLS должен показаться сохранённый tls_split=false"
+        );
+        assert!(!app.form.as_ref().unwrap().tls_split);
+        let text = rendered_text(&shapes);
+        assert!(
+            !text.contains("tls_split не действует"),
+            "предупреждение о tls=true не должно оставаться без TLS: {text}"
+        );
+
+        // Активный переключатель по клику включает разделение.
+        click_text(&mut app, &ctx, CHECKBOX_LABEL);
+        assert!(
+            app.form.as_ref().unwrap().tls_split,
+            "клик по активному переключателю должен включить tls_split"
+        );
+        let (_, update) = render_editor(&mut app, &ctx, Vec::new());
+        let node = checkbox_node(update.as_ref());
+        assert!(!node.is_disabled());
+        assert_eq!(node.toggled(), Some(egui::accesskit::Toggled::True));
+    }
+
+    #[test]
+    fn ui_commit_and_save_preserve_explicit_tls_split_values() {
+        let cases = [(true, false, true), (true, true, true), (false, false, false), (false, true, true)];
+        for (tls, split, expected_effective) in cases {
+            let rt = runtime();
+            let dir = TempDir::new("tls-split-ui-save");
+            let mut app = app_with_settings(&rt, &dir, single_profile_settings(tls, split));
+            let ctx = egui::Context::default();
+            let _ = render_editor(&mut app, &ctx, Vec::new());
+
+            app.commit_form();
+            assert!(app.form_error.is_none(), "ошибка формы: {:?}", app.form_error);
+            assert!(app.flush_settings(), "настройки не сохранились (tls={tls}, tls_split={split})");
+            let path = dir.path().join("settings.toml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("tls = {tls}")), "tls={tls} потерян: {text}");
+            assert!(text.contains(&format!("tls_split = {split}")), "tls_split={split} потерян: {text}");
+            let store = MemoryStore::default();
+            let reloaded = Settings::load(&path, &store).unwrap();
+            assert_eq!(reloaded.file_load_error, None);
+            let profile = &reloaded.profiles[0];
+            assert_eq!(profile.tls, tls);
+            assert_eq!(profile.tls_split, split);
+            assert_eq!(profile.effective_tls_split(), expected_effective);
+        }
+    }
+}
+
+#[cfg(test)]
 mod local_proxy_tests {
     //! #68: адрес и примеры для локального прокси с учётом фактического
     //! прослушивания: wildcard, IPv4, IPv6, нестандартный порт, оболочки и
@@ -4365,6 +4653,7 @@ mod local_proxy_tests {
                 tls: false,
                 tls_server_name: None,
                 tls_ca_file: None,
+                tls_split: true,
             }],
             ..Settings::default()
         }

@@ -286,13 +286,14 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    relay_tunnel_inner(client, server, None).await
+    relay_tunnel_inner(client, server, None, true).await
 }
 
 async fn relay_tunnel_inner<A, B>(
     client: &mut A,
     server: &mut B,
     stats: Option<&Stats>,
+    tls_split: bool,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -306,15 +307,23 @@ where
     let mut sw = ShutdownWriter::new(sw, Direction::Up, stats.map(|_| &up_app));
     tokio::try_join!(
         async {
-            match stats {
-                Some(stats) => {
+            match (stats, tls_split) {
+                (Some(stats), true) => {
                     let mut report = |n: u64| {
                         up_app.fetch_add(n, Ordering::Relaxed);
                         stats.add_up(n);
                     };
                     crate::tls_split::forward_with_report(&mut cr, &mut sw, &mut report).await
                 }
-                None => crate::tls_split::forward(&mut cr, &mut sw).await,
+                (Some(stats), false) => {
+                    let mut report = |n: u64| {
+                        up_app.fetch_add(n, Ordering::Relaxed);
+                        stats.add_up(n);
+                    };
+                    crate::tls_split::forward_unmodified_with_report(&mut cr, &mut sw, &mut report).await
+                }
+                (None, true) => crate::tls_split::forward(&mut cr, &mut sw).await,
+                (None, false) => crate::tls_split::forward_unmodified(&mut cr, &mut sw).await,
             }
         },
         async {
@@ -326,7 +335,9 @@ where
 }
 
 /// Пересылка туннеля с немедленным учётом записанных байт в обоих
-/// направлениях, включая отмену активной сессии.
+/// направлениях, включая отмену активной сессии. Разделение ClientHello
+/// включено (поведение по умолчанию для старых профилей).
+#[allow(dead_code)]
 pub(crate) async fn relay_tunnel_with_stats<A, B>(
     client: &mut A,
     server: &mut B,
@@ -336,8 +347,24 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
+    relay_tunnel_with_stats_split(client, server, stats, true).await
+}
+
+/// Пересылка туннеля с явным выбором разделения первого TLS ClientHello.
+/// Вызывающий передаёт действующий режим профиля (`effective_tls_split`):
+/// для защищённого upstream разделение сохраняется при обоих значениях настройки.
+pub(crate) async fn relay_tunnel_with_stats_split<A, B>(
+    client: &mut A,
+    server: &mut B,
+    stats: &Stats,
+    tls_split: bool,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
     let mut client = CountedStream::new(client, stats, Direction::Down);
-    relay_tunnel_inner(&mut client, server, Some(stats)).await
+    relay_tunnel_inner(&mut client, server, Some(stats), tls_split).await
 }
 
 #[cfg(test)]
