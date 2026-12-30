@@ -4683,6 +4683,119 @@ mod local_proxy_tests {
         }
     }
 
+    /// Проверяет, что каждое вхождение `url` окружено двойными кавычками,
+    /// и возвращает число вхождений.
+    fn assert_double_quoted_urls(text: &str, url: &str, context: &str) -> usize {
+        let mut rest = text;
+        let mut count = 0;
+        while let Some(pos) = rest.find(url) {
+            let before = rest[..pos].chars().next_back();
+            let after = rest[pos + url.len()..].chars().next();
+            assert_eq!(before, Some('"'), "{context}: URL {url} должен открываться двойной кавычкой: {text}");
+            assert_eq!(after, Some('"'), "{context}: URL {url} должен закрываться двойной кавычкой: {text}");
+            count += 1;
+            rest = &rest[pos + url.len()..];
+        }
+        count
+    }
+
+    /// Разбивает команду на аргументы, снимая парные двойные кавычки так,
+    /// как это делают sh/bash/zsh/fish/PowerShell и `curl`/`git` в cmd.exe.
+    fn split_command_arguments(line: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut token_started = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    token_started = true;
+                }
+                ' ' | '\t' if !in_quotes => {
+                    if token_started {
+                        args.push(std::mem::take(&mut current));
+                        token_started = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    token_started = true;
+                }
+            }
+        }
+        assert!(!in_quotes, "незакрытая двойная кавычка в команде: {line}");
+        if token_started {
+            args.push(current);
+        }
+        args
+    }
+
+    fn assert_command_arguments(line: &str, expected: &[&str], context: &str) {
+        let args = split_command_arguments(line);
+        let actual: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(actual, expected, "{context}: {line}");
+    }
+
+    #[test]
+    fn terminal_commands_quote_urls_for_all_displayed_shells_and_globbing() {
+        let cases = ["0.0.0.0:18081", "[::]:18081", "127.0.0.1:3129", "[::1]:3129", "[2001:db8::1]:8080"];
+        for listen in cases {
+            let listen: SocketAddr = listen.parse().unwrap();
+            let http = local_proxy::http_url(listen);
+            let socks = local_proxy::socks_url(listen);
+            let text = local_proxy::terminal_commands(listen);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 3, "{listen}: ожидались три команды: {text}");
+
+            let context = format!("команды терминала {listen}");
+            let http_count = assert_double_quoted_urls(&text, &http, &context);
+            assert_eq!(http_count, 3, "{listen}: HTTP-URL должен быть в обеих командах curl и в git: {text}");
+            let socks_count = assert_double_quoted_urls(&text, &socks, &context);
+            assert_eq!(socks_count, 1, "{listen}: SOCKS-URL должен быть в команде curl: {text}");
+
+            let http_proxy = format!("http.proxy={http}");
+            let https_proxy = format!("https.proxy={http}");
+            assert_command_arguments(
+                lines[0],
+                &["curl", "--proxy", http.as_str(), "https://example.com"],
+                &context,
+            );
+            assert_command_arguments(
+                lines[1],
+                &["curl", "--proxy", socks.as_str(), "https://example.com"],
+                &context,
+            );
+            assert_command_arguments(
+                lines[2],
+                &[
+                    "git",
+                    "-c",
+                    http_proxy.as_str(),
+                    "-c",
+                    https_proxy.as_str(),
+                    "clone",
+                    "https://example.com/repo.git",
+                ],
+                &context,
+            );
+
+            let mut in_quotes = false;
+            for ch in text.chars() {
+                match ch {
+                    '"' => in_quotes = !in_quotes,
+                    '[' | ']' => assert!(
+                        in_quotes,
+                        "{listen}: квадратная скобка IPv6 вне двойных кавычек (globbing): {text}"
+                    ),
+                    _ => {}
+                }
+            }
+            assert!(!in_quotes, "{listen}: незакрытая двойная кавычка: {text}");
+            assert_no_credentials(&text, &context);
+        }
+    }
+
     #[test]
     fn window_shows_and_copies_wildcard_as_loopback_without_credentials() {
         let rt = runtime();
