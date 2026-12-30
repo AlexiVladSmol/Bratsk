@@ -120,6 +120,43 @@ pub trait RouteTable: Send + Sync + 'static {
     fn snapshot(&self) -> io::Result<Vec<RouteRow>>;
 }
 
+/// Состояние кэша таблицы маршрутов.
+///
+/// `generation` — монотонный счётчик поколений: увеличивается при сбросе
+/// кэша ([`InterfaceSelector::invalidate`]) и при публикации нового снимка.
+/// Снимок, начатый в старом поколении, не должен перезаписывать кэш
+/// устаревшей таблицей.
+struct CacheState {
+    generation: u64,
+    table: Option<(Instant, Arc<Vec<RouteRow>>)>,
+}
+
+/// Результат чтения кэша: готовый снимок либо поколение для нового `snapshot()`.
+enum CacheLookup {
+    Hit(Arc<Vec<RouteRow>>),
+    Miss(u64),
+}
+
+impl CacheState {
+    fn lookup(&self) -> CacheLookup {
+        match &self.table {
+            Some((t, rows)) if t.elapsed() < CACHE_TTL => CacheLookup::Hit(rows.clone()),
+            _ => CacheLookup::Miss(self.generation),
+        }
+    }
+
+    /// Публикует снимок, начатый в поколении `generation`. Если за время
+    /// снимка кэш сбросили или уже опубликовали более свежий снимок,
+    /// устаревшие строки не записываются.
+    fn store(&mut self, generation: u64, rows: Arc<Vec<RouteRow>>) {
+        if self.generation != generation {
+            return;
+        }
+        self.table = Some((Instant::now(), rows));
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
 /// Выбирает интерфейс для собственных соединений Bratsk.
 ///
 /// Таблица кэшируется на [`CACHE_TTL`]: соединений к прокси много, а
@@ -128,14 +165,22 @@ pub trait RouteTable: Send + Sync + 'static {
 pub struct InterfaceSelector {
     table: Arc<dyn RouteTable>,
     excluded: RwLock<Vec<u32>>,
-    cache: Mutex<Option<(Instant, Arc<Vec<RouteRow>>)>>,
+    cache: Arc<Mutex<CacheState>>,
+    /// Сериализует обновление кэша в асинхронном пути, не удерживая
+    /// общую блокировку кэша во время медленного снимка таблицы.
+    refresh: tokio::sync::Mutex<()>,
 }
 
 pub const CACHE_TTL: Duration = Duration::from_secs(2);
 
 impl InterfaceSelector {
     pub fn new(table: Arc<dyn RouteTable>) -> Self {
-        Self { table, excluded: RwLock::new(Vec::new()), cache: Mutex::new(None) }
+        Self {
+            table,
+            excluded: RwLock::new(Vec::new()),
+            cache: Arc::new(Mutex::new(CacheState { generation: 0, table: None })),
+            refresh: tokio::sync::Mutex::new(()),
+        }
     }
 
     /// Интерфейсы, через которые свои соединения идти не должны (наш TUN).
@@ -149,13 +194,44 @@ impl InterfaceSelector {
     }
 
     pub fn invalidate(&self) {
-        *self.cache.lock().unwrap() = None;
+        let mut cache = self.cache.lock().unwrap();
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.table = None;
     }
 
+    /// Синхронный выбор маршрута. Может заблокировать вызывающий поток на
+    /// время снимка таблицы маршрутов; из асинхронного кода используйте
+    /// [`Self::route_for_async`].
     pub fn route_for(&self, dest: IpAddr) -> io::Result<RouteRow> {
-        let rows = self.rows()?;
+        let rows = match self.lookup_cache() {
+            CacheLookup::Hit(rows) => rows,
+            CacheLookup::Miss(generation) => {
+                let rows = Arc::new(self.table.snapshot()?);
+                self.cache.lock().unwrap().store(generation, rows.clone());
+                rows
+            }
+        };
+        self.pick_route(&rows, dest)
+    }
+
+    /// Асинхронный выбор маршрута: медленный снимок таблицы выполняется в
+    /// пуле блокирующих задач, а общая блокировка кэша удерживается только
+    /// на чтение и запись готового значения.
+    pub async fn route_for_async(&self, dest: IpAddr) -> io::Result<RouteRow> {
+        let rows = match self.lookup_cache() {
+            CacheLookup::Hit(rows) => rows,
+            CacheLookup::Miss(_) => self.refresh_rows().await?,
+        };
+        self.pick_route(&rows, dest)
+    }
+
+    fn lookup_cache(&self) -> CacheLookup {
+        self.cache.lock().unwrap().lookup()
+    }
+
+    fn pick_route(&self, rows: &[RouteRow], dest: IpAddr) -> io::Result<RouteRow> {
         let excluded = self.excluded.read().unwrap();
-        best_route(&rows, dest, &excluded).cloned().ok_or_else(|| {
+        best_route(rows, dest, &excluded).cloned().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NetworkUnreachable,
                 format!("нет маршрута до {dest} в обход туннеля"),
@@ -163,16 +239,21 @@ impl InterfaceSelector {
         })
     }
 
-    fn rows(&self) -> io::Result<Arc<Vec<RouteRow>>> {
-        let mut cache = self.cache.lock().unwrap();
-        if let Some((t, rows)) = cache.as_ref() {
-            if t.elapsed() < CACHE_TTL {
-                return Ok(rows.clone());
-            }
-        }
-        let rows = Arc::new(self.table.snapshot()?);
-        *cache = Some((Instant::now(), rows.clone()));
-        Ok(rows)
+    async fn refresh_rows(&self) -> io::Result<Arc<Vec<RouteRow>>> {
+        let _guard = self.refresh.lock().await;
+        let generation = match self.lookup_cache() {
+            CacheLookup::Hit(rows) => return Ok(rows),
+            CacheLookup::Miss(generation) => generation,
+        };
+        let table = self.table.clone();
+        let cache = self.cache.clone();
+        tokio::task::spawn_blocking(move || {
+            let rows = Arc::new(table.snapshot()?);
+            cache.lock().unwrap().store(generation, rows.clone());
+            Ok::<_, io::Error>(rows)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("снимок таблицы маршрутов: {e}")))?
     }
 }
 

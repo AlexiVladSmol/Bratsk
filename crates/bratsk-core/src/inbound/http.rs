@@ -7,8 +7,8 @@
 //!   В HTTP-прокси уходит в absolute-form с добавленным `Proxy-Authorization`
 //!   (так Squid пускает порт 80, не требуя CONNECT на него); через SOCKS5 —
 //!   туннель до host:80 и origin-form путь. Тело с `Content-Length` или
-//!   `chunked` передаётся без перекодирования, остальные `Transfer-Encoding`
-//!   отклоняются явно.
+//!   `chunked` (только HTTP/1.1) передаётся без перекодирования, остальные
+//!   `Transfer-Encoding` отклоняются явно.
 
 use std::net::SocketAddr;
 
@@ -22,7 +22,7 @@ use crate::error::{Error, Result};
 use crate::httputil::{
     connection_options, is_connection_option, is_hop_header, read_head, trim_ows, ReadHeadError,
 };
-use crate::relay::{relay, relay_tunnel, Stats};
+use crate::relay::{relay_tunnel_with_stats_split, relay_with_stats, write_all_up, Stats};
 use crate::target::TargetAddr;
 use crate::upstream::Upstream;
 
@@ -150,8 +150,13 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
         c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         info!("{peer} → {target} [CONNECT] через «{}»", up.profile().name);
         let mut client = crate::stream::Prefixed::new(rest, c);
-        let (u, d) = relay_tunnel(&mut client, &mut server).await?;
-        stats.add_bytes(u, d);
+        let (u, d) = relay_tunnel_with_stats_split(
+            &mut client,
+            &mut server,
+            stats,
+            up.profile().effective_tls_split(),
+        )
+        .await?;
         log_closed(peer, &target, u, d);
         return Ok(());
     }
@@ -172,6 +177,7 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
         return Err(Error::Protocol("Connection указывает поле границ тела запроса".into()));
     }
 
+    let version = req.version.unwrap_or(1);
     let has_content_length = req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("content-length"));
     match classify_transfer_encoding(req.headers) {
         TransferEncoding::Unsupported => {
@@ -182,6 +188,11 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
             respond(&mut c, 400, "Bad Request", "некорректный Transfer-Encoding").await;
             return Err(Error::Protocol("некорректный Transfer-Encoding в запросе".into()));
         }
+        TransferEncoding::Chunked if version == 0 => {
+            respond(&mut c, 400, "Bad Request", "Transfer-Encoding: chunked не поддерживается в HTTP/1.0")
+                .await;
+            return Err(Error::Protocol("Transfer-Encoding: chunked не поддерживается в HTTP/1.0".into()));
+        }
         TransferEncoding::Chunked if has_content_length => {
             respond(&mut c, 400, "Bad Request", "запрос содержит и Transfer-Encoding, и Content-Length")
                 .await;
@@ -190,7 +201,6 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
         TransferEncoding::None | TransferEncoding::Chunked => {}
     }
 
-    let version = req.version.unwrap_or(1);
     let via_http = up.profile().kind == ProxyKind::Http;
     let target_uri = format!("http://{}{}", host_header(&target), origin);
     let request_target = if via_http { target_uri.as_str() } else { origin.as_str() };
@@ -228,12 +238,12 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
             return Err(e);
         }
     };
-    server.write_all(&out).await?;
-    server.write_all(&rest).await?;
+    write_all_up(&mut server, &out, stats).await?;
+    write_all_up(&mut server, &rest, stats).await?;
     info!("{peer} → {target} [{method} http] через «{}»", up.profile().name);
-    let (u, d) = relay(&mut c, &mut server).await;
-    stats.add_bytes(u + (out.len() + rest.len()) as u64, d);
-    log_closed(peer, &target, u, d);
+    let (u, d) = relay_with_stats(&mut c, &mut server, stats).await?;
+    let up_bytes = u + out.len() as u64 + rest.len() as u64;
+    log_closed(peer, &target, up_bytes, d);
     Ok(())
 }
 

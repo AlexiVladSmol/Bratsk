@@ -35,6 +35,7 @@ fn profile(name: &str, pw: Option<&str>) -> ProxyProfile {
         tls: false,
         tls_server_name: None,
         tls_ca_file: None,
+        tls_split: true,
     }
 }
 
