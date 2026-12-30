@@ -2,8 +2,9 @@
 //! Используется только default-коллекция; session-коллекция и память не заменяют её.
 //!
 //! Соединение с D-Bus и сессия Secret Service переиспользуются в пределах
-//! ограниченного времени жизни, а после разрыва D-Bus или смены владельца
-//! службы переподключаются с однократным повтором идемпотентной операции.
+//! ограниченного времени жизни. После разрыва D-Bus или смены владельца службы
+//! чтение безопасно повторяется один раз на новом соединении, а запись и
+//! удаление не повторяются вслепую: результат сверяется контрольным чтением.
 
 use std::collections::HashMap;
 use std::io;
@@ -27,6 +28,8 @@ struct CachedService {
     created: Instant,
     owner: Option<String>,
 }
+
+type Confirmation<'a, T> = dyn FnMut(&SecretService<'static>) -> Result<Option<T>, OpError> + 'a;
 
 pub struct SecretServiceStore {
     cache: Mutex<Option<CachedService>>,
@@ -96,9 +99,16 @@ impl SecretServiceStore {
         Ok(CachedService { connection, service, created: Instant::now(), owner })
     }
 
+    /// Выполняет операцию на переиспользуемом соединении. При разрыве уже
+    /// открытого соединения:
+    /// - без `confirm` (чтение) операция повторяется один раз на новом соединении;
+    /// - с `confirm` (запись/удаление) повторной записи нет: на новом соединении
+    ///   выполняется только контрольное чтение и, если ожидаемое состояние
+    ///   подтверждено, возвращается успех; иначе сохраняется первичная ошибка.
     fn with_service<T>(
         &self,
         mut operation: impl FnMut(&SecretService<'static>) -> Result<T, OpError>,
+        confirm: Option<&mut Confirmation<'_, T>>,
     ) -> io::Result<T> {
         let mut cache = self.lock_cache();
         let renew = match cache.as_ref() {
@@ -121,19 +131,47 @@ impl SecretServiceStore {
                     !fresh && cache.as_ref().is_some_and(|cached| is_reconnectable(&error, cached));
                 if reconnect {
                     *cache = None;
-                    let replacement = self.connect_cached()?;
-                    match operation(&replacement.service) {
-                        Ok(value) => {
-                            *cache = Some(replacement);
-                            Ok(value)
-                        }
-                        Err(error) => {
-                            if is_reconnectable(&error, &replacement) {
-                                *cache = None;
-                            } else {
+                    let replacement = match self.connect_cached() {
+                        Ok(replacement) => replacement,
+                        Err(_) => return Err(op_error(error)),
+                    };
+                    if let Some(confirm) = confirm {
+                        match confirm(&replacement.service) {
+                            Ok(Some(value)) => {
                                 *cache = Some(replacement);
+                                Ok(value)
                             }
-                            Err(op_error(error))
+                            Ok(None) => {
+                                if replacement.connection.is_closed() {
+                                    *cache = None;
+                                } else {
+                                    *cache = Some(replacement);
+                                }
+                                Err(op_error(error))
+                            }
+                            Err(confirm_error) => {
+                                if is_reconnectable(&confirm_error, &replacement) {
+                                    *cache = None;
+                                } else {
+                                    *cache = Some(replacement);
+                                }
+                                Err(op_error(error))
+                            }
+                        }
+                    } else {
+                        match operation(&replacement.service) {
+                            Ok(value) => {
+                                *cache = Some(replacement);
+                                Ok(value)
+                            }
+                            Err(error) => {
+                                if is_reconnectable(&error, &replacement) {
+                                    *cache = None;
+                                } else {
+                                    *cache = Some(replacement);
+                                }
+                                Err(op_error(error))
+                            }
                         }
                     }
                 } else {
@@ -226,12 +264,12 @@ fn fdo_error_is_disconnect(error: &zbus::fdo::Error) -> bool {
 /// Повторяем только разрыв соединения, смену владельца службы и потерю
 /// криптосессии/сеанса запроса.
 fn is_reconnectable(error: &OpError, cached: &CachedService) -> bool {
-    if cached.connection.is_closed() {
-        return true;
-    }
     let OpError::Service(error) = error else {
         return false;
     };
+    if cached.connection.is_closed() {
+        return true;
+    }
     match error {
         Error::Crypto(_) | Error::PromptDisconnected | Error::Unavailable => true,
         Error::Zbus(error) => {
@@ -280,59 +318,89 @@ fn attributes(key: &str) -> HashMap<&str, &str> {
     HashMap::from([("application", "bratsk"), ("profile", key)])
 }
 
+fn read_secret(service: &SecretService<'static>, key: &str) -> Result<Option<String>, OpError> {
+    let collection = service.get_default_collection()?;
+    // Не вызываем диалог разблокировки, который мог бы надолго блокировать GUI.
+    collection.ensure_unlocked()?;
+    let items = collection.search_items(attributes(key))?;
+    if items.len() > 1 {
+        return Err(OpError::Other(io::Error::other(
+            "Найдено несколько паролей профиля в Secret Service. Удалите дубликаты в менеджере паролей.",
+        )));
+    }
+    match items.first() {
+        None => Ok(None),
+        Some(item) => {
+            item.ensure_unlocked()?;
+            let secret = item.get_secret()?;
+            match String::from_utf8(secret) {
+                Ok(text) => Ok(Some(text)),
+                Err(_) => Err(OpError::Other(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Пароль в хранилище имеет неверную кодировку UTF-8.",
+                ))),
+            }
+        }
+    }
+}
+
+fn create_secret(service: &SecretService<'static>, key: &str, secret: &str) -> Result<(), OpError> {
+    let collection = service.get_default_collection()?;
+    collection.ensure_unlocked()?;
+    collection.create_item(key, attributes(key), secret.as_bytes(), true, "text/plain; charset=utf-8")?;
+    Ok(())
+}
+
+fn delete_secret(service: &SecretService<'static>, key: &str) -> Result<(), OpError> {
+    let collection = service.get_default_collection()?;
+    collection.ensure_unlocked()?;
+    for item in collection.search_items(attributes(key))? {
+        item.delete()?;
+    }
+    Ok(())
+}
+
+/// Контрольное чтение после неоднозначной ошибки записи: успех подтверждается
+/// только ровно одной записью с ожидаемым значением. Запись не повторяется,
+/// дубликаты и иное значение не исправляются.
+fn confirm_secret(
+    service: &SecretService<'static>,
+    key: &str,
+    expected: &str,
+) -> Result<Option<()>, OpError> {
+    let collection = service.get_default_collection()?;
+    collection.ensure_unlocked()?;
+    let items = collection.search_items(attributes(key))?;
+    if items.len() != 1 {
+        return Ok(None);
+    }
+    let item = items.first().expect("ровно одна запись");
+    item.ensure_unlocked()?;
+    let secret = item.get_secret()?;
+    Ok((secret == expected.as_bytes()).then_some(()))
+}
+
+/// Контрольное чтение после неоднозначной ошибки удаления: успех
+/// подтверждается только отсутствием совпадений по атрибутам.
+fn confirm_deleted(service: &SecretService<'static>, key: &str) -> Result<Option<()>, OpError> {
+    let collection = service.get_default_collection()?;
+    collection.ensure_unlocked()?;
+    Ok(collection.search_items(attributes(key))?.is_empty().then_some(()))
+}
+
 impl SecretStore for SecretServiceStore {
     fn get(&self, key: &str) -> io::Result<Option<String>> {
-        self.with_service(|service| {
-            let collection = service.get_default_collection()?;
-            // Не вызываем диалог разблокировки, который мог бы надолго блокировать GUI.
-            collection.ensure_unlocked()?;
-            let items = collection.search_items(attributes(key))?;
-            if items.len() > 1 {
-                return Err(OpError::Other(io::Error::other(
-                    "Найдено несколько паролей профиля в Secret Service. Удалите дубликаты в менеджере паролей.",
-                )));
-            }
-            match items.first() {
-                None => Ok(None),
-                Some(item) => {
-                    item.ensure_unlocked()?;
-                    let secret = item.get_secret()?;
-                    match String::from_utf8(secret) {
-                        Ok(text) => Ok(Some(text)),
-                        Err(_) => Err(OpError::Other(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Пароль в хранилище имеет неверную кодировку UTF-8.",
-                        ))),
-                    }
-                }
-            }
-        })
+        self.with_service(|service| read_secret(service, key), None)
     }
 
     fn set(&self, key: &str, secret: &str) -> io::Result<()> {
-        self.with_service(|service| {
-            let collection = service.get_default_collection()?;
-            collection.ensure_unlocked()?;
-            collection.create_item(
-                key,
-                attributes(key),
-                secret.as_bytes(),
-                true,
-                "text/plain; charset=utf-8",
-            )?;
-            Ok(())
-        })
+        let mut confirm = |service: &SecretService<'static>| confirm_secret(service, key, secret);
+        self.with_service(|service| create_secret(service, key, secret), Some(&mut confirm))
     }
 
     fn delete(&self, key: &str) -> io::Result<()> {
-        self.with_service(|service| {
-            let collection = service.get_default_collection()?;
-            collection.ensure_unlocked()?;
-            for item in collection.search_items(attributes(key))? {
-                item.delete()?;
-            }
-            Ok(())
-        })
+        let mut confirm = |service: &SecretService<'static>| confirm_deleted(service, key);
+        self.with_service(|service| delete_secret(service, key), Some(&mut confirm))
     }
 
     fn persistent(&self) -> bool {

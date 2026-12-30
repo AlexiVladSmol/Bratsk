@@ -22,7 +22,7 @@ use eframe::egui::{self, Color32, RichText};
 use tokio::sync::oneshot;
 use tracing::{error, info, warn, Level};
 
-use crate::form::ProfileForm;
+use crate::form::{apply_ca_selection, CaSelection, ProfileForm};
 use crate::local_proxy::{self, Shell};
 use crate::util;
 
@@ -41,6 +41,11 @@ const SAVE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 const LISTEN_INVALID_HINT: &str =
     "Некорректный адрес в поле «Локальный прокси»: ожидается IP:порт, например 127.0.0.1:18080";
+
+const WPAD_WARNING: &str =
+    "Предупреждение WPAD: в режиме «Системный прокси» Bratsk не меняет флаг «Автоматически \
+     определять параметры». Если он включён и в сети есть WPAD, Windows может выбрать прокси WPAD \
+     вместо Bratsk. При необходимости отключите автоматическое определение прокси в параметрах системы.";
 
 fn savers() -> &'static Mutex<HashMap<PathBuf, Arc<SettingsSaver>>> {
     static SAVERS: OnceLock<Mutex<HashMap<PathBuf, Arc<SettingsSaver>>>> = OnceLock::new();
@@ -751,6 +756,9 @@ impl BratskApp {
             }
         });
 
+        if self.settings.mode == Mode::SystemProxy {
+            ui.colored_label(YELLOW, WPAD_WARNING);
+        }
         if !self.settings.secret_load_errors.is_empty() {
             ui.colored_label(YELLOW, "Не удалось загрузить пароли. Разблокируйте хранилище и перезапустите Bratsk. Сохранение настроек приостановлено.");
         }
@@ -930,6 +938,7 @@ impl BratskApp {
         self.uri_import_row(ui);
         ui.add_space(4.0);
         let Some(form) = self.form.as_mut() else { return };
+        let mut pick_ca_file = false;
 
         egui::Grid::new("profile_form").num_columns(2).spacing([12.0, 8.0]).striped(false).show(ui, |ui| {
             ui.label("Название");
@@ -1004,11 +1013,20 @@ impl BratskApp {
                 ui.end_row();
 
                 ui.label("Корневой сертификат");
-                ui.add(
-                    egui::TextEdit::singleline(&mut form.tls_ca_file)
-                        .hint_text("путь к .pem вашего УЦ, если нужен")
-                        .desired_width(280.0),
-                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.tls_ca_file)
+                            .hint_text("путь к .pem вашего УЦ, если нужен")
+                            .desired_width(220.0),
+                    );
+                    if ui
+                        .button("Выбрать файл…")
+                        .on_hover_text("Выбрать файл корневого сертификата (PEM)")
+                        .clicked()
+                    {
+                        pick_ca_file = true;
+                    }
+                });
                 ui.end_row();
             }
         });
@@ -1028,6 +1046,9 @@ impl BratskApp {
         }
         if form.kind == ProxyKind::Http {
             ui.weak("Squid по умолчанию пропускает CONNECT только на порт 443 — см. docs/proxy-servers.md.");
+        }
+        if pick_ca_file {
+            self.pick_ca_file();
         }
         if let Some(e) = &self.form_error {
             ui.colored_label(RED, e);
@@ -1072,6 +1093,36 @@ impl BratskApp {
                 }
             }
         }
+    }
+
+    /// Применяет результат выбора CA-файла: отмена не меняет форму и сообщение,
+    /// ошибка проверки показывается в форме без раскрытия содержимого файла.
+    pub(crate) fn apply_ca_file_choice(&mut self, choice: Option<PathBuf>) {
+        let Some(form) = self.form.as_mut() else { return };
+        match apply_ca_selection(form, choice) {
+            CaSelection::Cancelled => {}
+            CaSelection::Accepted => self.form_error = None,
+            CaSelection::Rejected(message) => self.form_error = Some(message),
+        }
+    }
+
+    fn pick_ca_file(&mut self) {
+        let current = self.form.as_ref().map(|f| f.tls_ca_file.trim().to_string()).unwrap_or_default();
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Корневой сертификат CA")
+            .add_filter("Сертификат CA (PEM)", &["pem", "crt", "cer"])
+            .add_filter("Все файлы", &["*"]);
+        if !current.is_empty() {
+            let path = PathBuf::from(&current);
+            if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty() && dir.is_dir()) {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                dialog = dialog.set_file_name(name);
+            }
+        }
+        let choice = dialog.pick_file();
+        self.apply_ca_file_choice(choice);
     }
 
     fn commit_form(&mut self) {
@@ -4668,6 +4719,338 @@ mod tls_split_ui_tests {
             assert_eq!(profile.tls_split, split);
             assert_eq!(profile.effective_tls_split(), expected_effective);
         }
+    }
+}
+
+#[cfg(test)]
+mod ca_file_ui_tests {
+    //! #77: выбор CA-файла, безопасные сообщения об ошибках и предупреждение
+    //! о WPAD в режиме системного прокси. Окно и системный диалог не создаются:
+    //! egui рисуется в память, результат выбора передаётся напрямую.
+
+    use super::test_support::{make_engine, prior_proxy, runtime, FakeOps, TempDir};
+    use super::*;
+    use bratsk_app::secrets::MemoryStore;
+    use bratsk_core::ProxyProfile;
+    use std::fs;
+
+    const SECRET_CA_CONTENT: &str = "SYNTHETIC-CA-77-SECRET-CONTENT";
+
+    fn profile(tls: bool) -> ProxyProfile {
+        ProxyProfile {
+            name: "ca-profile".into(),
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".into(),
+            port: 3128,
+            username: None,
+            password: None,
+            tls,
+            tls_server_name: tls.then(|| "localhost".into()),
+            tls_ca_file: None,
+            tls_split: true,
+        }
+    }
+
+    fn settings_with(mode: Mode, tls: bool) -> Settings {
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode,
+            active_profile: Some("ca-profile".into()),
+            profiles: vec![profile(tls)],
+            ..Settings::default()
+        }
+    }
+
+    fn app_with_settings(rt: &tokio::runtime::Runtime, dir: &TempDir, settings: Settings) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = (!settings.profiles.is_empty()).then_some(0);
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(MemoryStore::default()),
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(64),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn write_ca(dir: &TempDir, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        fs::write(
+            &path,
+            format!("-----BEGIN CERTIFICATE-----\n{SECRET_CA_CONTENT}\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    fn render_top_bar(app: &mut BratskApp) -> String {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.top_bar(ui));
+        let text = rendered_text(&output.shapes);
+        output.drop_without_applying_deltas();
+        text
+    }
+
+    fn render_editor(app: &mut BratskApp) -> String {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.editor(ui));
+        let text = rendered_text(&output.shapes);
+        output.drop_without_applying_deltas();
+        text
+    }
+
+    #[test]
+    fn cancel_keeps_form_and_existing_error() {
+        let rt = runtime();
+        let dir = TempDir::new("ca-cancel");
+        let mut app = app_with_settings(&rt, &dir, settings_with(Mode::LocalOnly, true));
+        app.form.as_mut().unwrap().tls_ca_file = "keep-me.pem".into();
+        app.form_error = Some("прежняя ошибка формы".into());
+
+        app.apply_ca_file_choice(None);
+        assert_eq!(app.form.as_ref().unwrap().tls_ca_file, "keep-me.pem");
+        assert_eq!(app.form_error.as_deref(), Some("прежняя ошибка формы"));
+
+        let missing = dir.path().join("missing-ca.pem");
+        app.apply_ca_file_choice(Some(missing.clone()));
+        let rejected = app.form_error.clone().expect("отсутствующий файл должен дать ошибку");
+        assert!(rejected.contains("не найден"), "{rejected}");
+        assert_eq!(app.form.as_ref().unwrap().tls_ca_file, missing.display().to_string());
+
+        app.apply_ca_file_choice(None);
+        assert_eq!(
+            app.form.as_ref().unwrap().tls_ca_file,
+            missing.display().to_string(),
+            "отмена не должна менять путь после отклонённого выбора"
+        );
+        assert_eq!(
+            app.form_error.as_deref(),
+            Some(rejected.as_str()),
+            "отмена не должна скрывать прежнее сообщение"
+        );
+    }
+
+    #[test]
+    fn accepted_file_updates_form_and_clears_previous_error() {
+        let rt = runtime();
+        let dir = TempDir::new("ca-accept");
+        let mut app = app_with_settings(&rt, &dir, settings_with(Mode::LocalOnly, true));
+        app.form_error = Some("старая ошибка".into());
+        let good = write_ca(&dir, "good-ca.pem");
+
+        app.apply_ca_file_choice(Some(good.clone()));
+        assert_eq!(app.form.as_ref().unwrap().tls_ca_file, good.display().to_string());
+        assert!(app.form_error.is_none(), "успешный выбор должен снять прежнюю ошибку");
+    }
+
+    #[test]
+    fn rejected_choice_sets_safe_error_and_editor_shows_it() {
+        let rt = runtime();
+        let dir = TempDir::new("ca-reject-ui");
+        let mut app = app_with_settings(&rt, &dir, settings_with(Mode::LocalOnly, true));
+        let missing = dir.path().join("missing-ca.pem");
+
+        app.apply_ca_file_choice(Some(missing.clone()));
+        let message = app.form_error.clone().expect("отсутствующий файл должен дать ошибку");
+        assert!(message.contains("не найден"), "{message}");
+        assert!(message.contains(&missing.display().to_string()), "{message}");
+        assert!(!message.contains(SECRET_CA_CONTENT), "содержимое раскрыто: {message}");
+        assert_eq!(app.form.as_ref().unwrap().tls_ca_file, missing.display().to_string());
+
+        let text = render_editor(&mut app);
+        assert!(text.contains(&message), "ошибка выбора CA не показана в редакторе: {text}");
+
+        // Отмена после ошибки оставляет сообщение на экране.
+        app.apply_ca_file_choice(None);
+        let text = render_editor(&mut app);
+        assert!(text.contains(&message), "отмена скрыла прежнее сообщение: {text}");
+    }
+
+    #[test]
+    fn unreadable_choice_does_not_leak_file_content_into_message_or_ui() {
+        let rt = runtime();
+        let dir = TempDir::new("ca-unreadable-ui");
+        let mut app = app_with_settings(&rt, &dir, settings_with(Mode::LocalOnly, true));
+        let path = write_ca(&dir, "secret-ca.pem");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o000);
+            fs::set_permissions(&path, perms).unwrap();
+            if fs::File::open(&path).is_ok() {
+                // root или ACL разрешают чтение вопреки mode 000 — сценарий
+                // PermissionDenied недоступен без смены пользователя.
+                let mut perms = fs::metadata(&path).unwrap().permissions();
+                perms.set_mode(0o600);
+                fs::set_permissions(&path, perms).unwrap();
+                eprintln!("пропуск сценария нечитаемого файла: чтение разрешено текущему пользователю");
+                return;
+            }
+        }
+        #[cfg(windows)]
+        let _lock = {
+            use std::fs::OpenOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .expect("открыть файл без совместного доступа для имитации блокировки")
+        };
+
+        app.apply_ca_file_choice(Some(path.clone()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+
+        let message = app.form_error.clone().expect("нечитаемый файл должен дать ошибку");
+        assert!(message.contains("файл сертификата CA"), "нет понятной причины: {message}");
+        assert!(
+            message.contains("недоступен для чтения"),
+            "отказ доступа или блокировка файла должны давать понятную ошибку чтения: {message}"
+        );
+        assert!(!message.contains(SECRET_CA_CONTENT), "содержимое файла раскрыто в сообщении: {message}");
+        assert_eq!(app.form.as_ref().unwrap().tls_ca_file, path.display().to_string());
+
+        let text = render_editor(&mut app);
+        assert!(text.contains(&message), "ошибка не показана в редакторе: {text}");
+        assert!(!text.contains(SECRET_CA_CONTENT), "содержимое файла попало в интерфейс: {text}");
+    }
+
+    #[test]
+    fn editor_shows_ca_picker_button_only_when_tls_enabled() {
+        let rt = runtime();
+        let dir = TempDir::new("ca-picker-ui");
+        let mut app = app_with_settings(&rt, &dir, settings_with(Mode::LocalOnly, false));
+
+        let text = render_editor(&mut app);
+        assert!(!text.contains("Выбрать файл…"), "кнопка выбора CA показана без TLS: {text}");
+        assert!(!text.contains("Корневой сертификат"), "поле CA показано без TLS: {text}");
+
+        app.form.as_mut().unwrap().tls = true;
+        let text = render_editor(&mut app);
+        assert!(text.contains("Корневой сертификат"), "поле CA не показано при TLS: {text}");
+        assert!(text.contains("Выбрать файл…"), "кнопка выбора CA не показана при TLS: {text}");
+        assert!(text.contains("TLS до прокси-сервера"), "редактор не отрисовал TLS-часть формы: {text}");
+    }
+
+    #[test]
+    fn top_bar_shows_wpad_warning_only_in_system_proxy_mode() {
+        let rt = runtime();
+        let dir = TempDir::new("wpad-warning");
+        let mut app = app_with_settings(&rt, &dir, settings_with(Mode::SystemProxy, false));
+
+        let text = render_top_bar(&mut app);
+        assert!(text.contains("Предупреждение WPAD"), "нет предупреждения WPAD: {text}");
+        assert!(
+            text.contains("Автоматически определять параметры"),
+            "предупреждение не объясняет про автоматическое определение: {text}"
+        );
+        assert!(
+            text.contains("отключите автоматическое определение прокси"),
+            "предупреждение не подсказывает действие: {text}"
+        );
+
+        app.settings.mode = Mode::LocalOnly;
+        let text = render_top_bar(&mut app);
+        assert!(!text.contains("Предупреждение WPAD"), "WPAD показан вне системного прокси: {text}");
+
+        app.settings.mode = Mode::FullTunnel;
+        let text = render_top_bar(&mut app);
+        assert!(!text.contains("Предупреждение WPAD"), "WPAD показан в полном перехвате: {text}");
+
+        app.settings.mode = Mode::SystemProxy;
+        let text = render_top_bar(&mut app);
+        assert!(text.contains("Предупреждение WPAD"), "WPAD пропал при возврате режима: {text}");
+    }
+
+    #[test]
+    fn commit_form_rejects_missing_ca_and_saves_valid_one() {
+        let rt = runtime();
+        let dir = TempDir::new("ca-commit");
+        let mut settings = settings_with(Mode::LocalOnly, true);
+        settings.profiles.clear();
+        settings.active_profile = None;
+        let mut app = app_with_settings(&rt, &dir, settings);
+        let mut form = ProfileForm::new_profile(&[]);
+        form.name = "ca-new".into();
+        form.host = "127.0.0.1".into();
+        form.tls = true;
+        let missing = dir.path().join("missing-ca.pem");
+        form.tls_ca_file = missing.display().to_string();
+        app.form = Some(form);
+
+        app.commit_form();
+        let error = app.form_error.clone().expect("сохранение с отсутствующим CA должно дать ошибку");
+        assert!(error.contains("не найден"), "{error}");
+        assert!(app.settings.profiles.is_empty(), "ошибочный профиль не должен добавляться");
+        assert!(
+            !dir.path().join("settings.toml").exists(),
+            "ошибка проверки CA не должна запускать сохранение настроек"
+        );
+
+        let good = write_ca(&dir, "good-ca.pem");
+        app.form.as_mut().unwrap().tls_ca_file = good.display().to_string();
+        app.commit_form();
+        assert!(app.form_error.is_none(), "ошибка формы: {:?}", app.form_error);
+        assert_eq!(app.settings.profiles.len(), 1);
+        assert_eq!(app.settings.profiles[0].tls_ca_file.as_deref(), Some(good.as_path()));
+        assert!(app.flush_settings(), "настройки с корректным CA не сохранились");
+
+        let reloaded = Settings::load(&dir.path().join("settings.toml"), &MemoryStore::default()).unwrap();
+        assert_eq!(reloaded.file_load_error, None);
+        assert_eq!(reloaded.profiles.len(), 1);
+        assert_eq!(reloaded.profiles[0].tls_ca_file.as_deref(), Some(good.as_path()));
     }
 }
 
