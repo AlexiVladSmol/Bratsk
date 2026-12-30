@@ -193,8 +193,15 @@ fn toml_error(source: &str, err: &toml::de::Error) -> String {
 fn mask_quoted(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for ch in message.chars() {
         match quote {
+            Some('"') if escaped => {
+                escaped = false;
+            }
+            Some('"') if ch == '\\' => {
+                escaped = true;
+            }
             Some(q) if ch == q => {
                 quote = None;
                 out.push(ch);

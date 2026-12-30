@@ -19,6 +19,14 @@ pub type DialFuture<'a> = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + S
 
 pub trait Dialer: Send + Sync + 'static {
     fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a>;
+
+    /// Подключение с общим дедлайном, чтобы отличать таймаут DNS от TCP.
+    ///
+    /// Реализации, которые умеют классифицировать фазу сбоя, учитывают
+    /// переданный срок; остальные могут ограничиться собственным таймаутом.
+    fn dial_until<'a>(&'a self, host: &'a str, port: u16, _deadline: TokioInstant) -> DialFuture<'a> {
+        self.dial(host, port)
+    }
 }
 
 /// Сбой исходящего соединения с разделением DNS и TCP.
@@ -69,32 +77,41 @@ impl Default for DirectDialer {
     }
 }
 
-impl Dialer for DirectDialer {
-    fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
-        Box::pin(async move {
-            let deadline = TokioInstant::now() + self.connect_timeout;
-            let addrs = resolve_addrs(host, port, deadline).await?;
-            let mut last: Option<io::Error> = None;
-            for addr in addrs {
-                match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
-                    Ok(Ok(s)) => {
-                        if let Err(source) = s.set_nodelay(true) {
-                            return Err(DialError::Tcp { addr: format!("{host}:{port}"), source }.into_io());
-                        }
-                        return Ok(s);
+impl DirectDialer {
+    async fn dial_within(&self, host: &str, port: u16, deadline: TokioInstant) -> io::Result<TcpStream> {
+        let deadline = deadline.min(TokioInstant::now() + self.connect_timeout);
+        let addrs = resolve_addrs(host, port, deadline).await?;
+        let mut last: Option<io::Error> = None;
+        for addr in addrs {
+            match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => {
+                    if let Err(source) = s.set_nodelay(true) {
+                        return Err(DialError::Tcp { addr: format!("{host}:{port}"), source }.into_io());
                     }
-                    Ok(Err(e)) => last = Some(e),
-                    Err(_) => {
-                        last = Some(io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения"));
-                        break;
-                    }
+                    return Ok(s);
+                }
+                Ok(Err(e)) => last = Some(e),
+                Err(_) => {
+                    last = Some(io::Error::new(io::ErrorKind::TimedOut, "таймаут TCP-соединения"));
+                    break;
                 }
             }
-            let source = last.unwrap_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("у адреса {host}:{port} нет IP"))
-            });
-            Err(DialError::Tcp { addr: format!("{host}:{port}"), source }.into_io())
-        })
+        }
+        let source = last.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("у адреса {host}:{port} нет IP"))
+        });
+        Err(DialError::Tcp { addr: format!("{host}:{port}"), source }.into_io())
+    }
+}
+
+impl Dialer for DirectDialer {
+    fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
+        let deadline = TokioInstant::now() + self.connect_timeout;
+        Box::pin(self.dial_within(host, port, deadline))
+    }
+
+    fn dial_until<'a>(&'a self, host: &'a str, port: u16, deadline: TokioInstant) -> DialFuture<'a> {
+        Box::pin(self.dial_within(host, port, deadline))
     }
 }
 

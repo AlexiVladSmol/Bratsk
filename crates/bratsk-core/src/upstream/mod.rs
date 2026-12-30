@@ -96,7 +96,8 @@ impl Upstream {
 
     async fn open_raw_until(&self, deadline: TokioInstant) -> Result<BoxStream> {
         let p = &self.profile;
-        let tcp = match timeout_at(deadline, self.dialer.dial(&p.host, p.port)).await {
+        let dial = self.dialer.dial_until(&p.host, p.port, deadline);
+        let tcp = match timeout_at(deadline, dial).await {
             Ok(Ok(tcp)) => tcp,
             Ok(Err(source)) => return Err(self.dial_error(source)),
             Err(_) => return Err(Error::Timeout("TCP-подключение к прокси")),
