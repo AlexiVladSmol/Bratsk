@@ -5290,3 +5290,349 @@ mod local_proxy_tests {
         wait_for(&app.engine, |s| !s.is_active(), Duration::from_secs(5));
     }
 }
+
+#[cfg(test)]
+mod uri_import_tests {
+    //! #67: импорт URI прокси в форму без сохранения до подтверждения,
+    //! скрытие пароля в интерфейсе, ошибках и журнале. Только синтетические
+    //! данные и подменные движок/хранилище.
+
+    use super::test_support::{make_engine, runtime, FakeOps, TempDir};
+    use super::*;
+    use bratsk_app::secrets::{profile_key, MemoryStore};
+    use bratsk_core::ProxyProfile;
+    use bratsk_platform::SystemProxyState;
+    use tracing_subscriber::prelude::*;
+
+    const SECRET: &str = "synthetic-67-uri-secret-p@ss:word";
+    const OLD_SECRET: &str = "synthetic-67-old-secret";
+    const HINT: &str = "http://, https:// или socks5://";
+
+    fn initial_settings() -> Settings {
+        Settings {
+            listen: "127.0.0.1:18080".parse().unwrap(),
+            mode: Mode::LocalOnly,
+            active_profile: Some("исходный".into()),
+            profiles: vec![ProxyProfile {
+                name: "исходный".into(),
+                kind: ProxyKind::Socks5,
+                host: "old.invalid".into(),
+                port: 9999,
+                username: Some("old-user".into()),
+                password: Some(OLD_SECRET.into()),
+                tls: false,
+                tls_server_name: None,
+                tls_ca_file: None,
+                tls_split: true,
+            }],
+            ..Settings::default()
+        }
+    }
+
+    fn build_app(
+        rt: &tokio::runtime::Runtime,
+        dir: &TempDir,
+        settings: Settings,
+        store: Arc<MemoryStore>,
+    ) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(SystemProxyState::default()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n));
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        let secrets: Arc<dyn SecretStore> = store;
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets,
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn render_editor(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::epaint::ClippedShape>, Option<egui::accesskit::TreeUpdate>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1200.0))),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.editor(ui));
+        let update = output.platform_output.accesskit_update.clone();
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        (shapes, update)
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn find_hint_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains(needle) => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn click_at(app: &mut BratskApp, ctx: &egui::Context, pos: egui::Pos2) {
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_editor(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        let _ = render_editor(app, ctx, vec![pointer(true)]);
+        let _ = render_editor(app, ctx, vec![pointer(false)]);
+    }
+
+    fn click_text(app: &mut BratskApp, ctx: &egui::Context, label: &str) {
+        let (shapes, _) = render_editor(app, ctx, Vec::new());
+        let center = find_text_center(&shapes, label)
+            .unwrap_or_else(|| panic!("текст «{label}» не найден в редакторе: {}", rendered_text(&shapes)));
+        click_at(app, ctx, center);
+    }
+
+    fn type_uri(app: &mut BratskApp, ctx: &egui::Context, uri: &str) {
+        let (shapes, _) = render_editor(app, ctx, Vec::new());
+        let hint = find_hint_center(&shapes, HINT)
+            .unwrap_or_else(|| panic!("поле импорта URI не найдено: {}", rendered_text(&shapes)));
+        click_at(app, ctx, hint);
+        let _ = render_editor(app, ctx, vec![egui::Event::Text(uri.to_string())]);
+        let _ = render_editor(app, ctx, Vec::new());
+    }
+
+    fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<LogLine>) {
+        let buffer = LogBuffer::new(256);
+        let subscriber = tracing_subscriber::registry().with(buffer.layer());
+        let result = tracing::subscriber::with_default(subscriber, f);
+        (result, buffer.since(0))
+    }
+
+    #[test]
+    fn uri_import_fills_form_without_saving_until_save_is_confirmed() {
+        let rt = runtime();
+        let dir = TempDir::new("uri-import-no-save");
+        let settings = initial_settings();
+        let store = Arc::new(MemoryStore::default());
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, &dir, settings.clone(), store.clone());
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let _ = render_editor(&mut app, &ctx, Vec::new());
+
+        let uri = format!("socks5://alice:{SECRET}@[2001:db8::1]");
+        let (_, logs) = capture_logs(|| {
+            type_uri(&mut app, &ctx, &uri);
+            let before_apply = rendered_text(&render_editor(&mut app, &ctx, Vec::new()).0);
+            assert!(
+                !before_apply.contains(SECRET),
+                "поле импорта не должно показывать пароль: {before_apply}"
+            );
+            assert_eq!(
+                app.form.as_ref().unwrap().host,
+                "old.invalid",
+                "набор URI без нажатия «Заполнить» не должен менять форму"
+            );
+            click_text(&mut app, &ctx, "Заполнить");
+            let after_apply = rendered_text(&render_editor(&mut app, &ctx, Vec::new()).0);
+            assert!(!after_apply.contains(SECRET), "форма не должна показывать пароль: {after_apply}");
+            assert!(after_apply.contains("без сохранения"), "нет пояснения о несохранении: {after_apply}");
+        });
+        for line in &logs {
+            assert!(!line.message.contains(SECRET), "пароль попал в журнал: {line}");
+        }
+
+        let form = app.form.as_ref().expect("форма должна остаться открытой");
+        assert_eq!(form.kind, ProxyKind::Socks5);
+        assert_eq!(form.host, "2001:db8::1");
+        assert_eq!(form.port, "1080", "должен применяться порт по умолчанию для socks5");
+        assert_eq!(form.username, "alice");
+        assert_eq!(form.password, SECRET);
+        assert!(!form.show_password, "импортированный пароль должен быть скрыт");
+        assert_eq!(form.name, "исходный", "импорт URI не должен менять название профиля");
+        assert!(app.form_error.is_none(), "неожиданная ошибка формы: {:?}", app.form_error);
+        assert!(app.form_dirty(), "импорт должен оставлять несохранённые изменения формы");
+        assert_eq!(app.settings, settings, "импорт не должен менять подтверждённые настройки");
+        assert!(!path.exists(), "импорт не должен создавать settings.toml");
+        assert!(app.existing_saver().is_none(), "импорт не должен запускать фоновое сохранение");
+        let notice = app.notice.as_ref().expect("после импорта ожидается уведомление");
+        assert!(!notice.0.contains(SECRET), "уведомление раскрыло пароль: {}", notice.0);
+        assert!(notice.0.contains("Сохранить"), "уведомление должно напоминать о сохранении: {}", notice.0);
+
+        click_text(&mut app, &ctx, "Сохранить");
+        assert!(app.form_error.is_none(), "ошибка подтверждения формы: {:?}", app.form_error);
+        assert!(app.flush_settings(), "подтверждённое сохранение не завершилось");
+        let saved = &app.settings.profiles[0];
+        assert_eq!(saved.name, "исходный");
+        assert_eq!(saved.kind, ProxyKind::Socks5);
+        assert_eq!(saved.host, "2001:db8::1");
+        assert_eq!(saved.port, 1080);
+        assert_eq!(saved.username.as_deref(), Some("alice"));
+        assert_eq!(saved.password.as_deref(), Some(SECRET));
+        assert!(!saved.tls);
+        let file =
+            std::fs::read_to_string(&path).expect("settings.toml должен быть записан после подтверждения");
+        assert!(!file.contains(SECRET), "пароль не должен попадать в settings.toml: {file}");
+        assert!(file.contains("2001:db8::1"), "host не сохранён в settings.toml: {file}");
+        assert_eq!(
+            store.get(&profile_key("исходный")).unwrap().as_deref(),
+            Some(SECRET),
+            "пароль должен сохраняться в хранилище секретов после подтверждения"
+        );
+    }
+
+    #[test]
+    fn uri_import_into_new_profile_fills_https_fields_without_overwriting_existing() {
+        let rt = runtime();
+        let dir = TempDir::new("uri-import-new-profile");
+        let settings = initial_settings();
+        let store = Arc::new(MemoryStore::default());
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, &dir, settings.clone(), store);
+        app.selected = None;
+        app.form = Some(ProfileForm::new_profile(&app.settings.profiles));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let _ = render_editor(&mut app, &ctx, Vec::new());
+
+        type_uri(&mut app, &ctx, &format!("https://newuser:{SECRET}@proxy.example"));
+        click_text(&mut app, &ctx, "Заполнить");
+        let form = app.form.as_ref().expect("новая форма должна остаться открытой");
+        assert_eq!(form.original_name, None);
+        assert_eq!(form.name, "Профиль 2", "импорт не должен менять имя нового профиля");
+        assert_eq!(form.kind, ProxyKind::Http);
+        assert_eq!(form.host, "proxy.example");
+        assert_eq!(form.port, "443", "для https:// должен применяться порт 443");
+        assert_eq!(form.username, "newuser");
+        assert_eq!(form.password, SECRET);
+        assert!(form.tls, "https:// должен включать TLS до прокси");
+        assert!(!form.show_password);
+        assert_eq!(app.settings, settings, "до подтверждения настройки не меняются");
+        assert_eq!(app.settings.profiles.len(), 1);
+        assert!(!path.exists(), "до подтверждения файл настроек не создаётся");
+        assert!(app.existing_saver().is_none(), "до подтверждения сохранение не запускается");
+        let text = rendered_text(&render_editor(&mut app, &ctx, Vec::new()).0);
+        assert!(!text.contains(SECRET), "пароль не должен показываться в форме: {text}");
+
+        click_text(&mut app, &ctx, "Сохранить");
+        assert!(app.form_error.is_none(), "ошибка подтверждения формы: {:?}", app.form_error);
+        assert!(app.flush_settings(), "подтверждённое сохранение не завершилось");
+        assert_eq!(app.settings.profiles.len(), 2, "подтверждение должно добавить новый профиль");
+        assert_eq!(app.settings.profiles[0].host, "old.invalid", "исходный профиль не должен меняться");
+        assert_eq!(app.settings.profiles[0].password.as_deref(), Some(OLD_SECRET));
+        let added = &app.settings.profiles[1];
+        assert_eq!(added.kind, ProxyKind::Http);
+        assert_eq!(added.host, "proxy.example");
+        assert_eq!(added.port, 443);
+        assert_eq!(added.username.as_deref(), Some("newuser"));
+        assert_eq!(added.password.as_deref(), Some(SECRET));
+        assert!(added.tls);
+    }
+
+    #[test]
+    fn invalid_uri_import_keeps_form_settings_and_shows_secret_free_error() {
+        let rt = runtime();
+        let dir = TempDir::new("uri-import-error");
+        let settings = initial_settings();
+        let store = Arc::new(MemoryStore::default());
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, &dir, settings.clone(), store);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let _ = render_editor(&mut app, &ctx, Vec::new());
+        let before = app.form.clone().expect("исходная форма");
+
+        let bad = format!("http://alice:{SECRET}@proxy.example:0");
+        let (_, logs) = capture_logs(|| {
+            type_uri(&mut app, &ctx, &bad);
+            click_text(&mut app, &ctx, "Заполнить");
+            let text = rendered_text(&render_editor(&mut app, &ctx, Vec::new()).0);
+            let err = app.form_error.as_ref().expect("ошибочный URI должен показывать ошибку");
+            assert!(text.contains(err.as_str()), "ошибка не показана в редакторе: {text}");
+            assert!(!text.contains(SECRET), "интерфейс раскрыл пароль: {text}");
+        });
+        for line in &logs {
+            assert!(!line.message.contains(SECRET), "пароль попал в журнал: {line}");
+        }
+
+        assert_eq!(app.form.as_ref(), Some(&before), "ошибочный импорт не должен менять форму");
+        let err = app.form_error.as_ref().unwrap();
+        assert!(!err.contains(SECRET), "ошибка раскрыла пароль: {err}");
+        assert!(!err.contains("http://"), "ошибка раскрыла URI: {err}");
+        assert_eq!(app.settings, settings, "ошибочный импорт не должен менять настройки");
+        assert!(!path.exists(), "ошибочный импорт не должен писать settings.toml");
+        assert!(app.existing_saver().is_none(), "ошибочный импорт не должен запускать сохранение");
+        assert!(!app.form_dirty(), "при ошибке форма должна оставаться прежней");
+    }
+}
