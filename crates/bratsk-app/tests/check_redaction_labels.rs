@@ -47,6 +47,7 @@ fn profile(host: &str, port: u16, username: &str, password: &str) -> ProxyProfil
         tls: false,
         tls_server_name: None,
         tls_ca_file: None,
+        tls_split: true,
     }
 }
 

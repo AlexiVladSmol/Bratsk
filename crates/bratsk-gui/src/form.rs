@@ -138,4 +138,23 @@ mod tests {
         u.host = "http://proxy".into();
         assert!(u.to_profile(&[]).is_err());
     }
+
+    #[test]
+    fn tls_split_false_survives_form_roundtrip() {
+        let mut f = ProfileForm::new_profile(&[]);
+        f.host = "127.0.0.1".into();
+        let default_profile = f.to_profile(&[]).unwrap();
+        assert!(
+            default_profile.tls_split,
+            "новый профиль должен сохранять прежнее поведение — деление включено"
+        );
+
+        f.tls_split = false;
+        let disabled = f.to_profile(&[]).unwrap();
+        assert!(!disabled.tls_split);
+        let restored = ProfileForm::from_profile(&disabled);
+        assert!(!restored.tls_split, "форма редактирования потеряла tls_split = false");
+        let roundtripped = restored.to_profile(std::slice::from_ref(&disabled)).unwrap();
+        assert!(!roundtripped.tls_split, "повторное сохранение формы вернуло tls_split = true");
+    }
 }

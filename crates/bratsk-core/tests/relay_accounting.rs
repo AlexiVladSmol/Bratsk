@@ -80,6 +80,7 @@ fn profile(kind: ProxyKind, addr: SocketAddr) -> ProxyProfile {
         tls: false,
         tls_server_name: None,
         tls_ca_file: None,
+        tls_split: true,
     }
 }
 
@@ -1116,6 +1117,7 @@ async fn tls_shutdown_error_after_complete_transfer_is_classified_separately() {
                 tls: true,
                 tls_server_name: Some("localhost".into()),
                 tls_ca_file: Some(PathBuf::from(ca_file.path())),
+                tls_split: true,
             };
             let mut h = start_local_profile(p).await;
             let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
@@ -1208,6 +1210,7 @@ async fn tls_shutdown_error_on_empty_tunnel_stays_non_fatal() {
                 tls: true,
                 tls_server_name: Some("localhost".into()),
                 tls_ca_file: Some(PathBuf::from(ca_file.path())),
+                tls_split: true,
             };
             let mut h = start_local_profile(p).await;
             let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
@@ -1671,6 +1674,7 @@ async fn protected_proxy_keeps_current_nested_tls_split_and_counts() {
                 tls: true,
                 tls_server_name: Some("localhost".into()),
                 tls_ca_file: Some(PathBuf::from(ca_file.path())),
+                tls_split: true,
             };
             let mut h = start_local_profile(profile).await;
             let mut c = open_tunnel(h.local, origin_addr, inbound).await;

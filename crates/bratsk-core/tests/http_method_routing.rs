@@ -40,6 +40,7 @@ async fn start_local(
         tls: false,
         tls_server_name: None,
         tls_ca_file: None,
+        tls_split: true,
     };
     let up = Arc::new(Upstream::new(profile, Arc::new(DirectDialer::default())).unwrap());
     let proxy = LocalProxy::new(up);

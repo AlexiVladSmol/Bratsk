@@ -44,6 +44,7 @@ fn proxy_profile(kind: ProxyKind, addr: SocketAddr, creds: Option<(&str, &str)>)
         tls: false,
         tls_server_name: None,
         tls_ca_file: None,
+        tls_split: true,
     }
 }
 

@@ -1553,6 +1553,7 @@ pub(crate) mod test_support {
                 tls: false,
                 tls_server_name: None,
                 tls_ca_file: None,
+                tls_split: true,
             }],
             ..Settings::default()
         }
@@ -2877,6 +2878,7 @@ mod external_access_tests {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }
     }
 
@@ -3395,6 +3397,7 @@ mod check_report_tests {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }
     }
 
@@ -3517,6 +3520,7 @@ mod p1_6_tests {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }
     }
 
