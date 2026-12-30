@@ -1,11 +1,251 @@
 //! Форма редактирования профиля: строки как ввёл пользователь + проверка.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use bratsk_core::{ProxyKind, ProxyProfile};
 
+/// Разобранные из URI поля профиля. Пароль не показывается в отладочном выводе.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProxyUri {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub tls: bool,
+}
+
+impl fmt::Debug for ProxyUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyUri")
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+/// Разбирает URI прокси `http://`, `https://` или `socks5://`.
+///
+/// Поддерживаются IPv6 в квадратных скобках, процентное кодирование логина,
+/// пароля и адреса, а также порт по умолчанию для схемы. Текст ошибки не
+/// содержит исходный URI и секреты.
+pub fn parse_proxy_uri(input: &str) -> Result<ProxyUri, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("вставьте URI прокси, например http://user:pass@10.0.0.5:3128".into());
+    }
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URI прокси не должен содержать пробелы и управляющие символы".into());
+    }
+    let Some((scheme_raw, rest)) = s.split_once("://") else {
+        return Err("URI прокси должен начинаться со схемы http://, https:// или socks5://".into());
+    };
+    if scheme_raw.is_empty()
+        || !scheme_raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Err("URI прокси должен начинаться со схемы http://, https:// или socks5://".into());
+    }
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let (kind, tls, default_port) = match scheme.as_str() {
+        "http" => (ProxyKind::Http, false, 80),
+        "https" => (ProxyKind::Http, true, 443),
+        "socks5" => (ProxyKind::Socks5, false, 1080),
+        _ => return Err("поддерживаются только URI http://, https:// и socks5://".into()),
+    };
+
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if !(tail.is_empty() || tail == "/") {
+        return Err("URI прокси не должен содержать путь, параметры или фрагмент".into());
+    }
+    if authority.is_empty() {
+        return Err("в URI прокси не указан адрес сервера".into());
+    }
+
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, authority),
+    };
+    if hostport.is_empty() {
+        return Err("в URI прокси не указан адрес сервера".into());
+    }
+    let (host, port) = parse_host_port(hostport, default_port)?;
+    let (username, password) = match userinfo {
+        Some(raw) => parse_userinfo(raw, kind)?,
+        None => (None, None),
+    };
+
+    Ok(ProxyUri { kind, host, port, username, password, tls })
+}
+
+fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), String> {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let close =
+            rest.find(']').ok_or_else(|| "не закрыта квадратная скобка в IPv6-адресе URI".to_string())?;
+        let raw_host = &rest[..close];
+        let after = &rest[close + 1..];
+        if raw_host.is_empty() {
+            return Err("пустой IPv6-адрес в URI прокси".into());
+        }
+        let host = percent_decode(raw_host, "адресе")?;
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err("некорректный IPv6-адрес в URI прокси".into());
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(raw_port) = after.strip_prefix(':') {
+            parse_port(raw_port)?
+        } else {
+            return Err("после IPv6-адреса в URI прокси ожидается «:порт»".into());
+        };
+        return Ok((host, port));
+    }
+    if hostport.contains('[') || hostport.contains(']') {
+        return Err("некорректные квадратные скобки в адресе URI прокси".into());
+    }
+    let (raw_host, port) = match hostport.rsplit_once(':') {
+        Some((host, raw_port)) => {
+            if host.contains(':') {
+                return Err("IPv6-адрес в URI прокси указывается в квадратных скобках".into());
+            }
+            (host, parse_port(raw_port)?)
+        }
+        None => (hostport, default_port),
+    };
+    if raw_host.is_empty() {
+        return Err("в URI прокси не указан адрес сервера".into());
+    }
+    let host = percent_decode(raw_host, "адресе")?;
+    validate_host(&host)?;
+    Ok((host, port))
+}
+
+fn parse_port(raw: &str) -> Result<u16, String> {
+    let err = || "порт в URI прокси — число от 1 до 65535".to_string();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err());
+    }
+    let port: u16 = raw.parse().map_err(|_| err())?;
+    if port == 0 {
+        return Err(err());
+    }
+    Ok(port)
+}
+
+fn validate_host(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 255 {
+        return Err("некорректный адрес прокси в URI".into());
+    }
+    if host.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']' | ':' | '%')
+    }) {
+        return Err("некорректный адрес прокси в URI".into());
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err("некорректный IPv4-адрес в URI прокси".into());
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return Err("некорректный адрес прокси в URI".into());
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return Err("некорректный адрес прокси в URI".into());
+        }
+        if !label.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            return Err("некорректный адрес прокси в URI".into());
+        }
+    }
+    Ok(())
+}
+
+fn parse_userinfo(raw: &str, kind: ProxyKind) -> Result<(Option<String>, Option<String>), String> {
+    if raw.is_empty() {
+        return Err("пустые учётные данные в URI прокси".into());
+    }
+    let (user_raw, pass_raw) = match raw.split_once(':') {
+        Some((user, pass)) => (user, Some(pass)),
+        None => (raw, None),
+    };
+    let username = percent_decode(user_raw, "логине")?;
+    if username.trim().is_empty() {
+        return Err("в URI прокси не указан логин".into());
+    }
+    if username.chars().any(|c| c.is_control()) {
+        return Err("некорректный логин в URI прокси".into());
+    }
+    if username != username.trim() {
+        return Err("логин в URI прокси не должен начинаться или заканчиваться пробелом".into());
+    }
+    let password = match pass_raw {
+        Some(raw_password) => {
+            let value = percent_decode(raw_password, "пароле")?;
+            if value.chars().any(|c| c.is_control()) {
+                return Err("некорректный пароль в URI прокси".into());
+            }
+            (!value.is_empty()).then_some(value)
+        }
+        None => None,
+    };
+    if kind == ProxyKind::Socks5
+        && (username.len() > 255 || password.as_deref().is_some_and(|p| p.len() > 255))
+    {
+        return Err("для SOCKS5 логин и пароль не должны быть длиннее 255 байт".into());
+    }
+    Ok((Some(username), password))
+}
+
+fn percent_decode(input: &str, field: &str) -> Result<String, String> {
+    if !input.contains('%') {
+        return Ok(input.to_string());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(format!("некорректное процентное кодирование в {field} URI прокси"));
+            }
+            let Some(hi) = hex_value(bytes[i + 1]) else {
+                return Err(format!("некорректное процентное кодирование в {field} URI прокси"));
+            };
+            let Some(lo) = hex_value(bytes[i + 2]) else {
+                return Err(format!("некорректное процентное кодирование в {field} URI прокси"));
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("некорректная UTF-8 последовательность в {field} URI прокси"))
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 /// Результат применения выбора файла в диалоге.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CaSelection {
@@ -90,7 +330,7 @@ pub(crate) fn apply_ca_selection(form: &mut ProfileForm, choice: Option<PathBuf>
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ProfileForm {
     /// Имя профиля до редактирования (`None` — новый профиль).
     pub original_name: Option<String>,
@@ -105,6 +345,25 @@ pub struct ProfileForm {
     pub tls_server_name: String,
     pub tls_ca_file: String,
     pub tls_split: bool,
+}
+
+impl fmt::Debug for ProfileForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileForm")
+            .field("original_name", &self.original_name)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &(!self.password.is_empty()).then_some("***"))
+            .field("show_password", &self.show_password)
+            .field("tls", &self.tls)
+            .field("tls_server_name", &self.tls_server_name)
+            .field("tls_ca_file", &self.tls_ca_file)
+            .field("tls_split", &self.tls_split)
+            .finish()
+    }
 }
 
 impl ProfileForm {
@@ -193,6 +452,24 @@ impl ProfileForm {
         p.validate().map_err(|e| e.to_string())?;
         Ok(p)
     }
+
+    /// Заполняет поля профиля из URI (`http://`, `https://`, `socks5://`) без
+    /// сохранения настроек. При ошибке форма остаётся прежней. Поля, которых
+    /// нет в URI (имя в сертификате и путь к CA-файлу), очищаются, чтобы не
+    /// переносить их от прежнего сервера.
+    pub fn apply_proxy_uri(&mut self, input: &str) -> Result<(), String> {
+        let parsed = parse_proxy_uri(input)?;
+        self.kind = parsed.kind;
+        self.host = parsed.host;
+        self.port = parsed.port.to_string();
+        self.username = parsed.username.unwrap_or_default();
+        self.password = parsed.password.unwrap_or_default();
+        self.show_password = false;
+        self.tls = parsed.tls;
+        self.tls_server_name.clear();
+        self.tls_ca_file.clear();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +547,305 @@ mod tests {
             assert_eq!(roundtripped.tls_split, split);
             assert!(roundtripped.effective_tls_split());
         }
+    }
+
+    #[test]
+    fn parse_proxy_uri_parses_schemes_defaults_and_explicit_ports() {
+        let http = parse_proxy_uri("http://proxy.example:3128").unwrap();
+        assert_eq!(http.kind, ProxyKind::Http);
+        assert_eq!(http.host, "proxy.example");
+        assert_eq!(http.port, 3128);
+        assert_eq!(http.username, None);
+        assert_eq!(http.password, None);
+        assert!(!http.tls);
+
+        let https = parse_proxy_uri("  HTTPS://alice:secret@proxy.example:8443/  ").unwrap();
+        assert_eq!(https.kind, ProxyKind::Http);
+        assert_eq!(https.host, "proxy.example");
+        assert_eq!(https.port, 8443);
+        assert_eq!(https.username.as_deref(), Some("alice"));
+        assert_eq!(https.password.as_deref(), Some("secret"));
+        assert!(https.tls);
+
+        let socks = parse_proxy_uri("socks5://bob:pw@10.0.0.6:1080").unwrap();
+        assert_eq!(socks.kind, ProxyKind::Socks5);
+        assert_eq!(socks.host, "10.0.0.6");
+        assert_eq!(socks.port, 1080);
+        assert_eq!(socks.username.as_deref(), Some("bob"));
+        assert_eq!(socks.password.as_deref(), Some("pw"));
+        assert!(!socks.tls);
+
+        assert_eq!(parse_proxy_uri("http://proxy.example").unwrap().port, 80);
+        assert_eq!(parse_proxy_uri("http://proxy.example/").unwrap().port, 80);
+        let https_default = parse_proxy_uri("https://proxy.example").unwrap();
+        assert_eq!(https_default.port, 443);
+        assert!(https_default.tls);
+        let socks_default = parse_proxy_uri("socks5://proxy.example").unwrap();
+        assert_eq!(socks_default.port, 1080);
+        assert!(!socks_default.tls);
+    }
+
+    #[test]
+    fn parse_proxy_uri_supports_bracketed_ipv6_with_default_and_explicit_ports() {
+        let cases = [
+            ("http://[2001:db8::1]:3128", ProxyKind::Http, "2001:db8::1", 3128, false),
+            ("https://[2001:db8::1]", ProxyKind::Http, "2001:db8::1", 443, true),
+            ("socks5://user:pass@[::1]:1080", ProxyKind::Socks5, "::1", 1080, false),
+            ("socks5://[::1]/", ProxyKind::Socks5, "::1", 1080, false),
+            ("http://[::ffff:192.0.2.1]:8080", ProxyKind::Http, "::ffff:192.0.2.1", 8080, false),
+            ("http://[2001:DB8::1]", ProxyKind::Http, "2001:DB8::1", 80, false),
+        ];
+        for (uri, kind, host, port, tls) in cases {
+            let parsed = parse_proxy_uri(uri).unwrap_or_else(|e| panic!("{uri}: {e}"));
+            assert_eq!(parsed.kind, kind, "{uri}");
+            assert_eq!(parsed.host, host, "{uri}");
+            assert_eq!(parsed.port, port, "{uri}");
+            assert_eq!(parsed.tls, tls, "{uri}");
+        }
+
+        let with_creds = parse_proxy_uri("http://user:pass@[2001:db8::1]:8080").unwrap();
+        assert_eq!(with_creds.host, "2001:db8::1");
+        assert_eq!(with_creds.port, 8080);
+        assert_eq!(with_creds.username.as_deref(), Some("user"));
+        assert_eq!(with_creds.password.as_deref(), Some("pass"));
+
+        for bad in [
+            "http://2001:db8::1:3128",
+            "http://[2001:db8::1",
+            "http://[2001:db8::1]]",
+            "http://[]:3128",
+            "http://[2001:db8::zz]:3128",
+            "http://[2001:db8::1]extra",
+            "http://[2001:db8::1]3128",
+            "http://[2001:db8::1]:",
+            "http://[2001:db8::1]:0",
+            "http://[2001:db8::1]:65536",
+            "http://user:pass@[::1",
+            "http://user:pass@[::1]junk",
+        ] {
+            assert!(parse_proxy_uri(bad).is_err(), "IPv6-URI должен быть отклонён: {bad}");
+        }
+    }
+
+    #[test]
+    fn parse_proxy_uri_percent_decodes_credentials_and_host() {
+        let uri = parse_proxy_uri("socks5://us%65r:p%40ss%3A%2F%20%D0%BF@ex%61mple.com:1080").unwrap();
+        assert_eq!(uri.username.as_deref(), Some("user"));
+        assert_eq!(uri.password.as_deref(), Some("p@ss:/ п"));
+        assert_eq!(uri.host, "example.com");
+
+        let ipv4 = parse_proxy_uri("http://127%2E0%2E0%2E1:3128").unwrap();
+        assert_eq!(ipv4.host, "127.0.0.1");
+
+        let ipv6 = parse_proxy_uri("http://[2001%3Adb8%3A%3A1]").unwrap();
+        assert_eq!(ipv6.host, "2001:db8::1");
+
+        let colon_in_user = parse_proxy_uri("http://a%3Ab:c:d@proxy.example").unwrap();
+        assert_eq!(colon_in_user.username.as_deref(), Some("a:b"));
+        assert_eq!(colon_in_user.password.as_deref(), Some("c:d"));
+
+        let encoded_at = parse_proxy_uri("http://user:p%40ss@proxy.example").unwrap();
+        assert_eq!(encoded_at.password.as_deref(), Some("p@ss"));
+        assert_eq!(encoded_at.host, "proxy.example");
+
+        for bad in [
+            "http://user:pass%@proxy.example",
+            "http://user:pass%2@proxy.example",
+            "http://user:pass%GG@proxy.example",
+            "http://user:pass%FF@proxy.example",
+            "http://user%ZZ:pass@proxy.example",
+            "http://host%GG.example",
+            "http://host%2Fevil.example",
+            "http://host%00.example",
+            "http://[2001:db8::1%ZZ]",
+        ] {
+            assert!(parse_proxy_uri(bad).is_err(), "некорректный процент должен быть отклонён: {bad}");
+        }
+    }
+
+    #[test]
+    fn parse_proxy_uri_validates_credentials_hosts_paths_and_ports() {
+        let user_only = parse_proxy_uri("http://alice@proxy.example:3128").unwrap();
+        assert_eq!(user_only.username.as_deref(), Some("alice"));
+        assert_eq!(user_only.password, None);
+
+        let empty_pass = parse_proxy_uri("http://alice:@proxy.example").unwrap();
+        assert_eq!(empty_pass.username.as_deref(), Some("alice"));
+        assert_eq!(empty_pass.password, None);
+
+        let spaced_pass = parse_proxy_uri("http://alice:%20@proxy.example").unwrap();
+        assert_eq!(spaced_pass.password.as_deref(), Some(" "));
+
+        let trailing_dot = parse_proxy_uri("http://proxy.example.").unwrap();
+        assert_eq!(trailing_dot.host, "proxy.example.");
+        let underscored = parse_proxy_uri("http://my-proxy_1.example").unwrap();
+        assert_eq!(underscored.host, "my-proxy_1.example");
+
+        assert_eq!(parse_proxy_uri("http://proxy.example:1").unwrap().port, 1);
+        assert_eq!(parse_proxy_uri("http://proxy.example:65535").unwrap().port, 65535);
+        assert_eq!(parse_proxy_uri("http://127.0.0.1:3128").unwrap().host, "127.0.0.1");
+
+        let max_label = format!("http://{}.example", "a".repeat(63));
+        assert_eq!(parse_proxy_uri(&max_label).unwrap().host, format!("{}.example", "a".repeat(63)));
+
+        for bad in [
+            "",
+            "   ",
+            "proxy.example:3128",
+            "http//proxy.example:3128",
+            "://proxy.example:3128",
+            "ftp://proxy.example:21",
+            "socks4://proxy.example:1080",
+            "socks5h://proxy.example:1080",
+            "http://",
+            "http:///",
+            "http:///path",
+            "http://:3128",
+            "http://@proxy.example:3128",
+            "http://user:pass@:3128",
+            "http://proxy.example:3128/path",
+            "http://proxy.example?x=1",
+            "http://proxy.example#frag",
+            "http://proxy.example:3128//",
+            "http://proxy.example:3128?x=1",
+            "http://proxy.example:3128#frag",
+            "http://proxy.example:0",
+            "http://proxy.example:65536",
+            "http://proxy.example:999999999999999999999",
+            "http://proxy.example:-1",
+            "http://proxy.example:+3128",
+            "http://proxy.example:abc",
+            "http://proxy.example:",
+            "http://proxy.example:80abc",
+            "http://user :pass@proxy.example",
+            "http://user:pass@proxy example",
+            "http://exa\tmple.com",
+            "http://user:pass%00@proxy.example",
+            "http://user%0A:pass@proxy.example",
+            "http://%20@proxy.example",
+            "http://%20alice%20@proxy.example",
+            "http://:pass@proxy.example",
+            "http://user@:3128",
+            "http://999.1.1.1:3128",
+            "http://1.2.3:3128",
+            "http://1.2.3.4.5:3128",
+            "http://host..example:3128",
+            "http://.host.example:3128",
+            "http://host..",
+            "http://-host.example:3128",
+            "http://host-.example:3128",
+            "http://host:3128\u{0007}",
+            &format!("http://{}.example", "a".repeat(64)),
+            &format!("http://{}", "a".repeat(256)),
+        ] {
+            assert!(parse_proxy_uri(bad).is_err(), "ошибочный URI должен быть отклонён: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_proxy_uri_enforces_socks5_credential_length_limit() {
+        let u255 = "u".repeat(255);
+        let p255 = "p".repeat(255);
+        let ok = parse_proxy_uri(&format!("socks5://{u255}:{p255}@proxy.example:1080")).unwrap();
+        assert_eq!(ok.username.as_deref(), Some(u255.as_str()));
+        assert_eq!(ok.password.as_deref(), Some(p255.as_str()));
+
+        let u256 = "u".repeat(256);
+        let p256 = "p".repeat(256);
+        assert!(parse_proxy_uri(&format!("socks5://{u256}:p@proxy.example")).is_err());
+        assert!(parse_proxy_uri(&format!("socks5://u:{p256}@proxy.example")).is_err());
+        assert!(
+            parse_proxy_uri(&format!("http://{u256}:{p256}@proxy.example")).is_ok(),
+            "ограничение 255 байт относится к SOCKS5, а не к HTTP"
+        );
+    }
+
+    #[test]
+    fn proxy_uri_errors_and_debug_do_not_expose_passwords() {
+        const SECRET: &str = "synthetic-67-uri-secret";
+        let uri = parse_proxy_uri(&format!("socks5://user:{SECRET}@[2001:db8::1]:1080")).unwrap();
+        let debug = format!("{uri:?}");
+        assert!(!debug.contains(SECRET), "Debug ProxyUri раскрыл пароль: {debug}");
+        assert!(debug.contains("***"), "Debug ProxyUri должен явно маскировать пароль: {debug}");
+
+        let mut form = ProfileForm::new_profile(&[]);
+        form.apply_proxy_uri(&format!("https://user:{SECRET}@proxy.example:8443")).unwrap();
+        let form_debug = format!("{form:?}");
+        assert!(!form_debug.contains(SECRET), "Debug ProfileForm раскрыл пароль: {form_debug}");
+        assert!(form_debug.contains("***"), "Debug ProfileForm должен явно маскировать пароль: {form_debug}");
+
+        for bad in [
+            format!("http://user:{SECRET}@proxy.example:0"),
+            format!("http://user:{SECRET}%ZZ@proxy.example"),
+            format!("http://user:{SECRET}@proxy example"),
+            format!("http://user:{SECRET}@[2001:db8::1"),
+            format!("http://user:{SECRET}@proxy.example/path"),
+            format!("socks5://user:{}@proxy.example", "p".repeat(256)),
+            format!("http://user:%0A{SECRET}@proxy.example"),
+        ] {
+            let err = parse_proxy_uri(&bad).unwrap_err();
+            assert!(!err.contains(SECRET), "ошибка разбора раскрыла пароль: {err}");
+            assert!(!err.contains("http://") && !err.contains("socks5://"), "ошибка раскрыла URI: {err}");
+        }
+    }
+
+    #[test]
+    fn apply_proxy_uri_updates_form_and_keeps_it_unchanged_on_error() {
+        let mut form = ProfileForm::new_profile(&[]);
+        form.name = "Мой профиль".into();
+        form.kind = ProxyKind::Socks5;
+        form.host = "old.example".into();
+        form.port = "9999".into();
+        form.username = "olduser".into();
+        form.password = "old-secret".into();
+        form.show_password = true;
+        form.tls = true;
+        form.tls_server_name = "old.example".into();
+        form.tls_ca_file = "/tmp/old-ca.pem".into();
+        form.tls_split = false;
+        let before = form.clone();
+
+        let err = form.apply_proxy_uri("http://user:secret@bad host:3128").unwrap_err();
+        assert!(!err.contains("secret"), "ошибка формы раскрыла пароль: {err}");
+        assert_eq!(form, before, "ошибка импорта не должна менять форму");
+
+        form.apply_proxy_uri("https://alice:s%40cret@[2001:db8::1]:8443").unwrap();
+        assert_eq!(form.name, "Мой профиль");
+        assert_eq!(form.original_name, None);
+        assert_eq!(form.kind, ProxyKind::Http);
+        assert_eq!(form.host, "2001:db8::1");
+        assert_eq!(form.port, "8443");
+        assert_eq!(form.username, "alice");
+        assert_eq!(form.password, "s@cret");
+        assert!(!form.show_password, "импорт не должен оставлять пароль открытым");
+        assert!(form.tls);
+        assert_eq!(
+            form.tls_server_name, "",
+            "импорт URI должен сбрасывать имя в сертификате старого сервера"
+        );
+        assert_eq!(form.tls_ca_file, "", "импорт URI должен сбрасывать путь CA старого сервера");
+        let profile = form.to_profile(&[]).unwrap();
+        assert_eq!(profile.kind, ProxyKind::Http);
+        assert_eq!(profile.host, "2001:db8::1");
+        assert_eq!(profile.port, 8443);
+        assert_eq!(profile.username.as_deref(), Some("alice"));
+        assert_eq!(profile.password.as_deref(), Some("s@cret"));
+        assert!(profile.tls);
+        assert!(profile.effective_tls_split());
+
+        // Последующий импорт без учётных данных очищает прежние логин, пароль и TLS.
+        form.apply_proxy_uri("socks5://proxy.example").unwrap();
+        assert_eq!(form.kind, ProxyKind::Socks5);
+        assert_eq!(form.host, "proxy.example");
+        assert_eq!(form.port, "1080");
+        assert_eq!(form.username, "");
+        assert_eq!(form.password, "");
+        assert!(!form.tls);
+        assert!(!form.show_password);
+        let profile = form.to_profile(&[]).unwrap();
+        assert_eq!(profile.username, None);
+        assert_eq!(profile.password, None);
+        assert!(!profile.tls);
     }
 
     // ---------- #77: выбор и быстрая проверка CA-файла ----------
