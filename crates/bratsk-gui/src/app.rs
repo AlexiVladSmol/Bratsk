@@ -796,10 +796,12 @@ impl BratskApp {
                         0.0,
                         fmt(ui.visuals().weak_text_color()),
                     );
-                    let r = ui.add_sized(
-                        [ui.available_width(), 38.0],
-                        egui::Button::selectable(self.selected == Some(i), text),
-                    );
+                    let selected = self.selected == Some(i);
+                    let mut button = egui::Button::selectable(selected, text);
+                    if selected {
+                        button = button.fill(palette.selected_bg);
+                    }
+                    let r = ui.add_sized([ui.available_width(), 38.0], button);
                     if r.clicked() {
                         clicked = Some(i);
                     }

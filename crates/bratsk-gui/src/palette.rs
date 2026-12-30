@@ -27,6 +27,10 @@ pub(crate) struct Palette {
     pub(crate) on_fill: Color32,
     /// Подложка бейджа предупреждения/незавершённого раздела.
     pub(crate) warning_bg: Color32,
+    /// Фон выбранной строки списка профилей. Подобран так, чтобы все
+    /// семантические цвета (success, warning, error, muted) сохраняли на нём
+    /// контраст не ниже 4,5:1 в соответствующей теме.
+    pub(crate) selected_bg: Color32,
 }
 
 /// Светлая тема: тёмные насыщенные оттенки на фоне #f8f8f8.
@@ -40,6 +44,7 @@ pub(crate) const LIGHT: Palette = Palette {
     neutral_fill: Color32::from_rgb(0x57, 0x60, 0x6a),
     on_fill: Color32::WHITE,
     warning_bg: Color32::from_rgb(0xff, 0xf4, 0xce),
+    selected_bg: Color32::from_rgb(0xdc, 0xe8, 0xf5),
 };
 
 /// Тёмная тема: светлые оттенки на фоне #1b1b1b.
@@ -53,6 +58,7 @@ pub(crate) const DARK: Palette = Palette {
     neutral_fill: Color32::from_rgb(0x63, 0x6c, 0x78),
     on_fill: Color32::WHITE,
     warning_bg: Color32::from_rgb(0x3a, 0x2d, 0x12),
+    selected_bg: Color32::from_rgb(0x1c, 0x34, 0x44),
 };
 
 impl Palette {
