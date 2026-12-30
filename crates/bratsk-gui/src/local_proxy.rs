@@ -12,18 +12,18 @@ use bratsk_core::inbound::system_proxy_addr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shell {
     Posix,
-    PowerShell,
+    Pwsh,
     Cmd,
     Fish,
 }
 
 impl Shell {
-    pub(crate) const ALL: [Shell; 4] = [Shell::Posix, Shell::PowerShell, Shell::Cmd, Shell::Fish];
+    pub(crate) const ALL: [Shell; 4] = [Shell::Posix, Shell::Pwsh, Shell::Cmd, Shell::Fish];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Shell::Posix => "bash / zsh / sh",
-            Shell::PowerShell => "PowerShell",
+            Shell::Pwsh => "PowerShell",
             Shell::Cmd => "cmd.exe",
             Shell::Fish => "fish",
         }
@@ -60,7 +60,7 @@ pub(crate) fn env_lines(listen: SocketAddr, shell: Shell) -> String {
              export HTTPS_PROXY=\"{http}\"\n\
              export ALL_PROXY=\"{socks}\""
         ),
-        Shell::PowerShell => format!(
+        Shell::Pwsh => format!(
             "$env:HTTP_PROXY = \"{http}\"\n\
              $env:HTTPS_PROXY = \"{http}\"\n\
              $env:ALL_PROXY = \"{socks}\""
