@@ -5,6 +5,7 @@
 mod app;
 mod form;
 mod local_proxy;
+mod palette;
 mod util;
 
 use std::io;
@@ -13,14 +14,10 @@ use std::sync::Arc;
 
 use bratsk_app::settings::{backup_path, corrupt_backup_path, pending_path};
 use bratsk_app::{default_secret_store, Engine, LogBuffer, SecretStore, Settings};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use tracing::{error, info, warn};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
-
-const RED: Color32 = Color32::from_rgb(0xd1, 0x3b, 0x3b);
-const YELLOW: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
-const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
 
 fn path_present(path: &Path) -> bool {
     path.try_exists().unwrap_or_default()
@@ -115,10 +112,10 @@ impl RecoveryApp {
     ) -> Self {
         shutdown.attach(&cc.egui_ctx);
         cc.egui_ctx.set_pixels_per_point(cc.egui_ctx.pixels_per_point().max(1.0));
-        let mut style = (*cc.egui_ctx.global_style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 4.0);
-        cc.egui_ctx.set_global_style(style);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        });
         let flags = read_recovery_flags(&settings_path);
         store_recovery_flags(&cc.egui_ctx, &settings_path, flags);
         Self {
@@ -224,7 +221,8 @@ impl RecoveryApp {
     }
 
     fn recovery_ui(&mut self, ui: &mut egui::Ui) {
-        ui.colored_label(RED, RichText::new("Не удалось безопасно загрузить настройки.").strong());
+        let palette = palette::current(ui);
+        ui.colored_label(palette.error, RichText::new("Не удалось безопасно загрузить настройки.").strong());
         ui.add_space(4.0);
         ui.label(
             "Файл настроек повреждён или прошлое сохранение было прервано. Профили, пароли и файл \
@@ -254,7 +252,7 @@ impl RecoveryApp {
 
         if let Some(notice) = &self.notice {
             ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(notice).color(RED)).wrap());
+            ui.add(egui::Label::new(RichText::new(notice).color(palette.error)).wrap());
         }
 
         ui.add_space(8.0);
@@ -315,6 +313,7 @@ impl RecoveryApp {
     }
 
     fn confirm_ui(&mut self, ui: &mut egui::Ui, action: RecoveryAction) {
+        let palette = palette::current(ui);
         let flags = self.cached_flags(ui.ctx());
         let marker = flags.marker;
         let backup = flags.backup;
@@ -329,7 +328,7 @@ impl RecoveryApp {
                     ));
                 } else {
                     ui.colored_label(
-                        YELLOW,
+                        palette.warning,
                         format!(
                             "Резервная копия {} не найдена — будут возвращены настройки по \
                              умолчанию.",
@@ -346,7 +345,7 @@ impl RecoveryApp {
                     pending_path(&self.settings_path).display()
                 ));
                 ui.colored_label(
-                    RED,
+                    palette.error,
                     "Внимание: затронутые пароли при восстановлении удаляются из хранилища \
                      паролей, и их потребуется ввести повторно. Неизменённые профили сохранят \
                      свои пароли.",
@@ -363,7 +362,7 @@ impl RecoveryApp {
                 ));
                 if marker {
                     ui.colored_label(
-                        YELLOW,
+                        palette.warning,
                         format!(
                             "Обнаружен маркер {}: восстановление снимет его.",
                             pending_path(&self.settings_path).display()
@@ -371,7 +370,7 @@ impl RecoveryApp {
                     );
                 }
                 ui.colored_label(
-                    RED,
+                    palette.error,
                     "Внимание: если при восстановлении обнаружен маркер незавершённого сохранения, \
                      затронутые пароли удаляются из хранилища паролей, и их потребуется ввести \
                      повторно. Резервная копия не содержит паролей; остальные пароли загружаются \
@@ -389,7 +388,7 @@ impl RecoveryApp {
                     pending_path(&self.settings_path).display()
                 ));
                 ui.colored_label(
-                    YELLOW,
+                    palette.warning,
                     "Если нужно сохранить возможность вернуться к текущим настройкам, сначала \
                      закройте окно без изменений и сохраните копию файлов вручную.",
                 );
@@ -420,7 +419,8 @@ impl RecoveryApp {
     }
 
     fn resolved_ui(&mut self, ui: &mut egui::Ui) {
-        ui.colored_label(GREEN, RichText::new("Настройки восстановлены и согласованы.").strong());
+        let palette = palette::current(ui);
+        ui.colored_label(palette.success, RichText::new("Настройки восстановлены и согласованы.").strong());
         ui.add_space(6.0);
         ui.label(
             "Обычная форма и автосохранение станут доступны после повторного запуска Bratsk — \
@@ -428,7 +428,7 @@ impl RecoveryApp {
         );
         if let Some(note) = &self.resolved_note {
             ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(note).color(YELLOW)).wrap());
+            ui.add(egui::Label::new(RichText::new(note).color(palette.warning)).wrap());
         }
         ui.add_space(8.0);
         if ui.button("Закрыть").clicked() {

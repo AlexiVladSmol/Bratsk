@@ -18,18 +18,14 @@ use bratsk_core::inbound::check_listen_policy;
 use bratsk_core::ProxyKind;
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemOps};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use tokio::sync::oneshot;
 use tracing::{error, info, warn, Level};
 
 use crate::form::ProfileForm;
 use crate::local_proxy::{self, Shell};
+use crate::palette;
 use crate::util;
-
-const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
-const YELLOW: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
-const RED: Color32 = Color32::from_rgb(0xd1, 0x3b, 0x3b);
-const GRAY: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
 
 /// Общий бюджет управляемого выхода: отмена сеанса, закрытие задач и откат.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
@@ -360,10 +356,10 @@ impl BratskApp {
     ) -> Self {
         shutdown.attach(&cc.egui_ctx);
         cc.egui_ctx.set_pixels_per_point(cc.egui_ctx.pixels_per_point().max(1.0));
-        let mut style = (*cc.egui_ctx.global_style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 4.0);
-        cc.egui_ctx.set_global_style(style);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        });
 
         let selected = settings
             .active_profile
@@ -527,6 +523,7 @@ impl BratskApp {
 
         let mut decision = None;
         let response = egui::Modal::new(egui::Id::unique("external_access_confirm")).show(ctx, |ui| {
+            let palette = palette::current(ui);
             ui.set_max_width(460.0);
             ui.heading("Внешний доступ к локальному прокси");
             ui.add_space(4.0);
@@ -540,7 +537,7 @@ impl BratskApp {
             }
             ui.label(format!("Профиль: «{}».", req.profile));
             ui.colored_label(
-                RED,
+                palette.error,
                 "Другие устройства смогут подключиться к прокси Bratsk и использовать его \
                  с вашими учётными данными прокси-сервера.",
             );
@@ -554,7 +551,10 @@ impl BratskApp {
                     decision = Some(false);
                 }
                 if ui
-                    .add(egui::Button::new(RichText::new("Разрешить запуск").color(Color32::WHITE)).fill(RED))
+                    .add(
+                        egui::Button::new(RichText::new("Разрешить запуск").color(palette.on_fill))
+                            .fill(palette.error_fill),
+                    )
                     .clicked()
                 {
                     decision = Some(true);
@@ -626,19 +626,20 @@ impl BratskApp {
     // ---------- верхняя панель ----------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let palette = palette::current(ui);
         let status = self.engine.status();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Bratsk").strong());
             ui.separator();
             let (color, text) = match &status {
-                Status::Stopped => (GRAY, "Остановлено".to_string()),
-                Status::Starting => (YELLOW, "Запуск…".to_string()),
-                Status::Stopping => (YELLOW, "Остановка, восстановление настроек…".to_string()),
+                Status::Stopped => (palette.muted, "Остановлено".to_string()),
+                Status::Starting => (palette.warning, "Запуск…".to_string()),
+                Status::Stopping => (palette.warning, "Остановка, восстановление настроек…".to_string()),
                 Status::Running { profile, listen, mode, .. } => {
-                    (GREEN, format!("Работает · «{profile}» · {} · {listen}", mode.label()))
+                    (palette.success, format!("Работает · «{profile}» · {} · {listen}", mode.label()))
                 }
-                Status::Failed(e) => (RED, format!("Ошибка: {e}")),
+                Status::Failed(e) => (palette.error, format!("Ошибка: {e}")),
             };
             let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
             ui.painter().circle_filled(rect.center(), 6.0, color);
@@ -667,8 +668,8 @@ impl BratskApp {
                 let start = ui
                     .add_enabled(
                         can_start,
-                        egui::Button::new(RichText::new("Старт").size(15.0).color(Color32::WHITE))
-                            .fill(if can_start { GREEN } else { GRAY }),
+                        egui::Button::new(RichText::new("Старт").size(15.0).color(palette.on_fill))
+                            .fill(if can_start { palette.success_fill } else { palette.neutral_fill }),
                     )
                     .on_disabled_hover_text(mode_error.or(secret_error.map(String::as_str)).unwrap_or_else(
                         || {
@@ -752,13 +753,13 @@ impl BratskApp {
         });
 
         if !self.settings.secret_load_errors.is_empty() {
-            ui.colored_label(YELLOW, "Не удалось загрузить пароли. Разблокируйте хранилище и перезапустите Bratsk. Сохранение настроек приостановлено.");
+            ui.colored_label(palette.warning, "Не удалось загрузить пароли. Разблокируйте хранилище и перезапустите Bratsk. Сохранение настроек приостановлено.");
         }
         if let Some(reason) = self.settings.mode.platform_unavailable_reason() {
-            ui.colored_label(YELLOW, reason);
+            ui.colored_label(palette.warning, reason);
         }
         if let Some((text, is_error, _)) = &self.notice {
-            ui.colored_label(if *is_error { RED } else { YELLOW }, text);
+            ui.colored_label(if *is_error { palette.error } else { palette.warning }, text);
         }
         ui.add_space(4.0);
     }
@@ -766,6 +767,7 @@ impl BratskApp {
     // ---------- список профилей ----------
 
     fn profiles_panel(&mut self, ui: &mut egui::Ui) {
+        let palette = palette::current(ui);
         ui.add_space(6.0);
         ui.heading("Профили");
         ui.add_space(4.0);
@@ -777,18 +779,16 @@ impl BratskApp {
                 for (i, p) in self.settings.profiles.iter().enumerate() {
                     let active = self.settings.active_profile.as_deref() == Some(&p.name);
                     let (mark, mark_color) = match self.checks.get(&p.name) {
-                        Some(Check::Running(_)) => {
-                            (" — проверка…".to_string(), ui.visuals().weak_text_color())
-                        }
-                        Some(Check::Done(Ok(d))) => (format!(" — {} мс", d.as_millis()), GREEN),
-                        Some(Check::Done(Err(e))) => (format!(" — ошибка: {}", error_kind(e)), RED),
-                        None => (String::new(), GRAY),
+                        Some(Check::Running(_)) => (" — проверка…".to_string(), palette.muted),
+                        Some(Check::Done(Ok(d))) => (format!(" — {} мс", d.as_millis()), palette.success),
+                        Some(Check::Done(Err(e))) => (format!(" — ошибка: {}", error_kind(e)), palette.error),
+                        None => (String::new(), palette.muted),
                     };
                     let fmt = |color| egui::TextFormat { color, ..Default::default() };
                     let mut text = egui::text::LayoutJob::default();
                     text.append(&p.name, 0.0, fmt(ui.visuals().strong_text_color()));
                     if active {
-                        text.append(" (активный)", 0.0, fmt(GREEN));
+                        text.append(" (активный)", 0.0, fmt(palette.success));
                     }
                     text.append(&mark, 0.0, fmt(mark_color));
                     text.append(
@@ -875,6 +875,7 @@ impl BratskApp {
             });
             return;
         };
+        let palette = palette::current(ui);
         ui.heading(if form.original_name.is_some() {
             "Профиль подключения"
         } else {
@@ -966,14 +967,14 @@ impl BratskApp {
 
         if form.tls {
             ui.colored_label(
-                YELLOW,
+                palette.warning,
                 "При TLS до прокси-сервера разделение вложенного ClientHello пока сохраняется \
                  всегда (tls_split не действует) — до отдельного решения.",
             );
         }
         if !form.username.trim().is_empty() && !form.tls {
             ui.colored_label(
-                YELLOW,
+                palette.warning,
                 "Внимание: без TLS логин и пароль передаются прокси-серверу в открытом виде.",
             );
         }
@@ -981,7 +982,7 @@ impl BratskApp {
             ui.weak("Squid по умолчанию пропускает CONNECT только на порт 443 — см. docs/proxy-servers.md.");
         }
         if let Some(e) = &self.form_error {
-            ui.colored_label(RED, e);
+            ui.colored_label(palette.error, e);
         }
 
         ui.add_space(6.0);
@@ -1000,10 +1001,10 @@ impl BratskApp {
                         ui.label("проверка…");
                     }
                     Check::Done(Ok(d)) => {
-                        ui.colored_label(GREEN, format!("прокси работает, {} мс", d.as_millis()));
+                        ui.colored_label(palette.success, format!("прокси работает, {} мс", d.as_millis()));
                     }
                     Check::Done(Err(e)) => {
-                        ui.colored_label(RED, format!("ошибка: {e}"));
+                        ui.colored_label(palette.error, format!("ошибка: {e}"));
                     }
                 }
             }
@@ -1150,38 +1151,48 @@ impl BratskApp {
     // ---------- приложения и дополнительные настройки ----------
 
     fn apps_section(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new(RichText::new("Приложения").strong())
-            .id_salt("apps")
-            .default_open(false)
-            .show(ui, |ui| {
+        let palette = palette::current(ui);
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let mut title = egui::text::LayoutJob::default();
+        title.append(
+            "Приложения",
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: ui.visuals().strong_text_color(),
+                ..Default::default()
+            },
+        );
+        title.append("  ", 0.0, egui::TextFormat { font_id: font.clone(), ..Default::default() });
+        title.append(
+            "в разработке",
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: palette.warning,
+                background: palette.warning_bg,
+                expand_bg: 2.0,
+                ..Default::default()
+            },
+        );
+        egui::CollapsingHeader::new(title).id_salt("apps").default_open(false).show(ui, |ui| {
+            ui.colored_label(
+                palette.warning,
+                "Раздел в разработке: список приложений и правила для них ещё не работают.",
+            );
+            ui.weak(
+                "Позже здесь можно будет выбрать программы и указать для каждой «Через прокси», \
+                     «Напрямую» или «Заблокировать» (этап 6). Сейчас раздел ничего не настраивает.",
+            );
+            if self.settings.mode == Mode::SystemProxy {
+                ui.add_space(4.0);
                 ui.weak(
-                    "Здесь будет список программ, которые используют сеть, с выбором для каждой: \
-                     «Через прокси», «Напрямую» или «Заблокировать» (этап 6).",
-                );
-                egui::Grid::new("apps_grid").num_columns(4).striped(true).spacing([24.0, 4.0]).show(
-                    ui,
-                    |ui| {
-                        for h in ["Приложение", "Соединений", "Трафик", "Действие"]
-                        {
-                            ui.label(RichText::new(h).strong());
-                        }
-                        ui.end_row();
-                        ui.weak("—");
-                        ui.weak("—");
-                        ui.weak("—");
-                        ui.weak("через прокси (по умолчанию)");
-                        ui.end_row();
-                    },
-                );
-                if self.settings.mode == Mode::SystemProxy {
-                    ui.add_space(4.0);
-                    ui.weak(
-                        "В режиме «Системный прокси» через Bratsk идут программы, которые учитывают \
+                    "В режиме «Системный прокси» через Bratsk идут программы, которые учитывают \
                          системные настройки прокси Windows, GNOME или KDE Plasma. \
                          Весь TCP-трафик перехватывается в режиме «Полный перехват» (этап 4).",
-                    );
-                }
-            });
+                );
+            }
+        });
     }
 
     fn advanced_section(&mut self, ui: &mut egui::Ui) {
@@ -1190,6 +1201,7 @@ impl BratskApp {
         egui::CollapsingHeader::new(RichText::new("Дополнительно").strong()).id_salt("advanced").show(
             ui,
             |ui| {
+                let palette = palette::current(ui);
                 let mut commit = false;
                 let mut listen_error = false;
                 let mut listen_error_notice = None;
@@ -1257,7 +1269,7 @@ impl BratskApp {
                         ui.end_row();
                     });
                     if listen_error {
-                        ui.colored_label(RED, LISTEN_INVALID_HINT);
+                        ui.colored_label(palette.error, LISTEN_INVALID_HINT);
                     }
                     if ui
                         .button("Сохранить настройки")
@@ -1283,7 +1295,10 @@ impl BratskApp {
                 #[cfg(target_os = "linux")]
                 ui.weak("Пароли: Secret Service (хранилище паролей вашего рабочего стола).");
                 if !self.secrets.persistent() {
-                    ui.colored_label(YELLOW, "Пароли на этой ОС пока не сохраняются между запусками.");
+                    ui.colored_label(
+                        palette.warning,
+                        "Пароли на этой ОС пока не сохраняются между запусками.",
+                    );
                 }
             },
         );
@@ -1292,6 +1307,7 @@ impl BratskApp {
     // ---------- окно лога ----------
 
     fn log_panel(&mut self, ui: &mut egui::Ui) {
+        let palette = palette::current(ui);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong("Журнал");
@@ -1333,10 +1349,10 @@ impl BratskApp {
             |ui, range| {
                 for l in &rows[range] {
                     let color = match l.level {
-                        Level::ERROR => RED,
-                        Level::WARN => YELLOW,
+                        Level::ERROR => palette.error,
+                        Level::WARN => palette.warning,
                         Level::INFO => ui.visuals().text_color(),
-                        _ => GRAY,
+                        _ => palette.muted,
                     };
                     ui.label(RichText::new(l.to_string()).monospace().color(color));
                 }
