@@ -246,4 +246,243 @@ mod tests {
             assert!(roundtripped.effective_tls_split());
         }
     }
+
+    // ---------- #77: выбор и быстрая проверка CA-файла ----------
+
+    const SECRET_CA_CONTENT: &str = "SYNTHETIC-CA-77-SECRET-CONTENT";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "bratsk-gui-ca-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ca_form(tls: bool) -> ProfileForm {
+        let mut form = ProfileForm::new_profile(&[]);
+        form.host = "127.0.0.1".into();
+        form.tls = tls;
+        form
+    }
+
+    fn write_ca(dir: &TempDir, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            format!("-----BEGIN CERTIFICATE-----\n{SECRET_CA_CONTENT}\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn ca_selection_cancel_keeps_form_unchanged() {
+        let mut form = ca_form(true);
+        form.tls_ca_file = "existing-ca.pem".into();
+        let before = form.clone();
+
+        assert_eq!(apply_ca_selection(&mut form, None), CaSelection::Cancelled);
+        assert_eq!(form, before, "отмена выбора не должна менять форму");
+    }
+
+    #[test]
+    fn ca_selection_accepts_readable_and_empty_regular_files() {
+        let dir = TempDir::new("accept");
+        let path = write_ca(&dir, "ca.pem");
+        let mut form = ca_form(true);
+
+        assert_eq!(apply_ca_selection(&mut form, Some(path.clone())), CaSelection::Accepted);
+        assert_eq!(form.tls_ca_file, path.display().to_string());
+
+        // Быстрая проверка касается существования и читаемости, а не разбора PEM:
+        // пустой обычный файл читается, поэтому на этом этапе он допустим.
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(validate_ca_file(&empty), Ok(()));
+        assert_eq!(apply_ca_selection(&mut form, Some(empty.clone())), CaSelection::Accepted);
+        assert_eq!(form.tls_ca_file, empty.display().to_string());
+    }
+
+    #[test]
+    fn ca_selection_rejects_missing_file_and_directory_without_content_leak() {
+        let dir = TempDir::new("reject");
+        let missing = dir.path().join("missing-ca.pem");
+        let mut form = ca_form(true);
+
+        match apply_ca_selection(&mut form, Some(missing.clone())) {
+            CaSelection::Rejected(message) => {
+                assert!(message.contains("не найден"), "нет понятной причины: {message}");
+                assert!(message.contains(&missing.display().to_string()), "нет пути: {message}");
+            }
+            other => panic!("ожидали Rejected для отсутствующего файла, получили {other:?}"),
+        }
+        assert_eq!(form.tls_ca_file, missing.display().to_string());
+
+        let directory = dir.path().to_path_buf();
+        match apply_ca_selection(&mut form, Some(directory.clone())) {
+            CaSelection::Rejected(message) => {
+                assert!(
+                    message.contains("не является обычным файлом"),
+                    "каталог должен отклоняться как не-файл: {message}"
+                );
+                assert!(!message.contains(SECRET_CA_CONTENT), "содержимое раскрыто: {message}");
+            }
+            other => panic!("ожидали Rejected для каталога, получили {other:?}"),
+        }
+        assert_eq!(form.tls_ca_file, directory.display().to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_ca_file_is_rejected_without_content_disclosure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("unreadable");
+        let path = write_ca(&dir, "unreadable-ca.pem");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let restore = |path: &Path| {
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o600);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+
+        if std::fs::File::open(&path).is_ok() {
+            // root или ACL разрешают чтение вопреки mode 000 — сценарий
+            // PermissionDenied недоступен без смены пользователя.
+            restore(&path);
+            eprintln!("пропуск сценария нечитаемого файла: чтение разрешено текущему пользователю");
+            return;
+        }
+
+        let mut form = ca_form(true);
+        let selection = apply_ca_selection(&mut form, Some(path.clone()));
+        restore(&path);
+        match selection {
+            CaSelection::Rejected(message) => {
+                assert!(
+                    message.contains("недоступен для чтения"),
+                    "ожидали понятную ошибку доступа: {message}"
+                );
+                assert!(
+                    !message.contains(SECRET_CA_CONTENT),
+                    "содержимое файла раскрыто в сообщении: {message}"
+                );
+            }
+            other => panic!("ожидали Rejected для нечитаемого файла, получили {other:?}"),
+        }
+        assert_eq!(form.tls_ca_file, path.display().to_string());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_ca_file_is_rejected_without_content_disclosure() {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new("locked");
+        let path = write_ca(&dir, "locked-ca.pem");
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("открыть файл без совместного доступа для имитации блокировки");
+
+        let mut form = ca_form(true);
+        match apply_ca_selection(&mut form, Some(path.clone())) {
+            CaSelection::Rejected(message) => {
+                assert!(message.contains("файл сертификата CA"), "нет понятной причины: {message}");
+                assert!(
+                    !message.contains(SECRET_CA_CONTENT),
+                    "содержимое файла раскрыто в сообщении: {message}"
+                );
+            }
+            other => panic!("ожидали Rejected для заблокированного файла, получили {other:?}"),
+        }
+        assert_eq!(form.tls_ca_file, path.display().to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_readable_ca_is_accepted_and_broken_symlink_is_missing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("symlink");
+        let target = write_ca(&dir, "real-ca.pem");
+        let link = dir.path().join("ca-link.pem");
+        symlink(&target, &link).unwrap();
+        assert_eq!(validate_ca_file(&link), Ok(()));
+
+        let broken = dir.path().join("broken-link.pem");
+        let missing = dir.path().join("absent.pem");
+        symlink(&missing, &broken).unwrap();
+        let mut form = ca_form(true);
+        match apply_ca_selection(&mut form, Some(broken)) {
+            CaSelection::Rejected(message) => {
+                assert!(
+                    message.contains("не найден"),
+                    "битая ссылка должна считаться отсутствующей: {message}"
+                );
+            }
+            other => panic!("ожидали Rejected для битой ссылки, получили {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tls_profile_validation_requires_readable_ca_file_when_path_given() {
+        let dir = TempDir::new("profile-ca");
+        let missing = dir.path().join("missing-ca.pem");
+        let mut form = ca_form(true);
+
+        form.tls_ca_file = missing.display().to_string();
+        let err = form.to_profile(&[]).unwrap_err();
+        assert!(err.contains("не найден"), "сохранение с отсутствующим CA должно отклоняться: {err}");
+
+        let good = write_ca(&dir, "good-ca.pem");
+        form.tls_ca_file = good.display().to_string();
+        let profile = form.to_profile(&[]).unwrap();
+        assert_eq!(profile.tls_ca_file.as_deref(), Some(good.as_path()));
+
+        form.tls_ca_file = dir.path().display().to_string();
+        let err = form.to_profile(&[]).unwrap_err();
+        assert!(err.contains("не является обычным файлом"), "каталог в поле CA должен отклоняться: {err}");
+    }
+
+    #[test]
+    fn tls_profile_without_ca_file_and_non_tls_profile_are_not_forced_to_have_ca() {
+        let dir = TempDir::new("optional-ca");
+        let missing = dir.path().join("missing-ca.pem");
+
+        let tls_form = ca_form(true);
+        let profile = tls_form.to_profile(&[]).unwrap();
+        assert!(profile.tls);
+        assert_eq!(profile.tls_ca_file, None, "CA-файл остаётся необязательным");
+
+        let mut plain_form = ca_form(false);
+        plain_form.tls_ca_file = missing.display().to_string();
+        let profile = plain_form.to_profile(&[]).unwrap();
+        assert!(!profile.tls);
+        assert_eq!(profile.tls_ca_file, None, "без TLS путь CA не сохраняется и не проверяется");
+    }
 }
