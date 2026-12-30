@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use crate::error::{Error, Result};
 
@@ -28,18 +28,39 @@ impl TargetAddr {
         }
     }
 
+    /// Проверяет, что адрес пригоден для передачи в прокси.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.port() == 0 {
+            return Err(Error::Protocol("порт назначения не может быть 0".into()));
+        }
+        if let TargetAddr::Domain(host, _) = self {
+            if host.len() > 255 {
+                return Err(Error::Protocol("доменное имя длиннее 255 байт".into()));
+            }
+            if !is_valid_domain(host) {
+                return Err(Error::Protocol(format!("некорректное доменное имя: {host:?}")));
+            }
+        }
+        Ok(())
+    }
+
     /// Разбирает `host:port`, `[v6]:port`, `1.2.3.4:port`; если порта нет —
     /// берётся `default_port` (если задан).
     pub fn parse(s: &str, default_port: Option<u16>) -> Result<Self> {
-        let s = s.trim();
+        let bad = || Error::Protocol(format!("некорректный адрес назначения: {s:?}"));
         if let Ok(sa) = s.parse::<SocketAddr>() {
+            if sa.port() == 0 {
+                return Err(bad());
+            }
             return Ok(TargetAddr::Ip(sa));
         }
-        let bad = || Error::Protocol(format!("некорректный адрес назначения: {s:?}"));
 
         let (host, port) = if let Some(rest) = s.strip_prefix('[') {
             // [v6] или [v6]:port
             let (h, tail) = rest.split_once(']').ok_or_else(bad)?;
+            if h.parse::<Ipv6Addr>().is_err() {
+                return Err(bad());
+            }
             let port = match tail.strip_prefix(':') {
                 Some(p) => Some(p.parse::<u16>().map_err(|_| bad())?),
                 None if tail.is_empty() => None,
@@ -54,17 +75,38 @@ impl TargetAddr {
             }
         };
         let port = port.or(default_port).ok_or_else(bad)?;
-        if host.is_empty() {
+        if port == 0 || host.is_empty() {
             return Err(bad());
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(TargetAddr::Ip(SocketAddr::new(ip, port)));
         }
-        if host.len() > 255 || host.contains(|c: char| c.is_whitespace() || c == '/') {
+        if !is_valid_domain(host) {
             return Err(bad());
         }
         Ok(TargetAddr::Domain(host.to_ascii_lowercase(), port))
     }
+}
+
+/// Допустимое доменное имя для передачи в прокси: непустое, не длиннее
+/// 255 байт, метки не длиннее 63 байт, только ASCII-символы (IDN должны быть
+/// уже в punycode), без управляющих символов и служебных разделителей
+/// authority.
+pub(crate) fn is_valid_domain(host: &str) -> bool {
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
 }
 
 impl fmt::Display for TargetAddr {

@@ -100,6 +100,7 @@ fn settings(proxy: SocketAddr, mode: Mode) -> Settings {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }],
         ..Settings::default()
     }
@@ -221,6 +222,55 @@ fn start_requires_profile_and_available_mode() {
     let s = settings("127.0.0.1:1".parse().unwrap(), Mode::FullTunnel);
     assert!(e.start(&s).unwrap_err().contains("этапах"));
     assert_eq!(e.status(), Status::Stopped);
+}
+
+#[test]
+fn check_trims_surrounding_whitespace_in_target() {
+    let rt = Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (proxy, seen) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut c, _) = listener.accept().await.unwrap();
+            let mut h = [0u8; 2];
+            c.read_exact(&mut h).await.unwrap();
+            let mut methods = vec![0u8; h[1] as usize];
+            c.read_exact(&mut methods).await.unwrap();
+            c.write_all(&[5, 0]).await.unwrap();
+
+            let mut head = [0u8; 4];
+            c.read_exact(&mut head).await.unwrap();
+            let host = match head[3] {
+                1 => {
+                    let mut b = [0u8; 4];
+                    c.read_exact(&mut b).await.unwrap();
+                    std::net::Ipv4Addr::from(b).to_string()
+                }
+                3 => {
+                    let n = c.read_u8().await.unwrap() as usize;
+                    let mut b = vec![0u8; n];
+                    c.read_exact(&mut b).await.unwrap();
+                    String::from_utf8(b).unwrap()
+                }
+                atyp => panic!("неожиданный ATYP в запросе проверки: {atyp:#04x}"),
+            };
+            let port = c.read_u16().await.unwrap();
+            let _ = tx.send((host, port));
+            let _ = c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            let _ = c.shutdown().await;
+        });
+        (addr, rx)
+    });
+
+    let e = engine(&rt, dir.path(), Arc::new(FakeOps::default()));
+    let p = settings(proxy, Mode::LocalOnly).profiles.remove(0);
+    let rx = e.check(p, " 127.0.0.1:9 ".into());
+    let res = rt.block_on(rx).unwrap();
+    assert!(res.is_ok(), "пробелы по краям адреса проверки должны обрезаться: {res:?}");
+    let seen = rt.block_on(seen).unwrap();
+    assert_eq!(seen, ("127.0.0.1".to_string(), 9), "проверка должна идти на обрезанный адрес");
 }
 
 #[test]

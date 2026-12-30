@@ -40,6 +40,7 @@ pub fn socks_profile(name: &str, host: &str, port: u16) -> ProxyProfile {
         tls: false,
         tls_server_name: None,
         tls_ca_file: None,
+        tls_split: true,
     }
 }
 

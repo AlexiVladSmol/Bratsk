@@ -15,15 +15,15 @@ pub(super) fn connector(extra_ca: Option<&Path>) -> Result<TlsConnector> {
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = extra_ca {
         let certs = CertificateDer::pem_file_iter(path)
-            .map_err(|e| Error::Config(format!("сертификат {}: {e}", path.display())))?;
+            .map_err(|e| Error::Tls(format!("сертификат CA {}: {e}", path.display())))?;
         let mut added = 0;
         for c in certs {
-            let c = c.map_err(|e| Error::Config(format!("сертификат {}: {e}", path.display())))?;
-            roots.add(c).map_err(|e| Error::Config(format!("сертификат {}: {e}", path.display())))?;
+            let c = c.map_err(|e| Error::Tls(format!("сертификат CA {}: {e}", path.display())))?;
+            roots.add(c).map_err(|e| Error::Tls(format!("сертификат CA {}: {e}", path.display())))?;
             added += 1;
         }
         if added == 0 {
-            return Err(Error::Config(format!("в {} нет сертификатов", path.display())));
+            return Err(Error::Tls(format!("в {} нет сертификатов CA", path.display())));
         }
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());

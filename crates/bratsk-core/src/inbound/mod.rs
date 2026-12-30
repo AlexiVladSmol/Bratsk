@@ -1,7 +1,8 @@
 //! Локальный прокси-сервер (режим «Системный прокси»).
 //!
 //! На одном порту принимает и HTTP-прокси запросы, и SOCKS5 (протокол
-//! определяется по первому байту) и отправляет соединения через [`Upstream`].
+//! определяется по первому байту: начало HTTP-метода — HTTP-запрос, остальное —
+//! SOCKS5 с ранней проверкой версии) и отправляет соединения через [`Upstream`].
 
 mod http;
 mod socks;
@@ -53,6 +54,15 @@ pub fn system_proxy_addr(listen: SocketAddr) -> SocketAddr {
         ip => ip,
     };
     SocketAddr::new(ip, listen.port())
+}
+
+/// Уменьшает `stats.active` при любом завершении сессии, включая панику.
+struct ActiveGuard<'a>(&'a Stats);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub struct LocalProxy {
@@ -122,6 +132,7 @@ impl LocalProxy {
             tracker.spawn(async move {
                 let _permit = permit;
                 stats.active.fetch_add(1, Ordering::Relaxed);
+                let _active = ActiveGuard(&stats);
                 stats.total.fetch_add(1, Ordering::Relaxed);
                 tokio::select! {
                     _ = token.cancelled() => {}
@@ -130,7 +141,6 @@ impl LocalProxy {
                         warn!("{peer}: {e}");
                     }
                 }
-                stats.active.fetch_sub(1, Ordering::Relaxed);
             });
         }
         drop(listener);
@@ -151,11 +161,19 @@ async fn handle(sock: TcpStream, peer: SocketAddr, up: &Upstream, stats: &Stats)
         debug!("{peer}: закрыл соединение без данных");
         return Ok(());
     }
-    if first[0] == 0x05 {
-        socks::serve(sock, peer, up, stats).await
-    } else {
+    if is_http_method_start(first[0]) {
         http::serve(sock, peer, up, stats).await
+    } else {
+        // Не начало HTTP-метода: разбираем как SOCKS5, чтобы сразу проверить
+        // версию приветствия (в том числе отклонить SOCKS4 с 0x04), а не
+        // ждать полного HTTP-заголовка до истечения таймаута.
+        socks::serve(sock, peer, up, stats).await
     }
+}
+
+/// Может ли байт начинать HTTP-метод (`token` по RFC 9110).
+fn is_http_method_start(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 fn log_closed(peer: SocketAddr, target: &dyn std::fmt::Display, up: u64, down: u64) {

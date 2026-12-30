@@ -17,7 +17,7 @@
 //! Файл блокировки гарантирует, что работает один экземпляр и чужой журнал
 //! (живого процесса) никто не откатит.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::private_fs;
 use crate::routing::IpPrefix;
 
 const JOURNAL_FILE: &str = "journal.json";
@@ -237,13 +238,9 @@ impl SystemChanges {
         ops: Arc<dyn SystemOps>,
     ) -> Result<(Self, Option<RecoveryReport>), JournalError> {
         let io_err = |source| JournalError::Io { path: dir.to_path_buf(), source };
-        fs::create_dir_all(dir).map_err(io_err)?;
+        private_fs::ensure_dir(dir).map_err(io_err)?;
         let lock_path = dir.join(LOCK_FILE);
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
+        let lock = private_fs::open_lock_file(&lock_path)
             .map_err(|source| JournalError::Io { path: lock_path.clone(), source })?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -270,7 +267,7 @@ impl SystemChanges {
 
     fn recover_previous(&mut self) -> Result<Option<RecoveryReport>, JournalError> {
         let path = self.journal_path();
-        let data = match fs::read(&path) {
+        let data = match private_fs::read_file(&path) {
             Ok(d) => d,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(JournalError::Io { path, source }),
@@ -281,7 +278,9 @@ impl SystemChanges {
                 // Повреждённый журнал не должен блокировать запуск навсегда.
                 let bad = path.with_extension("json.bad");
                 warn!("журнал {} повреждён ({e}), сохранён как {}", path.display(), bad.display());
-                let _ = fs::rename(&path, &bad);
+                if fs::rename(&path, &bad).is_ok() {
+                    let _ = private_fs::tighten_file(&bad);
+                }
                 return Ok(Some(RecoveryReport {
                     failed: vec![format!("журнал повреждён: {e}")],
                     ..Default::default()
@@ -484,10 +483,11 @@ impl SystemChanges {
         };
         let tmp = path.with_extension("json.tmp");
         {
-            let mut f = File::create(&tmp)?;
+            let mut f = private_fs::create_file(&tmp)?;
             f.write_all(&serde_json::to_vec_pretty(&jf).map_err(io::Error::other)?)?;
             f.sync_all()?;
         }
+        private_fs::validate_file(&path)?;
         fs::rename(&tmp, &path)
     }
 }

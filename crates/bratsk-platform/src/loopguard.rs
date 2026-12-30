@@ -24,9 +24,12 @@ impl LoopGuard {
     }
 
     /// Регистрирует адреса прокси-сервера (все IP, в которые разрешилось имя).
+    ///
+    /// IPv4-mapped IPv6 (`::ffff:a.b.c.d`) хранится как эквивалентный IPv4,
+    /// чтобы один и тот же адрес в двух представлениях определялся одинаково.
     pub fn add_proxy(&self, ips: impl IntoIterator<Item = IpAddr>, port: u16) {
         let mut e = self.endpoints.write().unwrap();
-        e.extend(ips.into_iter().map(|ip| SocketAddr::new(ip, port)));
+        e.extend(ips.into_iter().map(|ip| SocketAddr::new(normalize_ip(ip), port)));
     }
 
     pub fn clear(&self) {
@@ -39,7 +42,8 @@ impl LoopGuard {
 
     /// `true`, если перехваченное соединение к `dest` — петля и его надо сбросить.
     pub fn is_loop(&self, dest: SocketAddr) -> bool {
-        let hit = self.endpoints.read().unwrap().contains(&dest);
+        let key = normalize_socket_addr(dest);
+        let hit = self.endpoints.read().unwrap().contains(&key);
         if hit {
             let n = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
             // Не заливаем лог: первые случаи и далее каждый сотый.
@@ -56,6 +60,27 @@ impl LoopGuard {
 
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
+    }
+}
+
+/// Приводит IPv4-mapped IPv6 (`::ffff:a.b.c.d`) к IPv4; нативный IPv6 и
+/// IPv4-совместимые адреса (`::a.b.c.d`) не меняет.
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Нормализует адрес для поиска в наборе петель, сохраняя порт и параметры
+/// нативного IPv6 (включая scope id).
+fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
     }
 }
 

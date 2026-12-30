@@ -59,12 +59,17 @@ scripts/         сквозные тесты на настоящих Squid/Dante
 
 ```
 cargo build --release
-# Windows из Linux (проверка сборки):
-rustup target add x86_64-pc-windows-gnu && apt install gcc-mingw-w64-x86-64
-cargo build --release --target x86_64-pc-windows-gnu
+
+# Проверка Windows target из Linux:
+rustup target add x86_64-pc-windows-gnu
+sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+cargo check --workspace --all-targets --locked --target x86_64-pc-windows-gnu
+cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
-Нужен Rust 1.89 или новее.
+Нужен Rust 1.95 или новее (MSRV). CI проверяет MSRV на Rust 1.95.0,
+а Windows target дополнительно проверяется из Linux с `gcc-mingw-w64-x86-64`;
+нативная проверка Windows сохраняется в отдельном задании.
 
 ## Использование (окно)
 
@@ -123,7 +128,9 @@ sudo scripts/e2e-linux.sh
 
 Сквозной тест использует настоящие Squid, Dante и stunnel (Ubuntu/Debian).
 
-CI (GitHub Actions) на каждый push: тесты и clippy на Linux и **Windows**
-(в т.ч. реальные маршруты и системный прокси), сквозной тест со Squid/Dante,
-сборка `bratsk.exe` и `bratsk-cli.exe` — скачиваются из артефактов запуска
-(Actions → последний запуск → Artifacts → `bratsk-windows-x64`).
+CI (GitHub Actions) на каждый push: тесты и clippy на Linux, проверка MSRV
+на Rust 1.95.0 и cross-check Windows target `x86_64-pc-windows-gnu` из Linux;
+тесты и clippy на **Windows** (в т.ч. реальные маршруты и системный прокси),
+сквозной тест со Squid/Dante, сборка `bratsk.exe` и `bratsk-cli.exe` —
+скачиваются из артефактов запуска (Actions → последний запуск → Artifacts →
+`bratsk-windows-x64`).

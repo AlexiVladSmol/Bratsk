@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bratsk_app::engine::ShutdownOutcome;
+use bratsk_app::settings::{SaveEvents, SettingsSaver};
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
 use bratsk_core::inbound::check_listen_policy;
 use bratsk_core::ProxyKind;
@@ -22,6 +23,7 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn, Level};
 
 use crate::form::ProfileForm;
+use crate::local_proxy::{self, Shell};
 use crate::util;
 
 const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
@@ -31,6 +33,29 @@ const GRAY: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
 
 /// Общий бюджет управляемого выхода: отмена сеанса, закрытие задач и откат.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+
+/// Предельное ожидание последнего сохранения настроек при подтверждении
+/// редактирования или закрытии окна. Сама запись и обращение к хранилищу
+/// выполняются в фоновом потоке.
+const SAVE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+const LISTEN_INVALID_HINT: &str =
+    "Некорректный адрес в поле «Локальный прокси»: ожидается IP:порт, например 127.0.0.1:18080";
+
+fn savers() -> &'static Mutex<HashMap<PathBuf, Arc<SettingsSaver>>> {
+    static SAVERS: OnceLock<Mutex<HashMap<PathBuf, Arc<SettingsSaver>>>> = OnceLock::new();
+    SAVERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn saver_map_lock() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<SettingsSaver>>> {
+    savers().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Clone)]
+struct ListenEdit {
+    synced: SocketAddr,
+    text: String,
+}
 
 /// Создаёт движок и до показа окна откатывает изменения аварийного сеанса.
 /// Каталог состояния и `SystemOps` передаются параметрами, чтобы запуск можно
@@ -256,6 +281,11 @@ enum Check {
     Done(Result<Duration, String>),
 }
 
+/// Короткая категория сбоя для списка профилей (полный текст — в редакторе).
+fn error_kind(err: &str) -> &str {
+    err.split_once(':').map_or(err, |(kind, _)| kind)
+}
+
 /// Запрос разового согласия на запуск с конкретным внешним адресом.
 /// Согласие не сохраняется и не переносится на другой профиль или адрес.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,15 +397,75 @@ impl BratskApp {
         self.notice = Some((text.into(), is_error, Instant::now()));
     }
 
+    fn existing_saver(&self) -> Option<Arc<SettingsSaver>> {
+        saver_map_lock().get(&self.settings_path).cloned()
+    }
+
+    fn saver(&self) -> Arc<SettingsSaver> {
+        let mut map = saver_map_lock();
+        map.entry(self.settings_path.clone())
+            .or_insert_with(|| Arc::new(SettingsSaver::new(self.settings_path.clone(), self.secrets.clone())))
+            .clone()
+    }
+
+    /// Ставит подтверждённое состояние настроек в ограниченную фоновую
+    /// очередь сохранения. Возвращает `true`, если задание принято; ошибка
+    /// записи появится позже через уведомление после [`Self::poll`].
     fn save_settings(&mut self) -> bool {
-        match self.settings.save(&self.settings_path, self.secrets.as_ref(), &self.removed) {
-            Ok(()) => {
-                self.removed.clear();
-                true
+        let saver = self.saver();
+        match saver.enqueue(&self.settings, &self.removed) {
+            Some(_) => true,
+            None => {
+                error!("не удалось сохранить настройки: фоновое сохранение остановлено");
+                self.notify("Не удалось сохранить настройки: фоновое сохранение остановлено", true);
+                false
             }
+        }
+    }
+
+    fn apply_save_events(&mut self, events: SaveEvents) -> bool {
+        let SaveEvents { success, failure } = events;
+        let stale_failure = matches!(
+            (&success, &failure),
+            (Some(success), Some(failure)) if success.seq > failure.seq
+        );
+        let mut had_failure = false;
+        if let Some(failure) = failure {
+            if !stale_failure {
+                had_failure = true;
+                error!("не удалось сохранить настройки: {}", failure.message);
+                self.notify(format!("Не удалось сохранить настройки: {}", failure.message), true);
+            }
+        }
+        if let Some(success) = success {
+            self.removed.retain(|name| !success.removed.contains(name));
+        }
+        had_failure
+    }
+
+    fn poll_save_results(&mut self) {
+        let Some(saver) = self.existing_saver() else { return };
+        let events = saver.take_events();
+        self.apply_save_events(events);
+    }
+
+    /// Дожидается последнего подтверждённого снимка настроек в пределах
+    /// [`SAVE_FLUSH_TIMEOUT`], не выполняя синхронную запись в UI-потоке.
+    pub(crate) fn flush_settings(&mut self) -> bool {
+        let (result, events) = {
+            let saver = self.saver();
+            let result = saver.flush(&self.settings, &self.removed, SAVE_FLUSH_TIMEOUT);
+            let events = saver.take_events();
+            (result, events)
+        };
+        let had_failure = self.apply_save_events(events);
+        match result {
+            Ok(()) => true,
             Err(e) => {
-                error!("не удалось сохранить настройки: {e}");
-                self.notify(format!("Не удалось сохранить настройки: {e}"), true);
+                if !had_failure {
+                    error!("не удалось сохранить настройки: {e}");
+                    self.notify(format!("Не удалось сохранить настройки: {e}"), true);
+                }
                 false
             }
         }
@@ -506,6 +596,7 @@ impl BratskApp {
     }
 
     fn poll(&mut self) {
+        self.poll_save_results();
         let new = self.log.since(self.log_seq);
         if let Some(last) = new.last() {
             self.log_seq = last.seq;
@@ -686,10 +777,12 @@ impl BratskApp {
                 for (i, p) in self.settings.profiles.iter().enumerate() {
                     let active = self.settings.active_profile.as_deref() == Some(&p.name);
                     let (mark, mark_color) = match self.checks.get(&p.name) {
-                        Some(Check::Running(_)) => (" — проверка…", ui.visuals().weak_text_color()),
-                        Some(Check::Done(Ok(_))) => (" — OK", GREEN),
-                        Some(Check::Done(Err(_))) => (" — ошибка", RED),
-                        None => ("", GRAY),
+                        Some(Check::Running(_)) => {
+                            (" — проверка…".to_string(), ui.visuals().weak_text_color())
+                        }
+                        Some(Check::Done(Ok(d))) => (format!(" — {} мс", d.as_millis()), GREEN),
+                        Some(Check::Done(Err(e))) => (format!(" — ошибка: {}", error_kind(e)), RED),
+                        None => (String::new(), GRAY),
                     };
                     let fmt = |color| egui::TextFormat { color, ..Default::default() };
                     let mut text = egui::text::LayoutJob::default();
@@ -697,7 +790,7 @@ impl BratskApp {
                     if active {
                         text.append(" (активный)", 0.0, fmt(GREEN));
                     }
-                    text.append(mark, 0.0, fmt(mark_color));
+                    text.append(&mark, 0.0, fmt(mark_color));
                     text.append(
                         &format!("\n{} · {}:{}", p.kind_label(), p.host, p.port),
                         0.0,
@@ -832,6 +925,26 @@ impl BratskApp {
             ui.checkbox(&mut form.tls, "TLS до прокси-сервера (рекомендуется)");
             ui.end_row();
 
+            ui.label("Разделение TLS");
+            let forced_by_tls = form.tls;
+            let mut split_checked = forced_by_tls || form.tls_split;
+            ui.add_enabled(
+                !forced_by_tls,
+                egui::Checkbox::new(&mut split_checked, "Делить первый ClientHello на две записи"),
+            )
+            .on_hover_text(
+                "Помогает при фильтрации TLS на пути к серверу. По умолчанию включено; \
+                 для старых профилей прежнее поведение сохраняется.",
+            )
+            .on_disabled_hover_text(
+                "При TLS до прокси-сервера разделение вложенного ClientHello пока сохраняется \
+                 всегда, независимо от tls_split, до отдельного решения.",
+            );
+            if !forced_by_tls {
+                form.tls_split = split_checked;
+            }
+            ui.end_row();
+
             if form.tls {
                 ui.label("Имя в сертификате");
                 ui.add(
@@ -851,6 +964,13 @@ impl BratskApp {
             }
         });
 
+        if form.tls {
+            ui.colored_label(
+                YELLOW,
+                "При TLS до прокси-сервера разделение вложенного ClientHello пока сохраняется \
+                 всегда (tls_split не действует) — до отдельного решения.",
+            );
+        }
         if !form.username.trim().is_empty() && !form.tls {
             ui.colored_label(
                 YELLOW,
@@ -949,6 +1069,84 @@ impl BratskApp {
         }
     }
 
+    // ---------- локальный прокси ----------
+
+    fn local_proxy_section(&mut self, ui: &mut egui::Ui) {
+        let (listen, running) = match self.engine.status() {
+            Status::Running { listen, .. } => (listen, true),
+            _ => (self.settings.listen, false),
+        };
+        let client = local_proxy::client_addr(listen);
+        let address = client.to_string();
+
+        ui.horizontal(|ui| {
+            ui.heading("Локальный прокси");
+            ui.weak(if running {
+                "фактический адрес"
+            } else {
+                "адрес из настроек"
+            });
+        });
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Прослушивание:");
+            ui.add(egui::Label::new(RichText::new(listen.to_string()).monospace()));
+            if listen != client {
+                ui.separator();
+                ui.label("Адрес для приложений:");
+                ui.add(egui::Label::new(RichText::new(&address).monospace()));
+            }
+            if ui.button("Копировать адрес").clicked() {
+                ui.ctx().copy_text(address.clone());
+                self.notify(format!("Адрес локального прокси скопирован: {address}"), false);
+            }
+        });
+        if listen.ip().is_unspecified() {
+            ui.weak(format!(
+                "Прослушивание на всех интерфейсах заменено для приложений на этом компьютере \
+                 на loopback с тем же портом: {client}."
+            ));
+        }
+        if client.port() == 0 {
+            ui.weak(
+                "Порт 0 выбирается операционной системой при запуске — запустите прокси, \
+                 чтобы увидеть фактический порт.",
+            );
+        }
+        ui.weak(
+            "Локальный прокси принимает подключения без пароля: учётные данные прокси-сервера \
+             в примерах не нужны.",
+        );
+
+        ui.add_space(4.0);
+        for shell in Shell::ALL {
+            let text = local_proxy::env_lines(listen, shell);
+            ui.horizontal(|ui| {
+                ui.strong(format!("Переменные окружения · {}", shell.label()));
+                if ui.button(format!("Копировать {}", shell.label())).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                    self.notify(format!("Пример для {} скопирован", shell.label()), false);
+                }
+            });
+            for line in text.lines() {
+                ui.add(egui::Label::new(RichText::new(line).monospace()));
+            }
+            ui.add_space(2.0);
+        }
+
+        let commands = local_proxy::terminal_commands(listen);
+        ui.horizontal(|ui| {
+            ui.strong("Команды терминала");
+            if ui.button("Копировать команды терминала").clicked() {
+                ui.ctx().copy_text(commands.clone());
+                self.notify("Команды терминала скопированы", false);
+            }
+        });
+        for line in commands.lines() {
+            ui.add(egui::Label::new(RichText::new(line).monospace()));
+        }
+    }
+
     // ---------- приложения и дополнительные настройки ----------
 
     fn apps_section(&mut self, ui: &mut egui::Ui) {
@@ -988,49 +1186,99 @@ impl BratskApp {
 
     fn advanced_section(&mut self, ui: &mut egui::Ui) {
         let running = self.engine.status().is_active();
+        let listen_id = egui::Id::unique(("bratsk-listen-edit", self.settings_path.clone()));
         egui::CollapsingHeader::new(RichText::new("Дополнительно").strong()).id_salt("advanced").show(
             ui,
             |ui| {
-                ui.add_enabled_ui(!running, |ui| {
-                    let mut changed = false;
+                let mut commit = false;
+                let mut listen_error = false;
+                let mut listen_error_notice = None;
+                let response = ui.add_enabled_ui(!running, |ui| {
                     egui::Grid::new("adv").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                         ui.label("Локальный прокси");
-                        let mut s = self.settings.listen.to_string();
-                        if ui.add(egui::TextEdit::singleline(&mut s).desired_width(180.0)).changed() {
-                            if let Ok(a) = s.trim().parse::<SocketAddr>() {
+                        let mut edit = ui
+                            .ctx()
+                            .data(|data| data.get_temp::<ListenEdit>(listen_id))
+                            .unwrap_or_else(|| ListenEdit {
+                                synced: self.settings.listen,
+                                text: self.settings.listen.to_string(),
+                            });
+                        if edit.synced != self.settings.listen {
+                            edit.synced = self.settings.listen;
+                            edit.text = self.settings.listen.to_string();
+                        }
+                        let listen_resp =
+                            ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(180.0));
+                        let invalid_listen = edit.text.trim().parse::<SocketAddr>().is_err();
+                        if listen_resp.changed() {
+                            if let Ok(a) = edit.text.trim().parse::<SocketAddr>() {
                                 if self.settings.listen != a {
                                     self.pending_external_start = None;
                                 }
                                 self.settings.listen = a;
-                                changed = true;
+                                edit.synced = a;
                             }
                         }
+                        listen_error = invalid_listen;
+                        if listen_resp.lost_focus() {
+                            if invalid_listen {
+                                listen_error_notice = Some(format!(
+                                    "{LISTEN_INVALID_HINT}. Оставлен {}.",
+                                    self.settings.listen
+                                ));
+                            }
+                            edit.synced = self.settings.listen;
+                            edit.text = self.settings.listen.to_string();
+                            commit = true;
+                        }
+                        ui.ctx().data_mut(|data| data.insert_temp(listen_id, edit));
                         ui.end_row();
+
                         ui.label("Без прокси для");
-                        changed |= ui
+                        let bypass_resp = ui
                             .add(egui::TextEdit::singleline(&mut self.settings.bypass).desired_width(360.0))
                             .on_hover_text(if cfg!(target_os = "linux") {
                                 "Адреса через «;»: localhost;127.0.0.0/8;::1;*.corp.ru"
                             } else {
                                 "Адреса через «;», формат Windows: <local>;10.*;*.corp.ru"
-                            })
-                            .changed();
+                            });
+                        if bypass_resp.lost_focus() {
+                            commit = true;
+                        }
                         ui.end_row();
+
                         ui.label("Адрес для проверки");
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.settings.check_target)
-                                    .desired_width(180.0),
-                            )
-                            .changed();
+                        let target_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.check_target).desired_width(180.0),
+                        );
+                        if target_resp.lost_focus() {
+                            commit = true;
+                        }
                         ui.end_row();
                     });
-                    if changed {
-                        self.save_settings();
+                    if listen_error {
+                        ui.colored_label(RED, LISTEN_INVALID_HINT);
                     }
-                })
-                .response
-                .on_disabled_hover_text("Остановите, чтобы изменить");
+                    if ui
+                        .button("Сохранить настройки")
+                        .on_hover_text("Подтвердить изменения дополнительных настроек")
+                        .clicked()
+                    {
+                        if let Some(mut edit) = ui.ctx().data(|data| data.get_temp::<ListenEdit>(listen_id)) {
+                            edit.synced = self.settings.listen;
+                            edit.text = self.settings.listen.to_string();
+                            ui.ctx().data_mut(|data| data.insert_temp(listen_id, edit));
+                        }
+                        commit = true;
+                    }
+                });
+                response.response.on_disabled_hover_text("Остановите, чтобы изменить");
+                if let Some(message) = listen_error_notice {
+                    self.notify(message, true);
+                }
+                if commit {
+                    self.save_settings();
+                }
                 ui.weak(format!("Файл настроек: {}", self.settings_path.display()));
                 #[cfg(target_os = "linux")]
                 ui.weak("Пароли: Secret Service (хранилище паролей вашего рабочего стола).");
@@ -1136,6 +1384,9 @@ impl eframe::App for BratskApp {
                 self.editor(ui);
                 ui.add_space(10.0);
                 ui.separator();
+                self.local_proxy_section(ui);
+                ui.add_space(10.0);
+                ui.separator();
                 self.apps_section(ui);
                 self.advanced_section(ui);
             });
@@ -1146,6 +1397,15 @@ impl eframe::App for BratskApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Закрытие окна: единый путь остановки с ограниченным ожиданием отката.
         let _ = self.shutdown.stop_and_wait();
+        // Последнее корректное состояние настроек не теряется при выходе.
+        let _ = self.flush_settings();
+    }
+}
+
+impl Drop for BratskApp {
+    fn drop(&mut self) {
+        let saver = saver_map_lock().remove(&self.settings_path);
+        drop(saver);
     }
 }
 
@@ -1395,6 +1655,7 @@ pub(crate) mod test_support {
                 tls: false,
                 tls_server_name: None,
                 tls_ca_file: None,
+                tls_split: true,
             }],
             ..Settings::default()
         }
@@ -2719,6 +2980,7 @@ mod external_access_tests {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }
     }
 
@@ -3214,5 +3476,1768 @@ mod external_access_tests {
             !app.settings_path.exists(),
             "смена адреса/профиля в памяти не должна писать настройки без сохранения"
         );
+    }
+}
+
+#[cfg(test)]
+mod check_report_tests {
+    //! #70: список профилей показывает последнюю задержку и категорию сбоя,
+    //! а не только «OK»/«ошибка»; окно не создаётся.
+
+    use super::test_support::*;
+    use super::*;
+    use bratsk_core::{ProxyKind, ProxyProfile};
+
+    fn profile(name: &str) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        }
+    }
+
+    fn app_with_profile(rt: &tokio::runtime::Runtime, dir: &TempDir, name: &str) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let mut settings = test_settings();
+        settings.profiles = vec![profile(name)];
+        settings.active_profile = Some(name.into());
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(bratsk_app::secrets::MemoryStore::default()),
+            removed: Vec::new(),
+            selected: Some(0),
+            form: None,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(32),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_profiles(app: &mut BratskApp) -> String {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.profiles_panel(ui));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        texts.join("\n")
+    }
+
+    #[test]
+    fn profile_list_shows_latency_instead_of_only_ok() {
+        let rt = runtime();
+        let dir = TempDir::new("check-latency");
+        let mut app = app_with_profile(&rt, &dir, "профиль-70");
+        app.checks.insert("профиль-70".into(), Check::Done(Ok(Duration::from_millis(42))));
+
+        let text = render_profiles(&mut app);
+        assert!(text.contains("42 мс"), "в списке профилей нет последней задержки: {text}");
+        assert!(!text.contains("— OK"), "в списке остался только «OK» без задержки: {text}");
+    }
+
+    #[test]
+    fn profile_list_shows_error_category_for_each_class() {
+        let rt = runtime();
+        let dir = TempDir::new("check-error-kind");
+        let mut app = app_with_profile(&rt, &dir, "профиль-70");
+        for (error, expected) in [
+            ("DNS: имя не разрешилось", "ошибка: DNS"),
+            ("TCP: соединение отклонено", "ошибка: TCP"),
+            ("TLS/CA: сертификат не доверен", "ошибка: TLS/CA"),
+            ("авторизация: неверный пароль", "ошибка: авторизация"),
+            ("отказ CONNECT: 403 Forbidden", "ошибка: отказ CONNECT"),
+        ] {
+            app.checks.insert("профиль-70".into(), Check::Done(Err(error.into())));
+            let text = render_profiles(&mut app);
+            assert!(
+                text.contains(expected),
+                "в списке нет категории «{expected}» для ошибки «{error}»: {text}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod p1_6_tests {
+    //! P1.6 (#17): ввод дополнительных полей, фоновое сохранение, ошибки и
+    //! ограниченный flush при выходе. Только синтетические пароли и подменное
+    //! хранилище; реальные настройки и Secret Service не затрагиваются.
+
+    use super::test_support::{make_engine, runtime, FakeOps, Gate, TempDir};
+    use super::*;
+    use bratsk_core::ProxyProfile;
+    use bratsk_platform::SystemProxyState;
+    use std::io;
+    use tracing_subscriber::prelude::*;
+
+    const OFFICE_OLD: &str = "synthetic-p17-office-old";
+    const OFFICE_NEW: &str = "synthetic-p17-office-new";
+    const OFFICE_LATEST: &str = "synthetic-p17-office-latest";
+    const HOME_SECRET: &str = "synthetic-p17-home-secret";
+    const PANEL_SECRET: &str = "synthetic-p17-panel-secret";
+
+    fn profile(name: &str, password: Option<&str>) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Http,
+            host: "10.0.0.5".into(),
+            port: 3128,
+            username: Some("ivan".into()),
+            password: password.map(Into::into),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        }
+    }
+
+    #[derive(Default)]
+    struct SpyState {
+        map: HashMap<String, String>,
+        fail_set: bool,
+        set_gate: Option<Arc<Gate>>,
+        gets: Vec<String>,
+        sets: Vec<(String, String)>,
+        deletes: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct SpyStore {
+        state: Mutex<SpyState>,
+    }
+
+    impl SpyStore {
+        fn lock(&self) -> std::sync::MutexGuard<'_, SpyState> {
+            self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn value(&self, key: &str) -> Option<String> {
+            self.lock().map.get(key).cloned()
+        }
+
+        fn clear_log(&self) {
+            let mut state = self.lock();
+            state.gets.clear();
+            state.sets.clear();
+            state.deletes.clear();
+        }
+
+        fn log(&self) -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
+            let state = self.lock();
+            (state.gets.clone(), state.sets.clone(), state.deletes.clone())
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.lock().fail_set = fail;
+        }
+
+        fn block_set(&self, gate: Arc<Gate>) {
+            self.lock().set_gate = Some(gate);
+        }
+    }
+
+    impl SecretStore for SpyStore {
+        fn get(&self, key: &str) -> io::Result<Option<String>> {
+            let mut state = self.lock();
+            state.gets.push(key.to_string());
+            Ok(state.map.get(key).cloned())
+        }
+
+        fn set(&self, key: &str, secret: &str) -> io::Result<()> {
+            let gate = {
+                let mut state = self.lock();
+                state.sets.push((key.to_string(), secret.to_string()));
+                if state.fail_set {
+                    return Err(io::Error::other(format!(
+                        "синтетический отказ хранилища для секрета {secret}"
+                    )));
+                }
+                state.set_gate.take()
+            };
+            if let Some(gate) = gate {
+                gate.enter();
+            }
+            self.lock().map.insert(key.to_string(), secret.to_string());
+            Ok(())
+        }
+
+        fn delete(&self, key: &str) -> io::Result<()> {
+            let mut state = self.lock();
+            state.deletes.push(key.to_string());
+            state.map.remove(key);
+            Ok(())
+        }
+
+        fn persistent(&self) -> bool {
+            true
+        }
+    }
+
+    fn seed_settings(dir: &std::path::Path, spy: &Arc<SpyStore>) -> Settings {
+        let path = dir.join("settings.toml");
+        let settings = Settings {
+            listen: "127.0.0.1:18080".parse().unwrap(),
+            bypass: "seed-bypass".into(),
+            check_target: "seed-target:443".into(),
+            mode: Mode::LocalOnly,
+            profiles: vec![
+                profile("office", Some(OFFICE_OLD)),
+                profile("home", Some(HOME_SECRET)),
+                profile("panel", Some(PANEL_SECRET)),
+            ],
+            active_profile: Some("office".into()),
+            ..Settings::default()
+        };
+        settings.save(&path, spy.as_ref(), &[]).unwrap();
+        spy.clear_log();
+        let loaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert!(loaded.file_load_error.is_none(), "{:?}", loaded.file_load_error);
+        assert!(loaded.secret_load_errors.is_empty(), "{:?}", loaded.secret_load_errors);
+        spy.clear_log();
+        loaded
+    }
+
+    fn build_app(
+        rt: &tokio::runtime::Runtime,
+        dir: &std::path::Path,
+        settings: Settings,
+        secrets: Arc<dyn SecretStore>,
+    ) -> BratskApp {
+        let ops = FakeOps::new(SystemProxyState::default());
+        let engine = make_engine(rt, dir, ops);
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n))
+            .or(if settings.profiles.is_empty() { None } else { Some(0) });
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.join("settings.toml"),
+            secrets,
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn render_advanced(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.advanced_section(ui));
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    fn click_at(app: &mut BratskApp, ctx: &egui::Context, pos: egui::Pos2) {
+        let _ = render_advanced(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_advanced(app, ctx, vec![pointer(true)]);
+        let _ = render_advanced(app, ctx, vec![pointer(false)]);
+    }
+
+    fn press_key(app: &mut BratskApp, ctx: &egui::Context, key: egui::Key) {
+        for pressed in [true, false] {
+            let _ = render_advanced(
+                app,
+                ctx,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    fn open_advanced(app: &mut BratskApp, ctx: &egui::Context) {
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let shapes = render_advanced(app, ctx, Vec::new());
+        let header = find_text_rect(&shapes, "Дополнительно")
+            .expect("заголовок «Дополнительно» должен быть нарисован")
+            .center();
+        click_at(app, ctx, header);
+        for _ in 0..5 {
+            let shapes = render_advanced(app, ctx, Vec::new());
+            if find_text_rect(&shapes, "seed-bypass").is_some() {
+                return;
+            }
+        }
+        panic!("после раскрытия «Дополнительно» поля ввода не появились");
+    }
+
+    fn field_positions(ctx: &egui::Context, app: &mut BratskApp) -> (egui::Pos2, egui::Pos2, egui::Pos2) {
+        let shapes = render_advanced(app, ctx, Vec::new());
+        let bypass =
+            find_text_rect(&shapes, "seed-bypass").expect("поле bypass должно быть видно").right_center();
+        let target = find_text_rect(&shapes, "seed-target:443")
+            .expect("поле check_target должно быть видно")
+            .right_center();
+        let listen =
+            find_text_rect(&shapes, "127.0.0.1:18080").expect("поле listen должно быть видно").right_center();
+        (bypass, target, listen)
+    }
+
+    fn assert_no_store_ops(spy: &Arc<SpyStore>, context: &str) {
+        let (gets, sets, deletes) = spy.log();
+        assert!(gets.is_empty(), "{context}: лишние чтения секретов: {gets:?}");
+        assert!(sets.is_empty(), "{context}: лишние записи секретов: {sets:?}");
+        assert!(deletes.is_empty(), "{context}: лишние удаления секретов: {deletes:?}");
+    }
+
+    fn assert_no_secret_in_text(text: &str, place: &str) {
+        for secret in [OFFICE_OLD, OFFICE_NEW, OFFICE_LATEST, HOME_SECRET, PANEL_SECRET] {
+            assert!(!text.contains(secret), "секрет в {place}: {text}");
+        }
+    }
+
+    fn wait_saver_idle(app: &BratskApp, context: &str) {
+        let saver = app.existing_saver().expect("фоновое сохранение должно быть создано");
+        assert!(saver.wait_idle(Duration::from_secs(5)), "{context}: очередь сохранения не опустела");
+    }
+
+    #[test]
+    fn advanced_input_does_not_save_per_keystroke_and_flushes_on_confirm_and_exit() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-input");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let initial_file = std::fs::read(&path).unwrap();
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        let ctx = egui::Context::default();
+        open_advanced(&mut app, &ctx);
+        let (bypass_pos, target_pos, listen_pos) = field_positions(&ctx, &mut app);
+
+        // Ввод в bypass: каждый символ меняет память формы, но не файл и не хранилище.
+        click_at(&mut app, &ctx, bypass_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let mut expected_bypass = "seed-bypass".to_string();
+        for ch in "X;Y".chars() {
+            let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text(ch.to_string())]);
+            expected_bypass.push(ch);
+            assert_eq!(app.settings.bypass, expected_bypass);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                initial_file,
+                "ввод в bypass не должен писать файл на каждый символ"
+            );
+            assert_no_store_ops(&spy, "ввод bypass");
+        }
+
+        // Enter подтверждает поле: сохраняется последнее значение, секреты не трогаются.
+        press_key(&mut app, &ctx, egui::Key::Enter);
+        wait_saver_idle(&app, "подтверждение bypass");
+        app.poll();
+        let after_bypass = std::fs::read(&path).unwrap();
+        assert_ne!(after_bypass, initial_file);
+        assert!(String::from_utf8_lossy(&after_bypass).contains(&expected_bypass));
+        assert_no_store_ops(&spy, "подтверждение bypass");
+
+        // Ввод в check_target не пишет файл до потери фокуса.
+        click_at(&mut app, &ctx, target_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let mut expected_target = "seed-target:443".to_string();
+        for ch in "A:B".chars() {
+            let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text(ch.to_string())]);
+            expected_target.push(ch);
+            assert_eq!(app.settings.check_target, expected_target);
+            assert_eq!(std::fs::read(&path).unwrap(), after_bypass, "ввод в check_target не пишет файл");
+            assert_no_store_ops(&spy, "ввод check_target");
+        }
+
+        // Переход на listen подтверждает check_target: одна запись на подтверждение.
+        click_at(&mut app, &ctx, listen_pos);
+        wait_saver_idle(&app, "подтверждение check_target");
+        app.poll();
+        let after_target = std::fs::read(&path).unwrap();
+        assert_ne!(after_target, after_bypass);
+        let target_text = String::from_utf8_lossy(&after_target).to_string();
+        assert!(target_text.contains(&expected_target));
+        assert_no_store_ops(&spy, "подтверждение check_target");
+
+        // Некорректное промежуточное значение listen не затирает последнее
+        // корректное значение и не пишет файл.
+        press_key(&mut app, &ctx, egui::Key::End);
+        let valid_prefixes = ["127.0.0.1:1808", "127.0.0.1:180", "127.0.0.1:18", "127.0.0.1:1"];
+        for expected in valid_prefixes {
+            press_key(&mut app, &ctx, egui::Key::Backspace);
+            assert_eq!(app.settings.listen, expected.parse::<SocketAddr>().unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), after_target, "ввод listen не пишет файл");
+            assert_no_store_ops(&spy, "ввод listen");
+        }
+        press_key(&mut app, &ctx, egui::Key::Backspace);
+        assert_eq!(
+            app.settings.listen,
+            "127.0.0.1:1".parse::<SocketAddr>().unwrap(),
+            "некорректный промежуточный адрес не должен затирать последнее корректное значение"
+        );
+        for ch in "8090".chars() {
+            let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text(ch.to_string())]);
+            assert_eq!(std::fs::read(&path).unwrap(), after_target, "ввод listen не пишет файл");
+            assert_no_store_ops(&spy, "ввод listen");
+        }
+        let expected_listen = "127.0.0.1:8090".parse::<SocketAddr>().unwrap();
+        assert_eq!(app.settings.listen, expected_listen);
+
+        // Явное подтверждение кнопкой сохраняет последнее корректное значение listen.
+        let shapes = render_advanced(&mut app, &ctx, Vec::new());
+        let save_button = find_text_rect(&shapes, "Сохранить настройки")
+            .expect("кнопка подтверждения дополнительных настроек должна быть видна")
+            .center();
+        click_at(&mut app, &ctx, save_button);
+        wait_saver_idle(&app, "подтверждение listen");
+        app.poll();
+        let after_save = std::fs::read(&path).unwrap();
+        assert_ne!(after_save, after_target);
+        let saved_text = String::from_utf8_lossy(&after_save).to_string();
+        assert!(saved_text.contains("127.0.0.1:8090"));
+        assert_no_secret_in_text(&saved_text, "файл настроек после подтверждения");
+        assert_no_store_ops(&spy, "подтверждение listen");
+
+        // Неподтверждённый ввод при выходе сохраняется ограниченным flush.
+        click_at(&mut app, &ctx, bypass_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        for ch in ";exit".chars() {
+            let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text(ch.to_string())]);
+            assert_eq!(std::fs::read(&path).unwrap(), after_save, "ввод перед выходом не пишет файл");
+        }
+        let expected_exit_bypass = format!("{expected_bypass};exit");
+        assert_eq!(app.settings.bypass, expected_exit_bypass);
+        let started = Instant::now();
+        eframe::App::on_exit(&mut app, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "flush при выходе без блокировки должен завершиться быстро: {:?}",
+            started.elapsed()
+        );
+        wait_saver_idle(&app, "выход");
+        app.poll();
+        assert!(app.notice.as_ref().is_none_or(|(_, is_error, _)| !is_error), "{:?}", app.notice);
+        assert_no_store_ops(&spy, "выход");
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(final_text.contains(&expected_exit_bypass));
+        assert!(final_text.contains(&expected_target));
+        assert!(final_text.contains("127.0.0.1:8090"));
+        assert_no_secret_in_text(&final_text, "файл настроек после выхода");
+
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.bypass, expected_exit_bypass);
+        assert_eq!(reloaded.check_target, expected_target);
+        assert_eq!(reloaded.listen, expected_listen);
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_OLD));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+
+    #[test]
+    fn blocked_store_does_not_block_ui_and_coalesces_to_latest_without_touching_other_secrets() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-blocked");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let initial_file = std::fs::read(&path).unwrap();
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        let gate = Gate::new();
+        spy.block_set(gate.clone());
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        let started = Instant::now();
+        app.commit_form();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "подтверждение формы не должно ждать хранилище: {:?}",
+            started.elapsed()
+        );
+        assert!(gate.wait_reached(Duration::from_secs(5)), "фоновая запись должна начаться");
+        assert_eq!(std::fs::read(&path).unwrap(), initial_file, "до завершения записи файл не меняется");
+
+        // Пока фоновая запись заблокирована, интерфейс рисуется и принимает ввод.
+        let ctx = egui::Context::default();
+        open_advanced(&mut app, &ctx);
+        let (bypass_pos, _, _) = field_positions(&ctx, &mut app);
+        click_at(&mut app, &ctx, bypass_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let frame_started = Instant::now();
+        let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text("Z".into())]);
+        assert!(
+            frame_started.elapsed() < Duration::from_millis(500),
+            "кадр с вводом не должен ждать заблокированное хранилище: {:?}",
+            frame_started.elapsed()
+        );
+        assert_eq!(app.settings.bypass, "seed-bypassZ");
+        assert_eq!(std::fs::read(&path).unwrap(), initial_file, "ввод не пишет файл до подтверждения");
+
+        // Много подтверждений подряд заменяют один ожидающий снимок; побеждает последний.
+        let loop_started = Instant::now();
+        let mut latest = String::new();
+        for i in 0..20 {
+            latest = format!("synthetic-p17-latest-{i:02}");
+            app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+            app.form.as_mut().unwrap().password = latest.clone();
+            let enqueue_started = Instant::now();
+            app.commit_form();
+            assert!(
+                enqueue_started.elapsed() < Duration::from_millis(200),
+                "подтверждение {i} не должно ждать хранилище: {:?}",
+                enqueue_started.elapsed()
+            );
+        }
+        assert!(
+            loop_started.elapsed() < Duration::from_secs(2),
+            "серия подтверждений при заблокированном хранилище не должна растягиваться: {:?}",
+            loop_started.elapsed()
+        );
+        assert!(app.existing_saver().is_some(), "фоновое сохранение должно быть создано");
+
+        gate.release();
+        wait_saver_idle(&app, "разблокированное сохранение");
+        app.poll();
+
+        let (gets, sets, deletes) = spy.log();
+        assert_eq!(
+            gets,
+            vec!["Bratsk/office".to_string(), "Bratsk/office".to_string()],
+            "должен читаться только изменённый профиль: {gets:?}"
+        );
+        assert_eq!(
+            sets,
+            vec![
+                ("Bratsk/office".to_string(), OFFICE_NEW.to_string()),
+                ("Bratsk/office".to_string(), latest.clone()),
+            ],
+            "подтверждения должны свернуться в первую и последнюю запись: {sets:?}"
+        );
+        assert!(deletes.is_empty(), "удалений быть не должно: {deletes:?}");
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(latest.as_str()));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(HOME_SECRET));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(PANEL_SECRET));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("seed-bypassZ"), "последний снимок должен включать ввод: {text}");
+        assert_no_secret_in_text(&text, "файл настроек после фоновой записи");
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.bypass, "seed-bypassZ");
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(latest.as_str()));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+
+    #[test]
+    fn save_error_is_visible_secret_hidden_and_retry_writes_latest() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-error");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let initial_file = std::fs::read(&path).unwrap();
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        spy.set_fail(true);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        app.commit_form();
+        wait_saver_idle(&app, "ошибочная запись");
+
+        let buffer = LogBuffer::new(64);
+        let subscriber = tracing_subscriber::registry().with(buffer.layer());
+        tracing::subscriber::with_default(subscriber, || app.poll());
+        let logs = buffer.since(0);
+
+        let (message, is_error, _) = app.notice.clone().expect("ошибка сохранения должна быть видна");
+        assert!(is_error, "ошибка должна помечаться как ошибка: {message}");
+        assert!(message.contains("Не удалось сохранить настройки"), "{message}");
+        assert_no_secret_in_text(&message, "уведомление об ошибке");
+        assert!(message.contains("[скрыто]"), "значение секрета должно быть скрыто: {message}");
+        for line in &logs {
+            assert_no_secret_in_text(&line.message, "журнал ошибки");
+        }
+        assert!(logs.iter().any(|line| line.level == Level::ERROR), "ошибка должна попасть в журнал");
+
+        assert_eq!(std::fs::read(&path).unwrap(), initial_file, "ошибочная запись не меняет файл");
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(OFFICE_OLD));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(HOME_SECRET));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(PANEL_SECRET));
+        assert!(
+            !app.form.as_ref().expect("форма профиля заполнена").show_password,
+            "после ошибки пароль в форме должен оставаться скрытым"
+        );
+        let (gets, sets, deletes) = spy.log();
+        assert_eq!(sets, vec![("Bratsk/office".to_string(), OFFICE_NEW.to_string())]);
+        assert!(gets.iter().all(|key| key == "Bratsk/office"), "{gets:?}");
+        assert!(deletes.is_empty(), "{deletes:?}");
+
+        // После устранения отказа повторное подтверждение сохраняет последнее значение.
+        spy.set_fail(false);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_LATEST.into();
+        app.commit_form();
+        wait_saver_idle(&app, "повторная запись");
+        app.poll();
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(OFFICE_LATEST));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(HOME_SECRET));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(PANEL_SECRET));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_no_secret_in_text(&text, "файл настроек после повтора");
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_LATEST));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+
+    #[test]
+    fn exit_flush_is_bounded_when_store_blocks_and_saves_pending_latest_after_release() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-exit-timeout");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        let gate = Gate::new();
+        spy.block_set(gate.clone());
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        app.commit_form();
+        assert!(gate.wait_reached(Duration::from_secs(5)), "фоновая запись должна начаться");
+
+        // Неподтверждённое изменение в памяти должно попасть в flush при выходе.
+        app.settings.bypass = "exit-latest-bypass".into();
+        let started = Instant::now();
+        eframe::App::on_exit(&mut app, None);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(4),
+            "выход должен подождать доступное хранилище в пределах бюджета flush: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "выход не должен зависать дольше ограниченного flush: {elapsed:?}"
+        );
+        let (message, is_error, _) = app.notice.clone().expect("ошибка таймаута flush должна быть видна");
+        assert!(is_error, "{message}");
+        assert!(message.contains("Не удалось сохранить настройки"), "{message}");
+        assert_no_secret_in_text(&message, "уведомление о таймауте выхода");
+
+        // Разблокировка хранилища после таймаута не теряет последний снимок.
+        gate.release();
+        wait_saver_idle(&app, "после освобождения хранилища");
+        app.poll();
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(OFFICE_NEW));
+        assert_eq!(spy.value("Bratsk/home").as_deref(), Some(HOME_SECRET));
+        assert_eq!(spy.value("Bratsk/panel").as_deref(), Some(PANEL_SECRET));
+        let (gets, sets, deletes) = spy.log();
+        assert_eq!(
+            sets,
+            vec![("Bratsk/office".to_string(), OFFICE_NEW.to_string())],
+            "ожидаемый снимок выхода не должен повторно писать неизменённый пароль: {sets:?}"
+        );
+        assert_eq!(gets, vec!["Bratsk/office".to_string()], "{gets:?}");
+        assert!(deletes.is_empty(), "{deletes:?}");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("exit-latest-bypass"), "последнее состояние должно сохраниться: {text}");
+        assert_no_secret_in_text(&text, "файл настроек после выхода");
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.bypass, "exit-latest-bypass");
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_NEW));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+
+    #[test]
+    fn poll_does_not_show_stale_failure_after_newer_success() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-stale-poll");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        // seq = 1 завершается ошибкой и остаётся непрочитанным.
+        spy.set_fail(true);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        app.commit_form();
+        wait_saver_idle(&app, "первая ошибочная запись");
+
+        // seq = 2 успевает сохраниться до следующего poll().
+        spy.set_fail(false);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_LATEST.into();
+        app.commit_form();
+        wait_saver_idle(&app, "вторая успешная запись");
+        assert_eq!(spy.value("Bratsk/office").as_deref(), Some(OFFICE_LATEST));
+
+        let buffer = LogBuffer::new(64);
+        let subscriber = tracing_subscriber::registry().with(buffer.layer());
+        tracing::subscriber::with_default(subscriber, || app.poll());
+        let logs = buffer.since(0);
+
+        assert!(
+            app.notice.as_ref().is_none_or(|(_, is_error, _)| !is_error),
+            "успешное сохранение новее ошибки не должно показывать ложную ошибку: {:?}",
+            app.notice
+        );
+        assert!(
+            logs.iter().all(|line| line.level != Level::ERROR),
+            "в журнале не должно быть устаревшей ошибки сохранения: {logs:?}"
+        );
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_LATEST));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+
+    #[test]
+    fn flush_does_not_report_stale_failure_after_newer_success() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-stale-flush");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        // seq = 1 завершается ошибкой и не забирается через poll().
+        spy.set_fail(true);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().password = OFFICE_NEW.into();
+        app.commit_form();
+        wait_saver_idle(&app, "ошибочная запись перед flush");
+
+        // Более новый снимок сохраняется успешно в flush(): возврат true не
+        // должен сопровождаться уведомлением об устаревшей ошибке.
+        spy.set_fail(false);
+        app.settings.bypass = "flush-after-stale-error".into();
+        let started = Instant::now();
+        let saved = app.flush_settings();
+        assert!(saved, "flush должен вернуть true после успешной записи более нового снимка");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "flush не должен ждать лишнего: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            app.notice.as_ref().is_none_or(|(_, is_error, _)| !is_error),
+            "flush не должен показывать уведомление об устаревшей ошибке: {:?}",
+            app.notice
+        );
+
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.bypass, "flush-after-stale-error");
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_NEW));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_no_secret_in_text(&text, "файл настроек после flush");
+    }
+
+    #[test]
+    fn invalid_listen_input_is_reported_on_focus_loss_without_changing_address() {
+        let rt = runtime();
+        let dir = TempDir::new("p17-invalid-listen");
+        let spy = Arc::new(SpyStore::default());
+        let loaded = seed_settings(dir.path(), &spy);
+        let path = dir.path().join("settings.toml");
+        let expected: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        let mut app = build_app(&rt, dir.path(), loaded, spy.clone());
+
+        let ctx = egui::Context::default();
+        open_advanced(&mut app, &ctx);
+        let (bypass_pos, _, listen_pos) = field_positions(&ctx, &mut app);
+
+        click_at(&mut app, &ctx, listen_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let _ = render_advanced(&mut app, &ctx, vec![egui::Event::Text("x".into())]);
+        assert_eq!(
+            app.settings.listen, expected,
+            "некорректный ввод не должен применять недопустимый SocketAddr"
+        );
+
+        // Уход фокуса с некорректным значением не должен быть молчаливым.
+        click_at(&mut app, &ctx, bypass_pos);
+        if let Some(saver) = app.existing_saver() {
+            assert!(saver.wait_idle(Duration::from_secs(5)), "очередь сохранения не опустела");
+        }
+        app.poll();
+
+        let (message, is_error, _) =
+            app.notice.clone().expect("некорректный адрес локального прокси должен дать уведомление");
+        assert!(is_error, "уведомление о некорректном адресе должно быть ошибкой: {message}");
+        assert!(!message.is_empty(), "уведомление об ошибке не должно быть пустым");
+        assert_eq!(
+            app.settings.listen, expected,
+            "некорректный ввод не должен менять последний корректный адрес"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("18080x"), "некорректный адрес не должен попадать в файл: {text}");
+        let reloaded = Settings::load(&path, spy.as_ref()).unwrap();
+        assert_eq!(reloaded.listen, expected);
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(OFFICE_OLD));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(HOME_SECRET));
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(PANEL_SECRET));
+    }
+}
+
+#[cfg(test)]
+mod tls_split_ui_tests {
+    //! #56: интерфейс и сохранение `tls_split` при `tls = true` и `tls = false`.
+    //! Окно не создаётся: egui рисуется в память, accesskit проверяет
+    //! доступность и состояние переключателя.
+
+    use super::test_support::{make_engine, prior_proxy, runtime, FakeOps, TempDir};
+    use super::*;
+    use bratsk_app::secrets::MemoryStore;
+    use bratsk_core::ProxyProfile;
+
+    const CHECKBOX_LABEL: &str = "Делить первый ClientHello на две записи";
+
+    fn profile(tls: bool, tls_split: bool) -> ProxyProfile {
+        ProxyProfile {
+            name: "protected".into(),
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".into(),
+            port: 3128,
+            username: None,
+            password: None,
+            tls,
+            tls_server_name: tls.then(|| "localhost".into()),
+            tls_ca_file: None,
+            tls_split,
+        }
+    }
+
+    fn single_profile_settings(tls: bool, tls_split: bool) -> Settings {
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::LocalOnly,
+            active_profile: Some("protected".into()),
+            profiles: vec![profile(tls, tls_split)],
+            ..Settings::default()
+        }
+    }
+
+    fn app_with_settings(rt: &tokio::runtime::Runtime, dir: &TempDir, settings: Settings) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = (!settings.profiles.is_empty()).then_some(0);
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(MemoryStore::default()),
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(64),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn render_editor(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::epaint::ClippedShape>, Option<egui::accesskit::TreeUpdate>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.editor(ui));
+        let update = output.platform_output.accesskit_update.clone();
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        (shapes, update)
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn checkbox_node(update: Option<&egui::accesskit::TreeUpdate>) -> &egui::accesskit::Node {
+        let update = update.expect("ожидалось обновление дерева accesskit");
+        update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| {
+                node.role() == egui::accesskit::Role::CheckBox && node.label() == Some(CHECKBOX_LABEL)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "чекбокс «{CHECKBOX_LABEL}» не найден: {:?}",
+                    update
+                        .nodes
+                        .iter()
+                        .filter(|(_, node)| node.role() == egui::accesskit::Role::CheckBox)
+                        .map(|(_, node)| node.label())
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn click_text(app: &mut BratskApp, ctx: &egui::Context, label: &str) {
+        let (shapes, _) = render_editor(app, ctx, Vec::new());
+        let center = find_text_center(&shapes, label)
+            .unwrap_or_else(|| panic!("текст «{label}» не найден в редакторе"));
+        let _ = render_editor(app, ctx, vec![egui::Event::PointerMoved(center)]);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_editor(app, ctx, vec![pointer(true)]);
+        let _ = render_editor(app, ctx, vec![pointer(false)]);
+    }
+
+    #[test]
+    fn protected_profile_ui_shows_forced_checked_disabled_split_and_preserves_false() {
+        let rt = runtime();
+        let dir = TempDir::new("tls-split-ui-protected");
+        let mut app = app_with_settings(&rt, &dir, single_profile_settings(true, false));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        // Первый кадр создаёт дерево, второй стабильно отдаёт узлы виджетов.
+        let _ = render_editor(&mut app, &ctx, Vec::new());
+        let (shapes, update) = render_editor(&mut app, &ctx, Vec::new());
+        let node = checkbox_node(update.as_ref());
+        assert!(node.is_disabled(), "при tls=true переключатель tls_split должен быть заблокирован");
+        assert_eq!(
+            node.toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "при tls=true переключатель должен выглядеть включённым даже при сохранённом false"
+        );
+        assert!(
+            !app.form.as_ref().unwrap().tls_split,
+            "отображение «включено» не должно перезаписывать сохранённое tls_split=false"
+        );
+        let text = rendered_text(&shapes);
+        assert!(
+            text.contains("tls_split не действует") && text.contains("сохраняется"),
+            "в интерфейсе нет предупреждения о принудительном разделении при tls=true: {text}"
+        );
+
+        // Клик по заблокированному переключателю ничего не меняет.
+        click_text(&mut app, &ctx, CHECKBOX_LABEL);
+        assert!(
+            !app.form.as_ref().unwrap().tls_split,
+            "клик по заблокированному переключателю не должен менять tls_split=false"
+        );
+        let (_, update) = render_editor(&mut app, &ctx, Vec::new());
+        let node = checkbox_node(update.as_ref());
+        assert!(node.is_disabled());
+        assert_eq!(node.toggled(), Some(egui::accesskit::Toggled::True));
+
+        // Без TLS переключатель снова активен и показывает сохранённое false.
+        app.form.as_mut().unwrap().tls = false;
+        let (shapes, update) = render_editor(&mut app, &ctx, Vec::new());
+        let node = checkbox_node(update.as_ref());
+        assert!(!node.is_disabled(), "без TLS переключатель должен быть доступен");
+        assert_eq!(
+            node.toggled(),
+            Some(egui::accesskit::Toggled::False),
+            "после снятия TLS должен показаться сохранённый tls_split=false"
+        );
+        assert!(!app.form.as_ref().unwrap().tls_split);
+        let text = rendered_text(&shapes);
+        assert!(
+            !text.contains("tls_split не действует"),
+            "предупреждение о tls=true не должно оставаться без TLS: {text}"
+        );
+
+        // Активный переключатель по клику включает разделение.
+        click_text(&mut app, &ctx, CHECKBOX_LABEL);
+        assert!(
+            app.form.as_ref().unwrap().tls_split,
+            "клик по активному переключателю должен включить tls_split"
+        );
+        let (_, update) = render_editor(&mut app, &ctx, Vec::new());
+        let node = checkbox_node(update.as_ref());
+        assert!(!node.is_disabled());
+        assert_eq!(node.toggled(), Some(egui::accesskit::Toggled::True));
+    }
+
+    #[test]
+    fn ui_commit_and_save_preserve_explicit_tls_split_values() {
+        let cases = [(true, false, true), (true, true, true), (false, false, false), (false, true, true)];
+        for (tls, split, expected_effective) in cases {
+            let rt = runtime();
+            let dir = TempDir::new("tls-split-ui-save");
+            let mut app = app_with_settings(&rt, &dir, single_profile_settings(tls, split));
+            let ctx = egui::Context::default();
+            let _ = render_editor(&mut app, &ctx, Vec::new());
+
+            app.commit_form();
+            assert!(app.form_error.is_none(), "ошибка формы: {:?}", app.form_error);
+            assert!(app.flush_settings(), "настройки не сохранились (tls={tls}, tls_split={split})");
+            let path = dir.path().join("settings.toml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("tls = {tls}")), "tls={tls} потерян: {text}");
+            assert!(text.contains(&format!("tls_split = {split}")), "tls_split={split} потерян: {text}");
+            let store = MemoryStore::default();
+            let reloaded = Settings::load(&path, &store).unwrap();
+            assert_eq!(reloaded.file_load_error, None);
+            let profile = &reloaded.profiles[0];
+            assert_eq!(profile.tls, tls);
+            assert_eq!(profile.tls_split, split);
+            assert_eq!(profile.effective_tls_split(), expected_effective);
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_proxy_tests {
+    //! #68: адрес и примеры для локального прокси с учётом фактического
+    //! прослушивания: wildcard, IPv4, IPv6, нестандартный порт, оболочки и
+    //! отсутствие учётных данных. Только синтетический профиль и подменные Ops.
+
+    use super::test_support::{make_engine, runtime, wait_for, FakeOps, TempDir};
+    use super::*;
+    use crate::local_proxy::{self, Shell};
+    use bratsk_core::ProxyProfile;
+    use bratsk_platform::SystemProxyState;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    const USERNAME: &str = "synthetic-68-user";
+    const PASSWORD: &str = "synthetic-68-p@ss:word";
+
+    fn settings_with(listen: &str) -> Settings {
+        Settings {
+            listen: listen.parse().unwrap(),
+            mode: Mode::LocalOnly,
+            active_profile: Some("профиль-68".into()),
+            profiles: vec![ProxyProfile {
+                name: "профиль-68".into(),
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: 3128,
+                username: Some(USERNAME.into()),
+                password: Some(PASSWORD.into()),
+                tls: false,
+                tls_server_name: None,
+                tls_ca_file: None,
+                tls_split: true,
+            }],
+            ..Settings::default()
+        }
+    }
+
+    fn build_app(rt: &tokio::runtime::Runtime, dir: &TempDir, settings: Settings) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(SystemProxyState::default()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n));
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(bratsk_app::secrets::MemoryStore::default()),
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn render(app: &mut BratskApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 3000.0))),
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_text(out: &egui::FullOutput) -> String {
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn copy_labels(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let label = &text.galley.job.text;
+                    let is_copy = label.starts_with("Копировать") || label.starts_with("Скопировать");
+                    if is_copy && !out.iter().any(|v| v == label) {
+                        out.push(label.clone());
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut labels);
+        }
+        labels
+    }
+
+    fn click_at(app: &mut BratskApp, ctx: &egui::Context, pos: egui::Pos2) -> Vec<egui::OutputCommand> {
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut commands = Vec::new();
+        for event in [egui::Event::PointerMoved(pos), pointer(true), pointer(false)] {
+            let out = render(app, ctx, vec![event]);
+            commands.extend(out.platform_output.commands);
+        }
+        commands
+    }
+
+    /// Рисует главное окно и нажимает все найденные кнопки копирования.
+    /// Возвращает текст последнего кадра и пары «подпись кнопки → скопированный текст».
+    fn show_and_copy_all(app: &mut BratskApp, ctx: &egui::Context) -> (String, Vec<(String, String)>) {
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let first = render(app, ctx, Vec::new());
+        let text = rendered_text(&first);
+        let mut labels = copy_labels(&first.shapes);
+        assert!(!labels.is_empty(), "в окне нет кнопок копирования: {text}");
+
+        let mut copied = Vec::new();
+        while !labels.is_empty() {
+            let label = labels.remove(0);
+            let out = render(app, ctx, Vec::new());
+            let rect = find_text_rect(&out.shapes, &label)
+                .unwrap_or_else(|| panic!("кнопка «{label}» пропала из окна"));
+            let texts: Vec<String> = click_at(app, ctx, rect.center())
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                texts.len(),
+                1,
+                "кнопка «{label}» должна один раз положить текст в буфер обмена: {texts:?}"
+            );
+            copied.push((label, texts.into_iter().next().unwrap()));
+        }
+        (text, copied)
+    }
+
+    fn assert_no_credentials(text: &str, place: &str) {
+        assert!(!text.contains(USERNAME), "в {place} попал логин: {text}");
+        assert!(!text.contains(PASSWORD), "в {place} попал пароль: {text}");
+        assert!(!text.contains('@'), "в {place} найдены учётные данные/email: {text}");
+    }
+
+    #[test]
+    fn wildcard_ipv4_ipv6_and_ports_map_to_loopback_and_format_urls() {
+        let cases = [
+            ("0.0.0.0:1", "127.0.0.1:1"),
+            ("0.0.0.0:18080", "127.0.0.1:18080"),
+            ("0.0.0.0:65535", "127.0.0.1:65535"),
+            ("[::]:1", "[::1]:1"),
+            ("[::]:18080", "[::1]:18080"),
+            ("[::]:65535", "[::1]:65535"),
+            ("127.0.0.1:1", "127.0.0.1:1"),
+            ("127.0.0.1:18080", "127.0.0.1:18080"),
+            ("127.0.0.1:3129", "127.0.0.1:3129"),
+            ("[::1]:1", "[::1]:1"),
+            ("[::1]:18080", "[::1]:18080"),
+            ("[::1]:3129", "[::1]:3129"),
+            ("127.0.0.2:8080", "127.0.0.2:8080"),
+            ("192.0.2.1:8080", "192.0.2.1:8080"),
+        ];
+        for (listen, expected) in cases {
+            let listen: SocketAddr = listen.parse().unwrap();
+            let client = local_proxy::client_addr(listen);
+            assert_eq!(client.to_string(), expected, "адрес для приложений ({listen})");
+
+            let http = local_proxy::http_url(listen);
+            assert_eq!(http, format!("http://{expected}"), "HTTP URL для {listen}");
+            let socks = local_proxy::socks_url(listen);
+            assert!(
+                socks == format!("socks5h://{expected}") || socks == format!("socks5://{expected}"),
+                "SOCKS URL для {listen}: {socks}"
+            );
+            if expected.starts_with('[') {
+                assert!(http.starts_with("http://["), "IPv6 URL должен быть в скобках: {http}");
+                assert!(http.contains("]:"), "IPv6 URL без порта после скобок: {http}");
+                assert!(!http.contains("http://::"), "IPv6 URL без скобок: {http}");
+                assert!(!http.contains("[["), "двойные скобки IPv6: {http}");
+                assert!(!socks.contains("//::"), "SOCKS IPv6 URL без скобок: {socks}");
+            }
+        }
+    }
+
+    #[test]
+    fn env_examples_cover_all_variables_and_shells_with_effective_address() {
+        let listens = ["0.0.0.0:18081", "[::]:18081", "127.0.0.1:3129", "[::1]:3129"];
+        let mut categories = std::collections::BTreeSet::new();
+        for listen in listens {
+            let listen: SocketAddr = listen.parse().unwrap();
+            let expected = local_proxy::client_addr(listen).to_string();
+            let http = format!("http://{expected}");
+            for shell in Shell::ALL {
+                let label = shell.label().to_lowercase();
+                let category = if label.contains("powershell") || label.contains("pwsh") {
+                    "powershell"
+                } else if label.contains("cmd") {
+                    "cmd"
+                } else if label.contains("fish") {
+                    "fish"
+                } else {
+                    "posix"
+                };
+                categories.insert(category);
+
+                let text = local_proxy::env_lines(listen, shell);
+                let lines: Vec<&str> = text.lines().collect();
+                assert_eq!(lines.len(), 3, "{shell:?} {listen}: {text}");
+                for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                    let line = lines
+                        .iter()
+                        .find(|line| line.contains(var))
+                        .unwrap_or_else(|| panic!("{shell:?} {listen}: нет {var} в {text}"));
+                    assert!(
+                        line.contains(&expected),
+                        "{shell:?} {listen}: {var} без адреса {expected}: {line}"
+                    );
+                }
+                let line_with = |var: &str| lines.iter().find(|line| line.contains(var)).copied().unwrap();
+                assert!(line_with("HTTP_PROXY").contains(&http), "{shell:?} {listen}: {text}");
+                assert!(line_with("HTTPS_PROXY").contains(&http), "{shell:?} {listen}: {text}");
+                let all = line_with("ALL_PROXY");
+                assert!(
+                    all.contains(&format!("socks5h://{expected}"))
+                        || all.contains(&format!("socks5://{expected}"))
+                        || all.contains(&http),
+                    "{shell:?} {listen}: ALL_PROXY без URL: {all}"
+                );
+                match category {
+                    "posix" => {
+                        for line in &lines {
+                            assert!(line.starts_with("export "), "{shell:?}: {line}");
+                        }
+                    }
+                    "powershell" => {
+                        for line in &lines {
+                            assert!(line.contains("$env:"), "{shell:?}: {line}");
+                        }
+                    }
+                    "cmd" => {
+                        for line in &lines {
+                            assert!(line.starts_with("set ") && !line.contains("$env:"), "{shell:?}: {line}");
+                        }
+                    }
+                    "fish" => {
+                        for line in &lines {
+                            assert!(line.starts_with("set -gx "), "{shell:?}: {line}");
+                        }
+                    }
+                    other => panic!("неизвестная оболочка {other}: {shell:?}"),
+                }
+                assert!(!text.contains("0.0.0.0"), "{shell:?} {listen}: wildcard в примерах: {text}");
+                assert!(!text.contains("[::]:"), "{shell:?} {listen}: IPv6 wildcard в примерах: {text}");
+                assert!(!text.contains('@'), "{shell:?} {listen}: лишние учётные данные: {text}");
+                if expected.starts_with('[') {
+                    assert!(!text.contains("http://::"), "{shell:?} {listen}: IPv6 без скобок: {text}");
+                    assert!(!text.contains("[["), "{shell:?} {listen}: двойные скобки: {text}");
+                }
+            }
+        }
+        for expected in ["posix", "powershell", "cmd", "fish"] {
+            assert!(categories.contains(expected), "нет оболочки {expected}: {categories:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_commands_use_effective_address_and_no_credentials() {
+        for listen in ["0.0.0.0:18081", "[::]:18081", "127.0.0.1:18081", "[::1]:3129"] {
+            let listen: SocketAddr = listen.parse().unwrap();
+            let expected = local_proxy::client_addr(listen).to_string();
+            let text = local_proxy::terminal_commands(listen);
+            assert!(text.contains("curl"), "{listen}: нет curl в {text}");
+            assert!(text.contains("git"), "{listen}: нет git в {text}");
+            assert!(
+                text.contains(&format!("http://{expected}")),
+                "{listen}: нет HTTP-адреса {expected} в {text}"
+            );
+            assert!(
+                text.contains(&format!("socks5h://{expected}"))
+                    || text.contains(&format!("socks5://{expected}")),
+                "{listen}: нет SOCKS-адреса {expected} в {text}"
+            );
+            assert!(
+                text.lines().filter(|line| line.contains("curl")).count() >= 2,
+                "{listen}: ожидались примеры curl для HTTP и SOCKS5: {text}"
+            );
+            assert!(!text.contains("0.0.0.0"), "{listen}: wildcard в командах: {text}");
+            assert!(!text.contains("[::]:"), "{listen}: IPv6 wildcard в командах: {text}");
+            assert!(!text.contains('@'), "{listen}: учётные данные в командах: {text}");
+            if expected.starts_with('[') {
+                assert!(!text.contains("http://::"), "{listen}: IPv6 без скобок: {text}");
+                assert!(!text.contains("[["), "{listen}: двойные скобки: {text}");
+            }
+        }
+    }
+
+    /// Проверяет, что каждое вхождение `url` окружено двойными кавычками,
+    /// и возвращает число вхождений.
+    fn assert_double_quoted_urls(text: &str, url: &str, context: &str) -> usize {
+        let mut rest = text;
+        let mut count = 0;
+        while let Some(pos) = rest.find(url) {
+            let before = rest[..pos].chars().next_back();
+            let after = rest[pos + url.len()..].chars().next();
+            assert_eq!(before, Some('"'), "{context}: URL {url} должен открываться двойной кавычкой: {text}");
+            assert_eq!(after, Some('"'), "{context}: URL {url} должен закрываться двойной кавычкой: {text}");
+            count += 1;
+            rest = &rest[pos + url.len()..];
+        }
+        count
+    }
+
+    /// Разбивает команду на аргументы, снимая парные двойные кавычки так,
+    /// как это делают sh/bash/zsh/fish/PowerShell и `curl`/`git` в cmd.exe.
+    fn split_command_arguments(line: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut token_started = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    token_started = true;
+                }
+                ' ' | '\t' if !in_quotes => {
+                    if token_started {
+                        args.push(std::mem::take(&mut current));
+                        token_started = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    token_started = true;
+                }
+            }
+        }
+        assert!(!in_quotes, "незакрытая двойная кавычка в команде: {line}");
+        if token_started {
+            args.push(current);
+        }
+        args
+    }
+
+    fn assert_command_arguments(line: &str, expected: &[&str], context: &str) {
+        let args = split_command_arguments(line);
+        let actual: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(actual, expected, "{context}: {line}");
+    }
+
+    #[test]
+    fn terminal_commands_quote_urls_for_all_displayed_shells_and_globbing() {
+        let cases = ["0.0.0.0:18081", "[::]:18081", "127.0.0.1:3129", "[::1]:3129", "[2001:db8::1]:8080"];
+        for listen in cases {
+            let listen: SocketAddr = listen.parse().unwrap();
+            let http = local_proxy::http_url(listen);
+            let socks = local_proxy::socks_url(listen);
+            let text = local_proxy::terminal_commands(listen);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 3, "{listen}: ожидались три команды: {text}");
+
+            let context = format!("команды терминала {listen}");
+            let http_count = assert_double_quoted_urls(&text, &http, &context);
+            assert_eq!(http_count, 3, "{listen}: HTTP-URL должен быть в обеих командах curl и в git: {text}");
+            let socks_count = assert_double_quoted_urls(&text, &socks, &context);
+            assert_eq!(socks_count, 1, "{listen}: SOCKS-URL должен быть в команде curl: {text}");
+
+            let http_proxy = format!("http.proxy={http}");
+            let https_proxy = format!("https.proxy={http}");
+            assert_command_arguments(
+                lines[0],
+                &["curl", "--proxy", http.as_str(), "https://example.com"],
+                &context,
+            );
+            assert_command_arguments(
+                lines[1],
+                &["curl", "--proxy", socks.as_str(), "https://example.com"],
+                &context,
+            );
+            assert_command_arguments(
+                lines[2],
+                &[
+                    "git",
+                    "-c",
+                    http_proxy.as_str(),
+                    "-c",
+                    https_proxy.as_str(),
+                    "clone",
+                    "https://example.com/repo.git",
+                ],
+                &context,
+            );
+
+            let mut in_quotes = false;
+            for ch in text.chars() {
+                match ch {
+                    '"' => in_quotes = !in_quotes,
+                    '[' | ']' => assert!(
+                        in_quotes,
+                        "{listen}: квадратная скобка IPv6 вне двойных кавычек (globbing): {text}"
+                    ),
+                    _ => {}
+                }
+            }
+            assert!(!in_quotes, "{listen}: незакрытая двойная кавычка: {text}");
+            assert_no_credentials(&text, &context);
+        }
+    }
+
+    #[test]
+    fn window_shows_and_copies_wildcard_as_loopback_without_credentials() {
+        let rt = runtime();
+        let dir = TempDir::new("local-proxy-ui-wildcard");
+        let mut app = build_app(&rt, &dir, settings_with("0.0.0.0:18081"));
+        let ctx = egui::Context::default();
+        let (text, copied) = show_and_copy_all(&mut app, &ctx);
+
+        assert!(text.contains("Локальный прокси"), "нет раздела локального прокси: {text}");
+        assert!(text.contains("127.0.0.1:18081"), "в окне нет loopback-адреса: {text}");
+        for needle in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "curl", "git"] {
+            assert!(text.contains(needle), "в окне нет «{needle}»: {text}");
+        }
+        let lower = text.to_lowercase();
+        for shell in ["bash", "powershell", "cmd", "fish"] {
+            assert!(lower.contains(shell), "в окне нет поддержки оболочки {shell}: {text}");
+        }
+
+        let ordered = copied.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(copied.iter().any(|(_, value)| value == "127.0.0.1:18081"), "{copied:?}");
+        let http_line = ordered
+            .lines()
+            .find(|line| line.contains("HTTP_PROXY") && line.starts_with("export "))
+            .unwrap_or_else(|| panic!("нет POSIX-примера HTTP_PROXY: {copied:?}"));
+        assert!(http_line.contains("http://127.0.0.1:18081"), "{http_line}");
+        assert!(
+            ordered.lines().any(|line| {
+                line.contains("HTTPS_PROXY")
+                    && line.contains("http://127.0.0.1:18081")
+                    && line.starts_with("set ")
+                    && !line.contains("$env:")
+            }),
+            "нет cmd-примера HTTPS_PROXY: {copied:?}"
+        );
+        assert!(
+            ordered.lines().any(|line| {
+                line.contains("ALL_PROXY")
+                    && line.contains("127.0.0.1:18081")
+                    && line.contains("$env:")
+                    && line.starts_with("$env:")
+            }),
+            "нет PowerShell-примера ALL_PROXY: {copied:?}"
+        );
+        assert!(
+            ordered.lines().any(|line| {
+                line.contains("HTTP_PROXY")
+                    && line.contains("127.0.0.1:18081")
+                    && line.starts_with("set -gx ")
+            }),
+            "нет fish-примера HTTP_PROXY: {copied:?}"
+        );
+        let commands = copied
+            .iter()
+            .find(|(_, value)| value.contains("curl") && value.contains("git"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| panic!("нет кнопки команд терминала: {copied:?}"));
+        assert!(commands.contains("http://127.0.0.1:18081"), "{commands}");
+        assert!(commands.contains("socks5h://127.0.0.1:18081"), "{commands}");
+
+        for (label, value) in &copied {
+            assert_no_credentials(value, &format!("кнопка «{label}»"));
+            assert!(!value.contains("0.0.0.0"), "кнопка «{label}» скопировала wildcard: {value}");
+            assert!(!value.contains("[::]:"), "кнопка «{label}» скопировала IPv6 wildcard: {value}");
+        }
+    }
+
+    #[test]
+    fn window_formats_ipv4_ipv6_and_nonstandard_port_in_address_and_copies() {
+        let rt = runtime();
+        let cases = [
+            ("[::]:18082", "[::1]:18082"),
+            ("[::1]:3129", "[::1]:3129"),
+            ("127.0.0.1:3129", "127.0.0.1:3129"),
+        ];
+        for (listen, expected) in cases {
+            let dir = TempDir::new("local-proxy-ui-case");
+            let mut app = build_app(&rt, &dir, settings_with(listen));
+            let ctx = egui::Context::default();
+            let (text, copied) = show_and_copy_all(&mut app, &ctx);
+
+            assert!(text.contains(expected), "{listen}: в окне нет {expected}: {text}");
+            assert!(
+                copied.iter().any(|(_, value)| value == expected),
+                "{listen}: кнопка адреса должна копировать {expected}: {copied:?}"
+            );
+            let joined = copied.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join("\n");
+            let http = format!("http://{expected}");
+            assert!(joined.contains(&http), "{listen}: нет {http} в копиях: {joined}");
+            assert!(!joined.contains("0.0.0.0"), "{listen}: wildcard в копиях: {joined}");
+            assert!(!joined.contains("[::]:"), "{listen}: IPv6 wildcard в копиях: {joined}");
+            if expected.starts_with('[') {
+                assert!(!joined.contains("http://::"), "{listen}: IPv6 без скобок: {joined}");
+                assert!(!joined.contains("[["), "{listen}: двойные скобки: {joined}");
+            }
+            for (label, value) in &copied {
+                assert_no_credentials(value, &format!("{listen}, кнопка «{label}»"));
+            }
+        }
+    }
+
+    #[test]
+    fn displayed_examples_do_not_contain_profile_credentials() {
+        let rt = runtime();
+        let dir = TempDir::new("local-proxy-ui-creds");
+        let mut app = build_app(&rt, &dir, settings_with("0.0.0.0:18081"));
+        let ctx = egui::Context::default();
+        let first = render(&mut app, &ctx, Vec::new());
+        let text = rendered_text(&first);
+        let hints: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.contains("HTTP_PROXY")
+                    || line.contains("HTTPS_PROXY")
+                    || line.contains("ALL_PROXY")
+                    || line.contains("curl")
+                    || line.contains("git")
+                    || line.contains("127.0.0.1:18081")
+            })
+            .collect();
+        assert!(hints.iter().any(|line| line.contains("HTTP_PROXY")), "{text}");
+        assert!(hints.iter().any(|line| line.contains("curl")), "{text}");
+        for line in hints {
+            assert_no_credentials(line, "показанный пример");
+        }
+    }
+
+    #[test]
+    fn window_uses_actual_running_listen_port_instead_of_configured_zero() {
+        let rt = runtime();
+        let dir = TempDir::new("local-proxy-ui-running");
+        let mut app = build_app(&rt, &dir, settings_with("127.0.0.1:0"));
+        app.request_start();
+        let status = wait_for(&app.engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let actual = match status {
+            Status::Running { listen, .. } => listen,
+            other => panic!("ожидали Running, получили {other:?}"),
+        };
+        assert_ne!(actual.port(), 0, "движок должен сообщить фактический порт: {actual}");
+        assert_eq!(actual.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let expected = actual.to_string();
+        let ctx = egui::Context::default();
+        let (text, copied) = show_and_copy_all(&mut app, &ctx);
+        assert!(text.contains(&expected), "окно должно показывать фактический адрес {expected}: {text}");
+        assert!(
+            copied.iter().any(|(_, value)| value == &expected),
+            "кнопка адреса должна копировать фактический адрес {expected}: {copied:?}"
+        );
+        let joined = copied.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains(&format!("http://{expected}")), "{joined}");
+        assert!(!joined.contains("127.0.0.1:0"), "настроечный порт 0 не должен попадать в примеры: {joined}");
+        assert_eq!(app.settings.listen, "127.0.0.1:0".parse().unwrap());
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        wait_for(&app.engine, |s| !s.is_active(), Duration::from_secs(5));
     }
 }
