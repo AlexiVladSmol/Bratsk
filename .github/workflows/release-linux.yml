@@ -7,6 +7,9 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "scripts/**"
       - "assets/linux/**"
       - ".github/workflows/release-linux.yml"
@@ -26,6 +29,7 @@ jobs:
   release:
     # Build against glibc 2.35 so ALT Linux with glibc 2.38 can run the archive.
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +49,265 @@ jobs:
       - run: python3 -m unittest discover -s scripts/tests -v
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # Ограниченный по времени прогон: печатает текущий тест, периодически
+      # снимает ресурсы и сохраняет журнал; зависшие потомки не остаются.
+      - name: Test Rust workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/cargo-test.log"
+          diag="$RUNNER_TEMP/diagnostics"
+          reslog="$diag/resources.log"
+          sidfile="$diag/command.sid"
+          mkdir -p "$diag"
+          : > "$log"
+          : > "$reslog"
+          rm -f "$sidfile"
+
+          echo "=== workspace tests started: $(date -u +%FT%TZ) ===" | tee -a "$reslog"
+          {
+            uname -srm
+            echo "nproc: $(nproc)"
+            ulimit -a
+          } | tee -a "$reslog"
+
+          snapshot() {
+            {
+              echo "=== $(date -u +%FT%TZ) ==="
+              echo "--- memory (MiB) ---"
+              free -m
+              echo "--- disk ---"
+              df -h / "$RUNNER_TEMP" 2>/dev/null || df -h
+              echo "--- top processes by RSS (comm only) ---"
+              ps -eo pid,ppid,pgid,sid,stat,pcpu,pmem,rss,etime,comm --sort=-rss | awk 'NR <= 21'
+            } | tee -a "$reslog"
+          }
+
+          monitor() {
+            while sleep 30; do
+              snapshot
+            done
+          }
+          monitor_pid=""
+          tail_pid=""
+          test_pid=""
+          sid=""
+          finished=0
+          stop_process() {
+            local pid="${1:-}"
+            [[ -n "$pid" ]] || return 0
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          }
+          stop_tail() {
+            local pid="${tail_pid:-}"
+            tail_pid=""
+            stop_process "$pid"
+          }
+          cleanup_processes() {
+            local pid="${monitor_pid:-}"
+            monitor_pid=""
+            stop_process "$pid"
+            stop_tail
+          }
+          process_alive() {
+            local pid="${1:-}"
+            [[ -n "$pid" ]] || return 1
+            local state
+            state=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+            [[ -n "$state" && "$state" != Z* && "$state" != X* ]]
+          }
+          own_sid() {
+            ps -o sid= -p "$$" 2>/dev/null | tr -d '[:space:]'
+          }
+          read_sid() {
+            local value=""
+            if [[ -s "$sidfile" ]]; then
+              value=$(cat "$sidfile" 2>/dev/null || true)
+            fi
+            if [[ "$value" =~ ^[1-9][0-9]*$ ]] && (( value > 1 )); then
+              printf '%s\n' "$value"
+            fi
+          }
+          session_pids() {
+            local target_sid="${1:-}"
+            [[ -n "$target_sid" ]] || return 0
+            ps -eo pid=,sid=,stat= | awk -v s="$target_sid" '$2 == s && $3 !~ /^[ZX]/ { print $1 }'
+          }
+          stop_session() {
+            local target_sid="${1:-}"
+            [[ -n "$target_sid" ]] || return 0
+            [[ "$target_sid" =~ ^[1-9][0-9]*$ ]] || return 0
+            (( target_sid > 1 )) || return 0
+            local self_sid
+            self_sid=$(own_sid)
+            if [[ -z "$self_sid" || "$target_sid" == "$self_sid" ]]; then
+              return 0
+            fi
+            local -a pids=()
+            mapfile -t pids < <(session_pids "$target_sid")
+            (( ${#pids[@]} > 0 )) || return 0
+            kill -TERM "${pids[@]}" 2>/dev/null || true
+            local deadline=$((SECONDS + 2))
+            while (( ${#pids[@]} > 0 )) && (( SECONDS < deadline )); do
+              sleep 0.1
+              mapfile -t pids < <(session_pids "$target_sid")
+            done
+            if (( ${#pids[@]} > 0 )); then
+              kill -KILL "${pids[@]}" 2>/dev/null || true
+              local kill_deadline=$((SECONDS + 1))
+              while (( ${#pids[@]} > 0 )) && (( SECONDS < kill_deadline )); do
+                sleep 0.1
+                mapfile -t pids < <(session_pids "$target_sid")
+              done
+              if (( ${#pids[@]} > 0 )); then
+                kill -KILL "${pids[@]}" 2>/dev/null || true
+              fi
+            fi
+          }
+          descendant_pids() {
+            local root="${1:-}"
+            [[ -n "$root" ]] || return 0
+            local -a queue=("$root")
+            local current
+            while (( ${#queue[@]} > 0 )); do
+              current="${queue[0]}"
+              queue=("${queue[@]:1}")
+              local -a children=()
+              mapfile -t children < <(ps -eo pid=,ppid= | awk -v p="$current" '$2 == p { print $1 }')
+              if (( ${#children[@]} > 0 )); then
+                printf '%s\n' "${children[@]}"
+                queue+=("${children[@]}")
+              fi
+            done
+          }
+          stop_test() {
+            local pid="${test_pid:-}"
+            test_pid=""
+            local target_sid="${sid:-}"
+            if [[ -z "$target_sid" ]] || [[ ! "$target_sid" =~ ^[1-9][0-9]*$ ]]; then
+              target_sid=$(read_sid)
+            fi
+            if [[ -n "$target_sid" ]]; then
+              stop_session "$target_sid"
+            fi
+            [[ -n "$pid" ]] || return 0
+            local -a descendants=()
+            mapfile -t descendants < <(descendant_pids "$pid")
+            if (( ${#descendants[@]} > 0 )); then
+              kill -TERM "${descendants[@]}" 2>/dev/null || true
+            fi
+            kill -TERM "$pid" 2>/dev/null || true
+            local deadline=$((SECONDS + 2))
+            while process_alive "$pid" && (( SECONDS < deadline )); do
+              if [[ -z "$target_sid" ]]; then
+                target_sid=$(read_sid)
+                if [[ -n "$target_sid" ]]; then
+                  stop_session "$target_sid"
+                fi
+              fi
+              sleep 0.1
+            done
+            if (( ${#descendants[@]} > 0 )); then
+              kill -KILL "${descendants[@]}" 2>/dev/null || true
+            fi
+            if process_alive "$pid"; then
+              kill -KILL "$pid" 2>/dev/null || true
+            fi
+            if [[ -z "$target_sid" ]]; then
+              target_sid=$(read_sid)
+            fi
+            wait "$pid" 2>/dev/null || true
+            if [[ -z "$target_sid" ]]; then
+              target_sid=$(read_sid)
+            fi
+            if [[ -n "$target_sid" ]]; then
+              stop_session "$target_sid"
+            fi
+          }
+          on_exit() {
+            local status=$?
+            set +e
+            trap - EXIT
+            trap '' INT TERM
+            cleanup_processes
+            if (( finished == 0 )); then
+              stop_test
+            fi
+            exit "$status"
+          }
+          trap on_exit EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          monitor &
+          monitor_pid=$!
+
+          # Отдельная сессия (setsid) позволяет после таймаута найти и остановить
+          # всех потомков тестов, включая процессы в своих группах процессов.
+          stdbuf -o0 tail -n +1 -f "$log" &
+          tail_pid=$!
+          set +e
+          setsid --fork --wait bash -c '
+            sidfile=$1
+            shift
+            printf "%s\n" "$$" > "$sidfile"
+            exec timeout --signal=TERM --kill-after=30s 20m \
+              cargo test --workspace --locked -- --test-threads=1
+          ' _ "$sidfile" > "$log" 2>&1 &
+          test_pid=$!
+          wait "$test_pid"
+          rc=$?
+          test_pid=""
+          set -e
+          sleep 0.5
+          stop_tail
+
+          sid=$(read_sid)
+          leftover_pids() {
+            if [[ -n "$sid" ]]; then
+              ps -eo pid=,sid=,stat= | awk -v s="$sid" '$2 == s && $3 !~ /^Z/ { print $1 }'
+            fi
+          }
+          deadline=$((SECONDS + (rc == 0 ? 5 : 1)))
+          mapfile -t remaining < <(leftover_pids)
+          while (( ${#remaining[@]} > 0 )) && (( SECONDS < deadline )); do
+            sleep 0.2
+            mapfile -t remaining < <(leftover_pids)
+          done
+          if (( ${#remaining[@]} > 0 )); then
+            echo "::warning::Обнаружены незавершённые процессы тестов: ${remaining[*]}" >&2
+            ps -o pid,ppid,pgid,sid,stat,etime,comm -p "$(IFS=,; echo "${remaining[*]}")" | tee -a "$reslog" || true
+            kill -TERM "${remaining[@]}" 2>/dev/null || true
+            sleep 1
+            mapfile -t remaining < <(leftover_pids)
+            if (( ${#remaining[@]} > 0 )); then
+              ps -o pid,ppid,pgid,sid,stat,etime,comm -p "$(IFS=,; echo "${remaining[*]}")" | tee -a "$reslog" || true
+              kill -KILL "${remaining[@]}" 2>/dev/null || true
+            fi
+            if (( rc == 0 )); then
+              rc=1
+            fi
+          fi
+          finished=1
+
+          snapshot
+          echo "=== workspace tests finished: $(date -u +%FT%TZ), exit code: $rc ===" | tee -a "$reslog"
+          if (( rc != 0 )); then
+            echo "--- last 100 lines of $log ---"
+            tail -n 100 "$log" || true
+          fi
+          exit "$rc"
+      - name: Upload test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-test-diagnostics-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/cargo-test.log
+            ${{ runner.temp }}/diagnostics/**
+          if-no-files-found: warn
       - name: Test persistent Linux credentials
         run: |
           sudo apt-get update
