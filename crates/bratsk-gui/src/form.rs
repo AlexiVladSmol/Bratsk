@@ -157,4 +157,27 @@ mod tests {
         let roundtripped = restored.to_profile(std::slice::from_ref(&disabled)).unwrap();
         assert!(!roundtripped.tls_split, "повторное сохранение формы вернуло tls_split = true");
     }
+
+    #[test]
+    fn tls_proxy_form_preserves_explicit_tls_split_values() {
+        for split in [false, true] {
+            let mut form = ProfileForm::new_profile(&[]);
+            form.host = "127.0.0.1".into();
+            form.tls = true;
+            form.tls_split = split;
+            let profile = form.to_profile(&[]).unwrap();
+            assert!(profile.tls);
+            assert_eq!(profile.tls_split, split, "форма потеряла tls_split = {split}");
+            assert!(
+                profile.effective_tls_split(),
+                "при tls = true действующее разделение должно быть включено"
+            );
+
+            let restored = ProfileForm::from_profile(&profile);
+            assert_eq!(restored.tls_split, split);
+            let roundtripped = restored.to_profile(std::slice::from_ref(&profile)).unwrap();
+            assert_eq!(roundtripped.tls_split, split);
+            assert!(roundtripped.effective_tls_split());
+        }
+    }
 }
