@@ -819,6 +819,11 @@ mod tests {
         assert_eq!(form.password, "s@cret");
         assert!(!form.show_password, "импорт не должен оставлять пароль открытым");
         assert!(form.tls);
+        assert_eq!(
+            form.tls_server_name, "",
+            "импорт URI должен сбрасывать имя в сертификате старого сервера"
+        );
+        assert_eq!(form.tls_ca_file, "", "импорт URI должен сбрасывать путь CA старого сервера");
         let profile = form.to_profile(&[]).unwrap();
         assert_eq!(profile.kind, ProxyKind::Http);
         assert_eq!(profile.host, "2001:db8::1");

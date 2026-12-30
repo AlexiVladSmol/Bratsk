@@ -5862,6 +5862,95 @@ mod uri_import_tests {
         (result, buffer.since(0))
     }
 
+    fn write_ca(dir: &TempDir, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            "-----BEGIN CERTIFICATE-----\nSYNTHETIC-67-CA-CONTENT\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn uri_import_clears_stale_tls_settings_and_works_with_ca_picker() {
+        let rt = runtime();
+        let dir = TempDir::new("uri-import-ca");
+        let mut settings = initial_settings();
+        let stale_ca = dir.path().join("stale-missing-ca.pem");
+        settings.profiles[0].tls = true;
+        settings.profiles[0].tls_server_name = Some("old.invalid".into());
+        settings.profiles[0].tls_ca_file = Some(stale_ca.clone());
+        let store = Arc::new(MemoryStore::default());
+        let path = dir.path().join("settings.toml");
+        let mut app = build_app(&rt, &dir, settings, store.clone());
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let _ = render_editor(&mut app, &ctx, Vec::new());
+
+        // Ошибка проверки CA из #77 до импорта нового URI не должна мешать импорту.
+        app.apply_ca_file_choice(Some(stale_ca.clone()));
+        assert!(app.form_error.as_deref().is_some_and(|e| e.contains("не найден")));
+        let before = rendered_text(&render_editor(&mut app, &ctx, Vec::new()).0);
+        assert!(before.contains("не найден"), "прежняя ошибка CA не показана: {before}");
+
+        type_uri(&mut app, &ctx, &format!("https://alice:{SECRET}@new.example"));
+        click_text(&mut app, &ctx, "Заполнить");
+        let form = app.form.as_ref().expect("форма должна остаться открытой");
+        assert_eq!(form.kind, ProxyKind::Http);
+        assert_eq!(form.host, "new.example");
+        assert_eq!(form.port, "443");
+        assert_eq!(form.username, "alice");
+        assert_eq!(form.password, SECRET);
+        assert!(form.tls);
+        assert_eq!(form.tls_server_name, "", "старое имя в сертификате должно быть очищено");
+        assert_eq!(form.tls_ca_file, "", "старый путь CA не должен переноситься на новый сервер");
+        assert!(
+            app.form_error.is_none(),
+            "успешный импорт должен снять прежнюю ошибку CA: {:?}",
+            app.form_error
+        );
+        let text = rendered_text(&render_editor(&mut app, &ctx, Vec::new()).0);
+        assert!(text.contains("Корневой сертификат"), "после импорта https нет поля CA: {text}");
+        assert!(text.contains("Выбрать файл…"), "после импорта https нет кнопки выбора CA: {text}");
+        assert!(!text.contains(SECRET), "пароль URI показан в редакторе: {text}");
+
+        // Отсутствующий CA после импорта по-прежнему отклоняется безопасно.
+        let missing = dir.path().join("missing-new-ca.pem");
+        app.apply_ca_file_choice(Some(missing.clone()));
+        let err = app.form_error.clone().expect("отсутствующий CA должен дать ошибку");
+        assert!(err.contains("не найден"), "{err}");
+        assert!(!err.contains(SECRET), "ошибка CA раскрыла пароль URI: {err}");
+        click_text(&mut app, &ctx, "Сохранить");
+        assert!(app.form_error.is_some(), "сохранение с отсутствующим CA должно быть отклонено");
+        assert_eq!(
+            app.settings.profiles[0].host, "old.invalid",
+            "профиль не должен сохраниться с ошибкой CA"
+        );
+        assert!(!path.exists(), "при ошибке CA settings.toml не должен создаваться");
+
+        // После выбора читаемого CA тот же импорт сохраняется.
+        let good_ca = write_ca(&dir, "good-ca.pem");
+        app.apply_ca_file_choice(Some(good_ca.clone()));
+        assert!(app.form_error.is_none(), "выбор читаемого CA должен снять ошибку: {:?}", app.form_error);
+        assert_eq!(app.form.as_ref().unwrap().tls_ca_file, good_ca.display().to_string());
+        click_text(&mut app, &ctx, "Сохранить");
+        assert!(app.form_error.is_none(), "ошибка сохранения: {:?}", app.form_error);
+        assert!(app.flush_settings(), "сохранение настроек не завершилось");
+        let saved = &app.settings.profiles[0];
+        assert_eq!(saved.host, "new.example");
+        assert_eq!(saved.port, 443);
+        assert_eq!(saved.username.as_deref(), Some("alice"));
+        assert_eq!(saved.password.as_deref(), Some(SECRET));
+        assert!(saved.tls);
+        assert_eq!(saved.tls_server_name, None);
+        assert_eq!(saved.tls_ca_file.as_deref(), Some(good_ca.as_path()));
+        let reloaded = Settings::load(&path, store.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles[0].tls_ca_file.as_deref(), Some(good_ca.as_path()));
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains(SECRET), "пароль не должен попасть в settings.toml: {file}");
+    }
+
     #[test]
     fn uri_import_fills_form_without_saving_until_save_is_confirmed() {
         let rt = runtime();
