@@ -19,6 +19,7 @@ fn profile(kind: ProxyKind, addr: std::net::SocketAddr, auth: Option<(&str, &str
         tls: false,
         tls_server_name: None,
         tls_ca_file: None,
+        tls_split: true,
     }
 }
 

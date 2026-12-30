@@ -40,6 +40,34 @@ where
     Ok(count)
 }
 
+/// Passes client -> server data unchanged when splitting is disabled.
+/// No TLS record is buffered, inspected, or reframed.
+pub(crate) async fn forward_unmodified<R, W>(reader: &mut R, writer: &mut W) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut report = |_| {};
+    forward_unmodified_with_report(reader, writer, &mut report).await
+}
+
+/// Same as [`forward_unmodified`], but reports every written application byte.
+pub(crate) async fn forward_unmodified_with_report<R, W, F>(
+    reader: &mut R,
+    writer: &mut W,
+    report: &mut F,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+    F: FnMut(u64),
+{
+    let mut accounted = AccountingWriter { inner: writer, report, skip: 0 };
+    let count = tokio::io::copy(reader, &mut accounted).await?;
+    accounted.shutdown().await?;
+    Ok(count)
+}
+
 /// Sends the optional TLS prefix. Its buffer lives only inside this function
 /// and is released before the long-lived copy starts.
 async fn forward_prefix<R, W, F>(
@@ -1077,6 +1105,62 @@ mod tests {
 
         for handle in handles {
             handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn unmodified_forward_preserves_client_hello_and_counts_all_bytes() {
+        let mut input = hello();
+        input.extend_from_slice(b"after-hello");
+        for max_chunk in [1usize, 2, 3, 5, 7] {
+            let mut writer = ScriptedWriter::new(max_chunk);
+            let mut reader = input.as_slice();
+            let mut report = Vec::new();
+            let count = {
+                let mut record = |n: u64| report.push(n);
+                forward_unmodified_with_report(&mut reader, &mut writer, &mut record).await.unwrap()
+            };
+            assert_eq!(count, input.len() as u64, "max_chunk={max_chunk}");
+            assert_eq!(report.iter().sum::<u64>(), input.len() as u64, "max_chunk={max_chunk}");
+            assert_eq!(writer.written, input, "max_chunk={max_chunk}");
+        }
+
+        let mut writer = ScriptedWriter::new(usize::MAX);
+        let mut reader = input.as_slice();
+        let count = forward_unmodified(&mut reader, &mut writer).await.unwrap();
+        assert_eq!(count, input.len() as u64);
+        assert_eq!(writer.written, input);
+    }
+
+    #[tokio::test]
+    async fn unmodified_forward_error_and_cancel_count_only_delivered_bytes() {
+        let input = hello();
+        let cases = [(1usize, 0usize), (2, 1), (3, 7), (1, 5), (5, 13), (7, input.len() - 1)];
+        for (max_chunk, accept_limit) in cases {
+            assert!(accept_limit < input.len());
+            let mut writer = ScriptedWriter::limited(max_chunk, accept_limit, Stop::Error);
+            let mut reader = input.as_slice();
+            let mut report = Vec::new();
+            let err = {
+                let mut record = |n: u64| report.push(n);
+                forward_unmodified_with_report(&mut reader, &mut writer, &mut record).await.unwrap_err()
+            };
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(writer.written, input[..accept_limit]);
+            assert_eq!(report.iter().sum::<u64>(), accept_limit as u64);
+
+            let mut writer = ScriptedWriter::limited(max_chunk, accept_limit, Stop::Pending);
+            let mut reader = input.as_slice();
+            let mut report = Vec::new();
+            let outcome = {
+                let mut record = |n: u64| report.push(n);
+                let mut fut =
+                    std::pin::pin!(forward_unmodified_with_report(&mut reader, &mut writer, &mut record));
+                poll_to_pending(fut.as_mut())
+            };
+            assert!(matches!(outcome, Poll::Pending), "max_chunk={max_chunk}, limit={accept_limit}");
+            assert_eq!(writer.written, input[..accept_limit]);
+            assert_eq!(report.iter().sum::<u64>(), accept_limit as u64);
         }
     }
 }

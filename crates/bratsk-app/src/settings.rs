@@ -1749,6 +1749,7 @@ mod tests {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }
     }
 
@@ -1920,6 +1921,7 @@ mod tests {
             tls: false,
             tls_server_name: None,
             tls_ca_file: None,
+            tls_split: true,
         }
     }
 

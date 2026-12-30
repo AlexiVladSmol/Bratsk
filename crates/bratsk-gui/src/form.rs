@@ -18,6 +18,7 @@ pub struct ProfileForm {
     pub tls: bool,
     pub tls_server_name: String,
     pub tls_ca_file: String,
+    pub tls_split: bool,
 }
 
 impl ProfileForm {
@@ -40,6 +41,7 @@ impl ProfileForm {
             tls: false,
             tls_server_name: String::new(),
             tls_ca_file: String::new(),
+            tls_split: true,
         }
     }
 
@@ -56,6 +58,7 @@ impl ProfileForm {
             tls: p.tls,
             tls_server_name: p.tls_server_name.clone().unwrap_or_default(),
             tls_ca_file: p.tls_ca_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            tls_split: p.tls_split,
         }
     }
 
@@ -94,6 +97,7 @@ impl ProfileForm {
             tls: self.tls,
             tls_server_name: opt(&self.tls_server_name).filter(|_| self.tls),
             tls_ca_file: opt(&self.tls_ca_file).filter(|_| self.tls).map(PathBuf::from),
+            tls_split: self.tls_split,
         };
         p.validate().map_err(|e| e.to_string())?;
         Ok(p)
@@ -133,5 +137,47 @@ mod tests {
         let mut u = ProfileForm::new_profile(&[]);
         u.host = "http://proxy".into();
         assert!(u.to_profile(&[]).is_err());
+    }
+
+    #[test]
+    fn tls_split_false_survives_form_roundtrip() {
+        let mut f = ProfileForm::new_profile(&[]);
+        f.host = "127.0.0.1".into();
+        let default_profile = f.to_profile(&[]).unwrap();
+        assert!(
+            default_profile.tls_split,
+            "новый профиль должен сохранять прежнее поведение — деление включено"
+        );
+
+        f.tls_split = false;
+        let disabled = f.to_profile(&[]).unwrap();
+        assert!(!disabled.tls_split);
+        let restored = ProfileForm::from_profile(&disabled);
+        assert!(!restored.tls_split, "форма редактирования потеряла tls_split = false");
+        let roundtripped = restored.to_profile(std::slice::from_ref(&disabled)).unwrap();
+        assert!(!roundtripped.tls_split, "повторное сохранение формы вернуло tls_split = true");
+    }
+
+    #[test]
+    fn tls_proxy_form_preserves_explicit_tls_split_values() {
+        for split in [false, true] {
+            let mut form = ProfileForm::new_profile(&[]);
+            form.host = "127.0.0.1".into();
+            form.tls = true;
+            form.tls_split = split;
+            let profile = form.to_profile(&[]).unwrap();
+            assert!(profile.tls);
+            assert_eq!(profile.tls_split, split, "форма потеряла tls_split = {split}");
+            assert!(
+                profile.effective_tls_split(),
+                "при tls = true действующее разделение должно быть включено"
+            );
+
+            let restored = ProfileForm::from_profile(&profile);
+            assert_eq!(restored.tls_split, split);
+            let roundtripped = restored.to_profile(std::slice::from_ref(&profile)).unwrap();
+            assert_eq!(roundtripped.tls_split, split);
+            assert!(roundtripped.effective_tls_split());
+        }
     }
 }

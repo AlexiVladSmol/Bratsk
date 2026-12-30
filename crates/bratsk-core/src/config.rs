@@ -37,6 +37,19 @@ pub struct ProxyProfile {
     /// Доп. корневой сертификат (PEM) для собственного УЦ организации.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_file: Option<PathBuf>,
+    /// Делить первый TLS ClientHello туннеля на две записи.
+    ///
+    /// По умолчанию включено: старые профили без этого поля сохраняют
+    /// прежнее поведение. Для защищённого upstream (`tls = true`) разделение
+    /// вложенного ClientHello пока сохраняется всегда, в том числе при явном
+    /// `false`, до отдельного решения; см. [`ProxyProfile::effective_tls_split`].
+    #[serde(default = "default_tls_split")]
+    pub tls_split: bool,
+}
+
+/// Значение `tls_split` для профилей, где поле не указано.
+fn default_tls_split() -> bool {
+    true
 }
 
 impl ProxyProfile {
@@ -45,6 +58,16 @@ impl ProxyProfile {
             (Some(u), p) if !u.is_empty() => Some((u.as_str(), p.as_deref().unwrap_or(""))),
             _ => None,
         }
+    }
+
+    /// Действует ли разделение первого TLS ClientHello для этого профиля.
+    ///
+    /// Для защищённого upstream (`tls = true`) прежнее разделение вложенного
+    /// ClientHello сохраняется при обоих значениях `tls_split`, включая явное
+    /// `false`, до отдельного архитектурного решения. В остальных режимах
+    /// используется значение `tls_split`.
+    pub fn effective_tls_split(&self) -> bool {
+        self.tls || self.tls_split
     }
 
     /// Краткое описание типа для UI и лога: «HTTP», «SOCKS5+TLS», ...
@@ -136,6 +159,7 @@ impl fmt::Debug for ProxyProfile {
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("tls_server_name", &self.tls_server_name)
             .field("tls_ca_file", &self.tls_ca_file)
+            .field("tls_split", &self.tls_split)
             .finish()
     }
 }
