@@ -368,6 +368,77 @@ class PhaseContractTests(unittest.TestCase):
         ]
         self.assertIn("unfinished_operation", ks.validate_phase_events("write", events))
 
+    def test_confirmation_stages_after_primary_failure_are_retained_and_safe(self):
+        events = [
+            ks.parse_event_line(
+                event_line(
+                    phase="write-stress",
+                    operation="2",
+                    kind="set",
+                    stage="create_item",
+                    category="dbus",
+                    dbus_code="service_unknown",
+                )
+            ),
+            ks.parse_event_line(
+                event_line(
+                    phase="write-stress",
+                    operation="2",
+                    kind="set",
+                    stage="search",
+                    category="dbus",
+                    dbus_code="service_unknown",
+                )
+            ),
+            ks.parse_event_line(
+                event_line(
+                    phase="write-stress",
+                    operation="4",
+                    kind="delete",
+                    stage="delete",
+                    category="dbus",
+                    dbus_code="service_unknown",
+                )
+            ),
+            ks.parse_event_line(
+                event_line(
+                    phase="write-stress",
+                    operation="4",
+                    kind="delete",
+                    stage="complete",
+                    category="ok",
+                )
+            ),
+        ]
+        self.assertEqual(
+            ks.validate_phase_events("write-stress", events, functional_failed=True), []
+        )
+        stderr = "\n".join(ks.render_event(event) for event in events)
+        stdout = summary_line(
+            phase="write-stress",
+            status="failed",
+            category="error",
+            failure_step="create",
+            planned_create="2",
+            executed_create="1",
+            failed_create="1",
+            skipped_create="1",
+        )
+        markers = [("profile", "Bratsk/тест-синтетика"), ("value", "bratsk-wallet-fixture")]
+        analysis = ks.analyze_child_output(
+            "write-stress", 1, stdout, stderr, True, markers
+        )
+        self.assertFalse(analysis.functional_ok)
+        self.assertTrue(analysis.diagnostics_ok, analysis.errors)
+        self.assertEqual(analysis.primary_reason, "error:create")
+        self.assertEqual(len(analysis.events), 4)
+        report = "\n".join(analysis.output_lines)
+        self.assertIn("operation=2 phase=write-stress kind=set stage=search", report)
+        self.assertIn("operation=4 phase=write-stress kind=delete stage=complete", report)
+        self.assertNotIn("stage=unfinished", report)
+        self.assertNotIn("Bratsk/тест-синтетика", report)
+        self.assertNotIn("bratsk-wallet-fixture", report)
+
 
 class ReportAndLifecycleTests(unittest.TestCase):
     markers = []
