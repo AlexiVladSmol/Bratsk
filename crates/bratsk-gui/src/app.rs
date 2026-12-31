@@ -18,18 +18,14 @@ use bratsk_core::inbound::check_listen_policy;
 use bratsk_core::ProxyKind;
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemOps};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use tokio::sync::oneshot;
 use tracing::{error, info, warn, Level};
 
 use crate::form::{apply_ca_selection, CaSelection, ProfileForm};
 use crate::local_proxy::{self, Shell};
+use crate::palette;
 use crate::util;
-
-const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
-const YELLOW: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
-const RED: Color32 = Color32::from_rgb(0xd1, 0x3b, 0x3b);
-const GRAY: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
 
 /// Общий бюджет управляемого выхода: отмена сеанса, закрытие задач и откат.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
@@ -365,10 +361,10 @@ impl BratskApp {
     ) -> Self {
         shutdown.attach(&cc.egui_ctx);
         cc.egui_ctx.set_pixels_per_point(cc.egui_ctx.pixels_per_point().max(1.0));
-        let mut style = (*cc.egui_ctx.global_style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 4.0);
-        cc.egui_ctx.set_global_style(style);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        });
 
         let selected = settings
             .active_profile
@@ -532,6 +528,7 @@ impl BratskApp {
 
         let mut decision = None;
         let response = egui::Modal::new(egui::Id::unique("external_access_confirm")).show(ctx, |ui| {
+            let palette = palette::current(ui);
             ui.set_max_width(460.0);
             ui.heading("Внешний доступ к локальному прокси");
             ui.add_space(4.0);
@@ -545,7 +542,7 @@ impl BratskApp {
             }
             ui.label(format!("Профиль: «{}».", req.profile));
             ui.colored_label(
-                RED,
+                palette.error,
                 "Другие устройства смогут подключиться к прокси Bratsk и использовать его \
                  с вашими учётными данными прокси-сервера.",
             );
@@ -559,7 +556,10 @@ impl BratskApp {
                     decision = Some(false);
                 }
                 if ui
-                    .add(egui::Button::new(RichText::new("Разрешить запуск").color(Color32::WHITE)).fill(RED))
+                    .add(
+                        egui::Button::new(RichText::new("Разрешить запуск").color(palette.on_fill))
+                            .fill(palette.error_fill),
+                    )
                     .clicked()
                 {
                     decision = Some(true);
@@ -631,19 +631,20 @@ impl BratskApp {
     // ---------- верхняя панель ----------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let palette = palette::current(ui);
         let status = self.engine.status();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Bratsk").strong());
             ui.separator();
             let (color, text) = match &status {
-                Status::Stopped => (GRAY, "Остановлено".to_string()),
-                Status::Starting => (YELLOW, "Запуск…".to_string()),
-                Status::Stopping => (YELLOW, "Остановка, восстановление настроек…".to_string()),
+                Status::Stopped => (palette.muted, "Остановлено".to_string()),
+                Status::Starting => (palette.warning, "Запуск…".to_string()),
+                Status::Stopping => (palette.warning, "Остановка, восстановление настроек…".to_string()),
                 Status::Running { profile, listen, mode, .. } => {
-                    (GREEN, format!("Работает · «{profile}» · {} · {listen}", mode.label()))
+                    (palette.success, format!("Работает · «{profile}» · {} · {listen}", mode.label()))
                 }
-                Status::Failed(e) => (RED, format!("Ошибка: {e}")),
+                Status::Failed(e) => (palette.error, format!("Ошибка: {e}")),
             };
             let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
             ui.painter().circle_filled(rect.center(), 6.0, color);
@@ -672,8 +673,8 @@ impl BratskApp {
                 let start = ui
                     .add_enabled(
                         can_start,
-                        egui::Button::new(RichText::new("Старт").size(15.0).color(Color32::WHITE))
-                            .fill(if can_start { GREEN } else { GRAY }),
+                        egui::Button::new(RichText::new("Старт").size(15.0).color(palette.on_fill))
+                            .fill(if can_start { palette.success_fill } else { palette.neutral_fill }),
                     )
                     .on_disabled_hover_text(mode_error.or(secret_error.map(String::as_str)).unwrap_or_else(
                         || {
@@ -757,16 +758,16 @@ impl BratskApp {
         });
 
         if self.settings.mode == Mode::SystemProxy {
-            ui.colored_label(YELLOW, WPAD_WARNING);
+            ui.colored_label(palette.warning, WPAD_WARNING);
         }
         if !self.settings.secret_load_errors.is_empty() {
-            ui.colored_label(YELLOW, "Не удалось загрузить пароли. Разблокируйте хранилище и перезапустите Bratsk. Сохранение настроек приостановлено.");
+            ui.colored_label(palette.warning, "Не удалось загрузить пароли. Разблокируйте хранилище и перезапустите Bratsk. Сохранение настроек приостановлено.");
         }
         if let Some(reason) = self.settings.mode.platform_unavailable_reason() {
-            ui.colored_label(YELLOW, reason);
+            ui.colored_label(palette.warning, reason);
         }
         if let Some((text, is_error, _)) = &self.notice {
-            ui.colored_label(if *is_error { RED } else { YELLOW }, text);
+            ui.colored_label(if *is_error { palette.error } else { palette.warning }, text);
         }
         ui.add_space(4.0);
     }
@@ -774,6 +775,7 @@ impl BratskApp {
     // ---------- список профилей ----------
 
     fn profiles_panel(&mut self, ui: &mut egui::Ui) {
+        let palette = palette::current(ui);
         ui.add_space(6.0);
         ui.heading("Профили");
         ui.add_space(4.0);
@@ -785,18 +787,16 @@ impl BratskApp {
                 for (i, p) in self.settings.profiles.iter().enumerate() {
                     let active = self.settings.active_profile.as_deref() == Some(&p.name);
                     let (mark, mark_color) = match self.checks.get(&p.name) {
-                        Some(Check::Running(_)) => {
-                            (" — проверка…".to_string(), ui.visuals().weak_text_color())
-                        }
-                        Some(Check::Done(Ok(d))) => (format!(" — {} мс", d.as_millis()), GREEN),
-                        Some(Check::Done(Err(e))) => (format!(" — ошибка: {}", error_kind(e)), RED),
-                        None => (String::new(), GRAY),
+                        Some(Check::Running(_)) => (" — проверка…".to_string(), palette.muted),
+                        Some(Check::Done(Ok(d))) => (format!(" — {} мс", d.as_millis()), palette.success),
+                        Some(Check::Done(Err(e))) => (format!(" — ошибка: {}", error_kind(e)), palette.error),
+                        None => (String::new(), palette.muted),
                     };
                     let fmt = |color| egui::TextFormat { color, ..Default::default() };
                     let mut text = egui::text::LayoutJob::default();
                     text.append(&p.name, 0.0, fmt(ui.visuals().strong_text_color()));
                     if active {
-                        text.append(" (активный)", 0.0, fmt(GREEN));
+                        text.append(" (активный)", 0.0, fmt(palette.success));
                     }
                     text.append(&mark, 0.0, fmt(mark_color));
                     text.append(
@@ -804,10 +804,12 @@ impl BratskApp {
                         0.0,
                         fmt(ui.visuals().weak_text_color()),
                     );
-                    let r = ui.add_sized(
-                        [ui.available_width(), 38.0],
-                        egui::Button::selectable(self.selected == Some(i), text),
-                    );
+                    let selected = self.selected == Some(i);
+                    let mut button = egui::Button::selectable(selected, text);
+                    if selected {
+                        button = button.fill(palette.selected_bg);
+                    }
+                    let r = ui.add_sized([ui.available_width(), 38.0], button);
                     if r.clicked() {
                         clicked = Some(i);
                     }
@@ -929,6 +931,7 @@ impl BratskApp {
             });
             return;
         };
+        let palette = palette::current(ui);
         ui.heading(if form.original_name.is_some() {
             "Профиль подключения"
         } else {
@@ -1033,14 +1036,14 @@ impl BratskApp {
 
         if form.tls {
             ui.colored_label(
-                YELLOW,
+                palette.warning,
                 "При TLS до прокси-сервера разделение вложенного ClientHello пока сохраняется \
                  всегда (tls_split не действует) — до отдельного решения.",
             );
         }
         if !form.username.trim().is_empty() && !form.tls {
             ui.colored_label(
-                YELLOW,
+                palette.warning,
                 "Внимание: без TLS логин и пароль передаются прокси-серверу в открытом виде.",
             );
         }
@@ -1051,7 +1054,7 @@ impl BratskApp {
             self.pick_ca_file();
         }
         if let Some(e) = &self.form_error {
-            ui.colored_label(RED, e);
+            ui.colored_label(palette.error, e);
         }
 
         ui.add_space(6.0);
@@ -1070,10 +1073,10 @@ impl BratskApp {
                         ui.label("проверка…");
                     }
                     Check::Done(Ok(d)) => {
-                        ui.colored_label(GREEN, format!("прокси работает, {} мс", d.as_millis()));
+                        ui.colored_label(palette.success, format!("прокси работает, {} мс", d.as_millis()));
                     }
                     Check::Done(Err(e)) => {
-                        ui.colored_label(RED, format!("ошибка: {e}"));
+                        ui.colored_label(palette.error, format!("ошибка: {e}"));
                     }
                 }
             }
@@ -1250,38 +1253,48 @@ impl BratskApp {
     // ---------- приложения и дополнительные настройки ----------
 
     fn apps_section(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new(RichText::new("Приложения").strong())
-            .id_salt("apps")
-            .default_open(false)
-            .show(ui, |ui| {
+        let palette = palette::current(ui);
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let mut title = egui::text::LayoutJob::default();
+        title.append(
+            "Приложения",
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: ui.visuals().strong_text_color(),
+                ..Default::default()
+            },
+        );
+        title.append("  ", 0.0, egui::TextFormat { font_id: font.clone(), ..Default::default() });
+        title.append(
+            "в разработке",
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: palette.warning,
+                background: palette.warning_bg,
+                expand_bg: 2.0,
+                ..Default::default()
+            },
+        );
+        egui::CollapsingHeader::new(title).id_salt("apps").default_open(false).show(ui, |ui| {
+            ui.colored_label(
+                palette.warning,
+                "Раздел в разработке: список приложений и правила для них ещё не работают.",
+            );
+            ui.weak(
+                "Позже здесь можно будет выбрать программы и указать для каждой «Через прокси», \
+                     «Напрямую» или «Заблокировать» (этап 6). Сейчас раздел ничего не настраивает.",
+            );
+            if self.settings.mode == Mode::SystemProxy {
+                ui.add_space(4.0);
                 ui.weak(
-                    "Здесь будет список программ, которые используют сеть, с выбором для каждой: \
-                     «Через прокси», «Напрямую» или «Заблокировать» (этап 6).",
-                );
-                egui::Grid::new("apps_grid").num_columns(4).striped(true).spacing([24.0, 4.0]).show(
-                    ui,
-                    |ui| {
-                        for h in ["Приложение", "Соединений", "Трафик", "Действие"]
-                        {
-                            ui.label(RichText::new(h).strong());
-                        }
-                        ui.end_row();
-                        ui.weak("—");
-                        ui.weak("—");
-                        ui.weak("—");
-                        ui.weak("через прокси (по умолчанию)");
-                        ui.end_row();
-                    },
-                );
-                if self.settings.mode == Mode::SystemProxy {
-                    ui.add_space(4.0);
-                    ui.weak(
-                        "В режиме «Системный прокси» через Bratsk идут программы, которые учитывают \
+                    "В режиме «Системный прокси» через Bratsk идут программы, которые учитывают \
                          системные настройки прокси Windows, GNOME или KDE Plasma. \
                          Весь TCP-трафик перехватывается в режиме «Полный перехват» (этап 4).",
-                    );
-                }
-            });
+                );
+            }
+        });
     }
 
     fn advanced_section(&mut self, ui: &mut egui::Ui) {
@@ -1290,6 +1303,7 @@ impl BratskApp {
         egui::CollapsingHeader::new(RichText::new("Дополнительно").strong()).id_salt("advanced").show(
             ui,
             |ui| {
+                let palette = palette::current(ui);
                 let mut commit = false;
                 let mut listen_error = false;
                 let mut listen_error_notice = None;
@@ -1357,7 +1371,7 @@ impl BratskApp {
                         ui.end_row();
                     });
                     if listen_error {
-                        ui.colored_label(RED, LISTEN_INVALID_HINT);
+                        ui.colored_label(palette.error, LISTEN_INVALID_HINT);
                     }
                     if ui
                         .button("Сохранить настройки")
@@ -1383,7 +1397,10 @@ impl BratskApp {
                 #[cfg(target_os = "linux")]
                 ui.weak("Пароли: Secret Service (хранилище паролей вашего рабочего стола).");
                 if !self.secrets.persistent() {
-                    ui.colored_label(YELLOW, "Пароли на этой ОС пока не сохраняются между запусками.");
+                    ui.colored_label(
+                        palette.warning,
+                        "Пароли на этой ОС пока не сохраняются между запусками.",
+                    );
                 }
             },
         );
@@ -1392,6 +1409,7 @@ impl BratskApp {
     // ---------- окно лога ----------
 
     fn log_panel(&mut self, ui: &mut egui::Ui) {
+        let palette = palette::current(ui);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong("Журнал");
@@ -1433,10 +1451,10 @@ impl BratskApp {
             |ui, range| {
                 for l in &rows[range] {
                     let color = match l.level {
-                        Level::ERROR => RED,
-                        Level::WARN => YELLOW,
+                        Level::ERROR => palette.error,
+                        Level::WARN => palette.warning,
                         Level::INFO => ui.visuals().text_color(),
-                        _ => GRAY,
+                        _ => palette.muted,
                     };
                     ui.label(RichText::new(l.to_string()).monospace().color(color));
                 }
@@ -5671,6 +5689,623 @@ mod local_proxy_tests {
         assert_eq!(app.settings.listen, "127.0.0.1:0".parse().unwrap());
         assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
         wait_for(&app.engine, |s| !s.is_active(), Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod palette_ui_tests {
+    //! #79: читаемость состояний и переключение светлой/тёмной темы без
+    //! создания окна; раздел «Приложения» явно помечен как незавершённый и не
+    //! показывает таблицу-заглушку, похожую на работающую функцию.
+
+    use super::test_support::{make_engine, prior_proxy, runtime, test_settings, FakeOps, TempDir};
+    use super::*;
+    use crate::palette::{Palette, DARK, LIGHT};
+    use bratsk_app::secrets::MemoryStore;
+    use egui::{Color32, Theme, ThemePreference};
+
+    const URI_SECRET: &str = "synthetic-99-uri-secret";
+
+    fn app_fixture(mode: Mode) -> (tokio::runtime::Runtime, TempDir, BratskApp) {
+        let rt = runtime();
+        let dir = TempDir::new("palette-ui");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let mut settings = test_settings();
+        settings.mode = mode;
+        let selected = Some(0);
+        let form = Some(ProfileForm::from_profile(&settings.profiles[0]));
+        let app = BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(MemoryStore::default()),
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(32),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        };
+        (rt, dir, app)
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| draw(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn render_apps(app: &mut BratskApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        run_frame(ctx, events, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    app.apps_section(ui);
+                });
+            });
+        })
+    }
+
+    fn render_profiles(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        run_frame(ctx, events, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.profiles_panel(ui);
+            });
+        })
+    }
+
+    fn render_editor(app: &mut BratskApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1200.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.editor(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn click_editor_at(app: &mut BratskApp, ctx: &egui::Context, center: egui::Pos2) {
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_editor(app, ctx, vec![egui::Event::PointerMoved(center)]);
+        let _ = render_editor(app, ctx, vec![pointer(true)]);
+        let _ = render_editor(app, ctx, vec![pointer(false)]);
+    }
+
+    fn click_editor_text(app: &mut BratskApp, ctx: &egui::Context, label: &str) {
+        let output = render_editor(app, ctx, Vec::new());
+        let center = find_text(&rendered_texts(&output), label).rect.center();
+        click_editor_at(app, ctx, center);
+    }
+
+    fn type_uri_in_editor(app: &mut BratskApp, ctx: &egui::Context, uri: &str) {
+        let output = render_editor(app, ctx, Vec::new());
+        let center = find_text(&rendered_texts(&output), "http://, https:// или socks5://").rect.center();
+        click_editor_at(app, ctx, center);
+        let _ = render_editor(app, ctx, vec![egui::Event::Text(uri.to_string())]);
+        let _ = render_editor(app, ctx, Vec::new());
+    }
+
+    fn assert_readable_on_background(
+        output: &egui::FullOutput,
+        text: &RenderedText,
+        color: Color32,
+        theme: &str,
+        label: &str,
+    ) {
+        let background = background_at(output, text.rect.center())
+            .unwrap_or_else(|| panic!("{theme}: не найден фон под «{label}»"));
+        let ratio = contrast_ratio(color, background);
+        assert!(
+            ratio >= 4.5,
+            "{theme}: «{label}» имеет контраст {ratio:.2} (< 4,5), цвет {color:?}, фон {background:?}"
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    struct RenderedText {
+        text: String,
+        rect: egui::Rect,
+        sections: Vec<(String, egui::TextFormat)>,
+        fallback_color: Color32,
+        override_text_color: Option<Color32>,
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<RenderedText>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let job = &text.galley.job;
+                let sections = job
+                    .sections
+                    .iter()
+                    .map(|section| {
+                        let range = section.byte_range.start.0..section.byte_range.end.0;
+                        (job.text[range].to_string(), section.format.clone())
+                    })
+                    .collect();
+                out.push(RenderedText {
+                    text: job.text.clone(),
+                    rect: text.visual_bounding_rect(),
+                    sections,
+                    fallback_color: text.fallback_color,
+                    override_text_color: text.override_text_color,
+                });
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<RenderedText> {
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn normalize(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn find_text<'a>(texts: &'a [RenderedText], needle: &str) -> &'a RenderedText {
+        let needle = normalize(needle);
+        texts.iter().find(|text| normalize(&text.text).contains(&needle)).unwrap_or_else(|| {
+            panic!(
+                "не найден текст «{needle}»; отрисовано: {:#?}",
+                texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+            )
+        })
+    }
+
+    fn section_color(text: &RenderedText, needle: &str) -> Color32 {
+        let needle = normalize(needle);
+        let (_, format) = text
+            .sections
+            .iter()
+            .find(|(section, _)| normalize(section).contains(&needle))
+            .unwrap_or_else(|| panic!("в «{}» нет секции «{needle}»: {:?}", text.text, text.sections));
+        if let Some(color) = text.override_text_color {
+            color
+        } else if format.color == Color32::PLACEHOLDER {
+            text.fallback_color
+        } else {
+            format.color
+        }
+    }
+
+    fn all_text(texts: &[RenderedText]) -> String {
+        texts.iter().map(|text| text.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn collect_rects(shape: &egui::Shape, out: &mut Vec<(egui::Rect, Color32)>) {
+        match shape {
+            egui::Shape::Rect(rect) => out.push((rect.rect, rect.fill)),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_rects(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn background_at(output: &egui::FullOutput, point: egui::Pos2) -> Option<Color32> {
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            collect_rects(&clipped.shape, &mut rects);
+        }
+        rects
+            .into_iter()
+            .filter(|(rect, fill)| rect.contains(point) && fill.a() == 255)
+            .min_by(|(a, _), (b, _)| a.area().partial_cmp(&b.area()).unwrap())
+            .map(|(_, fill)| fill)
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        fn channel(value: u8) -> f64 {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let luminance = |color: Color32| {
+            0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+        };
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn click_text(
+        render: &mut impl FnMut(&egui::Context, Vec<egui::Event>) -> egui::FullOutput,
+        ctx: &egui::Context,
+        needle: &str,
+    ) {
+        let output = render(ctx, Vec::new());
+        let center = find_text(&rendered_texts(&output), needle).rect.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render(ctx, vec![egui::Event::PointerMoved(center)]);
+        let _ = render(ctx, vec![pointer(true)]);
+        let _ = render(ctx, vec![pointer(false)]);
+    }
+
+    fn themes() -> [(&'static str, ThemePreference, Palette); 2] {
+        [("light", ThemePreference::Light, LIGHT), ("dark", ThemePreference::Dark, DARK)]
+    }
+
+    #[test]
+    fn apps_section_is_marked_unfinished_and_badge_follows_theme() {
+        let (_rt, _dir, mut app) = app_fixture(Mode::SystemProxy);
+        for (theme, preference, palette) in themes() {
+            let ctx = egui::Context::default();
+            ctx.set_theme(preference);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+            let collapsed = render_apps(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&collapsed);
+            let header = find_text(&texts, "Приложения");
+            assert!(
+                header.text.contains("в разработке"),
+                "{theme}: у свёрнутого раздела «Приложения» нет видимой пометки «в разработке»: {}",
+                header.text
+            );
+            assert_eq!(
+                section_color(header, "в разработке"),
+                palette.warning,
+                "{theme}: цвет пометки «в разработке» должен браться из палитры"
+            );
+            let (_, badge_format) =
+                header.sections.iter().find(|(section, _)| section.trim() == "в разработке").unwrap();
+            assert_eq!(
+                badge_format.background, palette.warning_bg,
+                "{theme}: подложка пометки «в разработке» должна браться из палитры"
+            );
+            assert_ne!(badge_format.background, Color32::TRANSPARENT);
+            assert!(
+                !normalize(&all_text(&texts)).contains(&normalize("Сейчас раздел ничего не настраивает")),
+                "{theme}: тело раздела не должно быть раскрыто по умолчанию"
+            );
+
+            let mut render = |ctx: &egui::Context, events| render_apps(&mut app, ctx, events);
+            click_text(&mut render, &ctx, "Приложения");
+            let opened = render(&ctx, Vec::new());
+            let open_texts = rendered_texts(&opened);
+            let warning = find_text(&open_texts, "Раздел в разработке");
+            assert!(
+                warning.text.contains("ещё не работают"),
+                "{theme}: предупреждение должно прямо говорить, что раздел ещё не работает: {}",
+                warning.text
+            );
+            assert_eq!(
+                section_color(warning, "Раздел в разработке"),
+                palette.warning,
+                "{theme}: предупреждение о незавершённом разделе должно использовать цвет предупреждения"
+            );
+            let joined = normalize(&all_text(&open_texts));
+            assert!(joined.contains(&normalize("Сейчас раздел ничего не настраивает")), "{theme}: {joined}");
+            assert!(joined.contains(&normalize("В режиме «Системный прокси»")), "{theme}: {joined}");
+            for fake in ["Соединений", "Трафик", "Действие", "через прокси (по умолчанию)"]
+            {
+                assert!(
+                    !joined.contains(&normalize(fake)),
+                    "{theme}: заглушка не должна выглядеть работающей таблицей (найдено «{fake}»): {joined}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn top_bar_and_notice_colors_follow_theme_on_runtime_switch() {
+        let (_rt, _dir, mut app) = app_fixture(Mode::LocalOnly);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        let mut seen = Vec::new();
+        for (theme, preference, palette) in themes() {
+            ctx.set_theme(preference);
+            let output = run_frame(&ctx, Vec::new(), |ui| {
+                egui::Panel::top("top").show(ui, |ui| app.top_bar(ui));
+            });
+            let texts = rendered_texts(&output);
+            let stopped = find_text(&texts, "Остановлено");
+            assert_eq!(
+                section_color(stopped, "Остановлено"),
+                palette.muted,
+                "{theme}: статус «Остановлено» должен использовать muted из палитры"
+            );
+            let start = find_text(&texts, "Старт");
+            assert_eq!(
+                section_color(start, "Старт"),
+                palette.on_fill,
+                "{theme}: текст кнопки «Старт» должен быть читаемым on_fill"
+            );
+            seen.push(section_color(stopped, "Остановлено"));
+
+            app.notice = Some(("синтетическая ошибка".into(), true, Instant::now()));
+            let error_output = run_frame(&ctx, Vec::new(), |ui| {
+                egui::Panel::top("top").show(ui, |ui| app.top_bar(ui));
+            });
+            let error_texts = rendered_texts(&error_output);
+            let error_text = find_text(&error_texts, "синтетическая ошибка");
+            assert_eq!(section_color(error_text, "синтетическая ошибка"), palette.error);
+
+            app.notice = Some(("синтетическое предупреждение".into(), false, Instant::now()));
+            let warning_output = run_frame(&ctx, Vec::new(), |ui| {
+                egui::Panel::top("top").show(ui, |ui| app.top_bar(ui));
+            });
+            let warning_texts = rendered_texts(&warning_output);
+            let warning_text = find_text(&warning_texts, "синтетическое предупреждение");
+            assert_eq!(section_color(warning_text, "синтетическое предупреждение"), palette.warning);
+        }
+        assert_ne!(seen[0], seen[1], "цвет статуса должен меняться при переключении темы");
+    }
+
+    #[test]
+    fn profile_state_markers_remain_readable_on_selected_row() {
+        let (_rt, _dir, mut app) = app_fixture(Mode::LocalOnly);
+        let mut problems = Vec::new();
+
+        for (theme, preference, palette) in themes() {
+            let ctx = egui::Context::default();
+            ctx.set_theme(preference);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let scenarios: [(&str, &str, Check, Color32); 3] = [
+                ("активный профиль", "активный", Check::Done(Ok(Duration::from_millis(42))), palette.success),
+                ("успешная проверка", "42 мс", Check::Done(Ok(Duration::from_millis(42))), palette.success),
+                (
+                    "ошибка проверки",
+                    "ошибка: dns",
+                    Check::Done(Err("dns: синтетический сбой".into())),
+                    palette.error,
+                ),
+            ];
+            for (name, needle, check, expected_color) in scenarios {
+                app.checks.insert("тест".into(), check);
+                let _ = render_profiles(&mut app, &ctx, Vec::new());
+                let output = render_profiles(&mut app, &ctx, Vec::new());
+                let texts = rendered_texts(&output);
+                let marker = find_text(&texts, needle);
+                let color = section_color(marker, needle);
+                assert_eq!(color, expected_color, "{theme}: цвет метки «{name}»");
+                let Some(background) = background_at(&output, marker.rect.center()) else {
+                    problems.push(format!("{theme}: не найдена подложка для «{name}»"));
+                    continue;
+                };
+                let ratio = contrast_ratio(color, background);
+                if ratio < 4.5 {
+                    problems.push(format!(
+                        "{theme}: «{name}» — контраст {ratio:.2} (< 4,5), цвет {color:?}, фон {background:?}"
+                    ));
+                }
+            }
+
+            app.checks.insert("тест".into(), Check::Running(rx));
+            let _ = render_profiles(&mut app, &ctx, Vec::new());
+            let output = render_profiles(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let running = find_text(&texts, "проверка…");
+            let color = section_color(running, "проверка…");
+            assert_eq!(color, palette.muted, "{theme}: цвет метки «проверка…»");
+            if let Some(background) = background_at(&output, running.rect.center()) {
+                let ratio = contrast_ratio(color, background);
+                if ratio < 4.5 {
+                    problems.push(format!(
+                        "{theme}: «ожидание проверки» — контраст {ratio:.2} (< 4,5), \
+                         цвет {color:?}, фон {background:?}"
+                    ));
+                }
+            }
+            drop(tx);
+        }
+
+        assert!(problems.is_empty(), "нечитаемые состояния профиля:\n{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn constructor_keeps_spacing_for_both_themes() {
+        let rt = runtime();
+        let dir = TempDir::new("palette-spacing");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let _app = BratskApp::new(
+            &cc,
+            engine,
+            shutdown,
+            test_settings(),
+            dir.path().join("settings.toml"),
+            Arc::new(MemoryStore::default()),
+            LogBuffer::new(32),
+        );
+        for theme in [Theme::Light, Theme::Dark] {
+            let style = cc.egui_ctx.style_of(theme);
+            assert_eq!(
+                style.spacing.item_spacing,
+                egui::vec2(8.0, 6.0),
+                "настройка интервалов должна сохраняться для {theme:?}"
+            );
+            assert_eq!(
+                style.spacing.button_padding,
+                egui::vec2(10.0, 4.0),
+                "отступы кнопок должны сохраняться для {theme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn main_integration_wpad_ca_and_uri_errors_follow_palette_in_both_themes() {
+        let (_rt, dir, mut app) = app_fixture(Mode::SystemProxy);
+        for (theme, preference, palette) in themes() {
+            let ctx = egui::Context::default();
+            ctx.set_theme(preference);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+            // #97: предупреждение WPAD в системном режиме берёт цвет из палитры.
+            app.settings.mode = Mode::SystemProxy;
+            let output = run_frame(&ctx, Vec::new(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.top_bar(ui));
+            });
+            let texts = rendered_texts(&output);
+            let wpad = find_text(&texts, "Предупреждение WPAD");
+            assert_eq!(
+                section_color(wpad, "Предупреждение WPAD"),
+                palette.warning,
+                "{theme}: предупреждение WPAD должно использовать warning из палитры"
+            );
+            assert_readable_on_background(&output, wpad, palette.warning, theme, "предупреждение WPAD");
+
+            // #77 и #67: предупреждение TLS, ошибка CA и ошибка импорта URI.
+            app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+            app.form.as_mut().unwrap().tls = true;
+            app.form_error = None;
+
+            let output = render_editor(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let tls_warning =
+                find_text(&texts, "При TLS до прокси-сервера разделение вложенного ClientHello");
+            assert_eq!(
+                section_color(tls_warning, "При TLS до прокси-сервера"),
+                palette.warning,
+                "{theme}: предупреждение TLS должно использовать warning из палитры"
+            );
+            assert_readable_on_background(&output, tls_warning, palette.warning, theme, "предупреждение TLS");
+
+            let missing = dir.path().join(format!("missing-ca-{theme}.pem"));
+            app.apply_ca_file_choice(Some(missing.clone()));
+            let ca_error = app.form_error.clone().expect("отсутствующий CA должен дать ошибку");
+            assert!(ca_error.contains("не найден"), "{theme}: {ca_error}");
+            let output = render_editor(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let ca_text = find_text(&texts, &ca_error);
+            assert_eq!(
+                section_color(ca_text, &ca_error),
+                palette.error,
+                "{theme}: ошибка выбора CA должна использовать error из палитры"
+            );
+            assert_readable_on_background(&output, ca_text, palette.error, theme, "ошибка CA");
+
+            app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+            app.form_error = None;
+            let before = app.form.clone();
+            type_uri_in_editor(&mut app, &ctx, &format!("http://alice:{URI_SECRET}@proxy.example:0"));
+            click_editor_text(&mut app, &ctx, "Заполнить");
+            assert_eq!(app.form, before, "{theme}: ошибочный URI не должен менять форму");
+            let uri_error = app.form_error.clone().expect("ошибочный URI должен дать ошибку");
+            assert!(!uri_error.contains(URI_SECRET), "{theme}: ошибка раскрыла пароль: {uri_error}");
+            let output = render_editor(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let error_text = find_text(&texts, &uri_error);
+            assert_eq!(
+                section_color(error_text, &uri_error),
+                palette.error,
+                "{theme}: ошибка импорта URI должна использовать error из палитры"
+            );
+            assert_readable_on_background(&output, error_text, palette.error, theme, "ошибка URI");
+            let joined = all_text(&texts);
+            assert!(!joined.contains(URI_SECRET), "{theme}: пароль URI показан в редакторе: {joined}");
+        }
+    }
+
+    #[test]
+    fn valid_uri_import_clears_stale_ca_error_and_uses_theme_palette() {
+        let (_rt, dir, mut app) = app_fixture(Mode::LocalOnly);
+        let stale_ca = dir.path().join("stale-missing-ca.pem");
+        for (theme, preference, palette) in themes() {
+            let ctx = egui::Context::default();
+            ctx.set_theme(preference);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+            app.settings.mode = Mode::LocalOnly;
+            app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+            {
+                let form = app.form.as_mut().unwrap();
+                form.tls = true;
+                form.tls_server_name = "old.invalid".into();
+                form.tls_ca_file = stale_ca.display().to_string();
+            }
+            app.form_error = None;
+            app.apply_ca_file_choice(Some(stale_ca.clone()));
+            assert!(
+                app.form_error.as_deref().is_some_and(|e| e.contains("не найден")),
+                "{theme}: прежняя ошибка CA должна быть установлена"
+            );
+            let _ = render_editor(&mut app, &ctx, Vec::new());
+
+            type_uri_in_editor(&mut app, &ctx, &format!("https://alice:{URI_SECRET}@new.example"));
+            click_editor_text(&mut app, &ctx, "Заполнить");
+            let form = app.form.as_ref().expect("форма должна остаться открытой");
+            assert_eq!(form.host, "new.example", "{theme}");
+            assert_eq!(form.port, "443", "{theme}");
+            assert!(form.tls, "{theme}");
+            assert_eq!(form.tls_server_name, "", "{theme}: старое имя должно быть очищено");
+            assert_eq!(form.tls_ca_file, "", "{theme}: старый путь CA должен быть очищен");
+            assert_eq!(form.password, URI_SECRET, "{theme}");
+            assert!(!form.show_password, "{theme}: импортированный пароль должен быть скрыт");
+            assert!(app.form_error.is_none(), "{theme}: успешный импорт снимает ошибку CA");
+
+            let output = render_editor(&mut app, &ctx, Vec::new());
+            let texts = rendered_texts(&output);
+            let joined = all_text(&texts);
+            assert!(joined.contains("Корневой сертификат"), "{theme}: нет поля CA: {joined}");
+            assert!(joined.contains("Выбрать файл…"), "{theme}: нет кнопки выбора CA: {joined}");
+            assert!(!joined.contains(URI_SECRET), "{theme}: пароль показан в редакторе: {joined}");
+            assert!(!joined.contains("не найден"), "{theme}: старая ошибка CA осталась: {joined}");
+            let warning = find_text(&texts, "При TLS до прокси-сервера разделение вложенного ClientHello");
+            assert_eq!(
+                section_color(warning, "При TLS до прокси-сервера"),
+                palette.warning,
+                "{theme}: предупреждение TLS после импорта URI"
+            );
+            assert_readable_on_background(
+                &output,
+                warning,
+                palette.warning,
+                theme,
+                "предупреждение TLS после импорта",
+            );
+        }
     }
 }
 
