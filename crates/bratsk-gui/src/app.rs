@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -826,7 +826,7 @@ impl BratskApp {
         let mut clicked = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
-            .max_height(ui.available_height() - 110.0)
+            .max_height((ui.available_height() - 160.0).max(80.0))
             .show(ui, |ui| {
                 for (i, p) in self.settings.profiles.iter().enumerate() {
                     let active = self.settings.active_profile.as_deref() == Some(&p.name);
@@ -916,7 +916,128 @@ impl BratskApp {
                     self.checks.insert(p.name, Check::Running(rx));
                 }
             }
+            if ui
+                .add_enabled(!self.settings.profiles.is_empty(), egui::Button::new("Экспорт…"))
+                .on_hover_text("Сохранить все профили в TOML без паролей (формат совместим с bratsk.toml)")
+                .on_disabled_hover_text("Нет профилей для экспорта")
+                .clicked()
+            {
+                self.pick_export_profiles();
+            }
+            if ui
+                .button("Импорт…")
+                .on_hover_text(
+                    "Добавить профили из bratsk.toml, settings.toml или экспорта Bratsk. \
+                     Пароли из файла не импортируются, совпадающие имена получают суффикс.",
+                )
+                .clicked()
+            {
+                self.pick_import_profiles();
+            }
         });
+    }
+
+    // ---------- импорт и экспорт профилей ----------
+
+    fn pick_export_profiles(&mut self) {
+        if self.settings.profiles.is_empty() {
+            self.notify("Нет профилей для экспорта", true);
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Экспорт профилей")
+            .add_filter("TOML", &["toml"])
+            .add_filter("Все файлы", &["*"])
+            .set_file_name("bratsk-profiles.toml");
+        let dir = bratsk_app::config_dir();
+        if dir.is_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else { return };
+        let path = if path.extension().is_none() { path.with_extension("toml") } else { path };
+        match self.export_profiles_to(&path) {
+            Ok(count) => self.notify(format!("Экспортировано профилей: {count} → {}", path.display()), false),
+            Err(e) => self.notify(e, true),
+        }
+    }
+
+    fn pick_import_profiles(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Импорт профилей")
+            .add_filter("TOML", &["toml"])
+            .add_filter("Все файлы", &["*"]);
+        let dir = bratsk_app::config_dir();
+        if dir.is_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        match self.import_profiles_from(&path) {
+            Ok(report) => {
+                let mut message = format!("Импортировано профилей: {}", report.added.len());
+                if !report.renamed.is_empty() {
+                    let renamed: Vec<String> =
+                        report.renamed.iter().map(|(from, to)| format!("«{from}» → «{to}»")).collect();
+                    message.push_str(&format!("; переименованы: {}", renamed.join(", ")));
+                }
+                if report.ignored_passwords > 0 {
+                    message.push_str(&format!(
+                        "; поля password из файла проигнорированы: {}",
+                        report.ignored_passwords
+                    ));
+                }
+                self.notify(message, false);
+            }
+            Err(e) => self.notify(e, true),
+        }
+    }
+
+    /// Экспортирует все профили в выбранный файл без паролей.
+    pub(crate) fn export_profiles_to(&mut self, path: &Path) -> Result<usize, String> {
+        if self.settings.profiles.is_empty() {
+            return Err("Нет профилей для экспорта".into());
+        }
+        self.settings
+            .export_profiles_to_file(path)
+            .map_err(|e| format!("Не удалось сохранить профили в {}: {e}", path.display()))?;
+        let count = self.settings.profiles.len();
+        info!("экспортировано профилей: {count} → {}", path.display());
+        Ok(count)
+    }
+
+    /// Импортирует профили из файла без паролей и сохраняет настройки.
+    /// При ошибке файла или проверки настройки не изменяются.
+    pub(crate) fn import_profiles_from(&mut self, path: &Path) -> Result<bratsk_core::ImportReport, String> {
+        let report = self
+            .settings
+            .import_profiles_from_file(path)
+            .map_err(|e| format!("Не удалось импортировать профили: {e}"))?;
+        self.removed.retain(|name| !report.added.iter().any(|p| &p.name == name));
+        for profile in &report.added {
+            self.checks.remove(&profile.name);
+        }
+        self.pending_external_start = None;
+        if self.selected.is_none() && self.form.is_none() {
+            if let Some(first) = report.added.first() {
+                if let Some(i) = self.settings.profiles.iter().position(|p| p.name == first.name) {
+                    self.selected = Some(i);
+                    self.form = Some(ProfileForm::from_profile(&self.settings.profiles[i]));
+                }
+            }
+        }
+        if !report.added.is_empty() {
+            if self.save_settings() {
+                info!("импортировано профилей: {}", report.added.len());
+            } else {
+                let message = format!(
+                    "Не удалось сохранить настройки: импортировано профилей: {}, но изменения остались \
+                     только в памяти (фоновое сохранение остановлено)",
+                    report.added.len()
+                );
+                self.notify(message.clone(), true);
+                return Err(message);
+            }
+        }
+        Ok(report)
     }
 
     // ---------- редактор профиля ----------
@@ -6806,6 +6927,210 @@ mod uri_import_tests {
         assert!(!path.exists(), "ошибочный импорт не должен писать settings.toml");
         assert!(app.existing_saver().is_none(), "ошибочный импорт не должен запускать сохранение");
         assert!(!app.form_dirty(), "при ошибке форма должна оставаться прежней");
+    }
+}
+
+#[cfg(test)]
+mod profile_transfer_tests {
+    //! #69: экспорт/импорт профилей из GUI без переноса паролей, конфликтов
+    //! имён и потери существующих настроек. Только синтетические данные и
+    //! подменные движок/хранилище.
+
+    use super::test_support::{make_engine, runtime, FakeOps, TempDir};
+    use super::*;
+    use bratsk_app::secrets::{profile_key, MemoryStore};
+    use bratsk_core::{Config, ProxyProfile};
+    use bratsk_platform::SystemProxyState;
+
+    const EXISTING_SECRET: &str = "synthetic-69-gui-existing";
+    const IMPORT_OFFICE_SECRET: &str = "synthetic-69-gui-office";
+    const IMPORT_HOME_SECRET: &str = "synthetic-69-gui-home";
+
+    fn profile(name: &str, host: &str, port: u16, password: Option<&str>) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Http,
+            host: host.into(),
+            port,
+            username: Some("ivan".into()),
+            password: password.map(str::to_owned),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        }
+    }
+
+    fn build_app(
+        rt: &tokio::runtime::Runtime,
+        dir: &TempDir,
+        settings: Settings,
+        store: Arc<MemoryStore>,
+    ) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(SystemProxyState::default()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n));
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        let secrets: Arc<dyn SecretStore> = store;
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets,
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    #[test]
+    fn export_and_import_via_gui_never_transfer_passwords_or_overwrite() {
+        let rt = runtime();
+        let dir = TempDir::new("profile-transfer");
+        let settings_path = dir.path().join("settings.toml");
+        let store = Arc::new(MemoryStore::default());
+        let initial = Settings {
+            listen: "127.0.0.1:19090".parse().unwrap(),
+            active_profile: Some("office".into()),
+            profiles: vec![profile("office", "10.0.0.5", 3128, Some(EXISTING_SECRET))],
+            ..Settings::default()
+        };
+        initial.save(&settings_path, store.as_ref(), &[]).unwrap();
+        let loaded = Settings::load(&settings_path, store.as_ref()).unwrap();
+        let mut app = build_app(&rt, &dir, loaded, store.clone());
+
+        let export_path = dir.path().join("profiles.toml");
+        let count = app.export_profiles_to(&export_path).unwrap();
+        assert_eq!(count, 1);
+        let exported = std::fs::read_to_string(&export_path).unwrap();
+        assert!(!exported.contains(EXISTING_SECRET), "пароль попал в экспорт GUI:\n{exported}");
+        assert!(!exported.contains("password"));
+        let cfg = Config::load(&export_path).expect("экспорт GUI должен читаться как bratsk.toml");
+        assert_eq!(cfg.listen.profile, "office");
+        assert_eq!(cfg.profiles.len(), 1);
+        assert!(cfg.profiles[0].password.is_none());
+
+        // Ошибка импорта не меняет настройки и файл и не запускает сохранение.
+        let bad_path = dir.path().join("bad.toml");
+        std::fs::write(
+            &bad_path,
+            format!(
+                "[[profiles]]\nname = \"bad\"\nkind = \"http\"\nhost = \"127.0.0.1\"\nport = 0\n\
+                 password = {IMPORT_OFFICE_SECRET:?}\n"
+            ),
+        )
+        .unwrap();
+        let before_settings = app.settings.clone();
+        let before_file = std::fs::read(&settings_path).unwrap();
+        let err = app.import_profiles_from(&bad_path).unwrap_err();
+        assert!(!err.contains(IMPORT_OFFICE_SECRET), "ошибка раскрыла пароль: {err}");
+        assert_eq!(app.settings, before_settings);
+        assert_eq!(std::fs::read(&settings_path).unwrap(), before_file);
+        assert!(app.existing_saver().is_none(), "ошибка не должна запускать сохранение");
+
+        // Конфликт имён переименовывается, пароль из файла не попадает в настройки/хранилище.
+        let import_path = dir.path().join("import.toml");
+        std::fs::write(
+            &import_path,
+            format!(
+                "[[profiles]]\nname = \"office\"\nkind = \"http\"\nhost = \"imported.invalid\"\n\
+                 port = 3129\npassword = {IMPORT_OFFICE_SECRET:?}\n\n\
+                 [[profiles]]\nname = \"home\"\nkind = \"socks5\"\nhost = \"198.51.100.10\"\n\
+                 port = 1080\npassword = {IMPORT_HOME_SECRET:?}\n"
+            ),
+        )
+        .unwrap();
+        app.selected = None;
+        app.form = None;
+        let report = app.import_profiles_from(&import_path).unwrap();
+        assert_eq!(report.ignored_passwords, 2);
+        assert_eq!(report.renamed, vec![("office".to_string(), "office (2)".to_string())]);
+        let names: Vec<&str> = app.settings.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["office", "office (2)", "home"]);
+        assert_eq!(app.settings.profiles[0].password.as_deref(), Some(EXISTING_SECRET));
+        assert!(app.settings.profiles[1].password.is_none());
+        assert!(app.settings.profiles[2].password.is_none());
+        assert_eq!(app.settings.active_profile.as_deref(), Some("office"));
+        let selected = app.selected.expect("первый добавленный профиль должен быть выбран");
+        assert_eq!(app.settings.profiles[selected].name, "office (2)");
+        let form = app.form.as_ref().expect("форма добавленного профиля должна быть открыта");
+        assert_eq!(form.name, "office (2)");
+        assert_eq!(form.host, "imported.invalid");
+        assert_eq!(form.password, "", "пароль импортированного профиля должен быть пустым");
+        assert!(app.flush_settings(), "сохранение после импорта не завершилось");
+
+        let text = std::fs::read_to_string(&settings_path).unwrap();
+        for secret in [EXISTING_SECRET, IMPORT_OFFICE_SECRET, IMPORT_HOME_SECRET] {
+            assert!(!text.contains(secret), "пароль попал в settings.toml: {text}");
+        }
+        let reloaded = Settings::load(&settings_path, store.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles.len(), 3);
+        assert_eq!(reloaded.active_profile.as_deref(), Some("office"));
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(EXISTING_SECRET));
+        assert!(reloaded.profiles[1].password.is_none());
+        assert!(reloaded.profiles[2].password.is_none());
+        assert_eq!(store.get(&profile_key("office (2)")).unwrap(), None);
+        assert_eq!(store.get(&profile_key("home")).unwrap(), None);
+        assert_eq!(store.get(&profile_key("office")).unwrap().as_deref(), Some(EXISTING_SECRET));
+
+        let mut empty_app = build_app(&rt, &dir, Settings::default(), store.clone());
+        let empty_path = dir.path().join("empty-export.toml");
+        let err = empty_app.export_profiles_to(&empty_path).unwrap_err();
+        assert!(err.contains("Нет профилей"), "{err}");
+        assert!(!empty_path.exists());
+    }
+
+    #[test]
+    fn import_surfaces_background_save_failure_instead_of_success() {
+        let rt = runtime();
+        let dir = TempDir::new("profile-save-fail");
+        let settings_path = dir.path().join("settings.toml");
+        let store = Arc::new(MemoryStore::default());
+        let mut settings = Settings {
+            listen: "127.0.0.1:19090".parse().unwrap(),
+            active_profile: Some("keep".into()),
+            profiles: vec![profile("keep", "10.0.0.5", 3128, Some(EXISTING_SECRET))],
+            ..Settings::default()
+        };
+        settings.secret_load_errors.insert("keep".into(), "synthetic-69-locked-store".into());
+        let mut app = build_app(&rt, &dir, settings, store.clone());
+
+        let import_path = dir.path().join("import.toml");
+        std::fs::write(
+            &import_path,
+            "[[profiles]]\nname = \"home\"\nkind = \"http\"\nhost = \"198.51.100.10\"\nport = 3128\n",
+        )
+        .unwrap();
+        let report = app.import_profiles_from(&import_path).unwrap();
+        assert_eq!(report.added.len(), 1);
+        assert_eq!(app.settings.profiles.len(), 2);
+        // pick_import_profiles показывает успех сразу после возврата Ok; более
+        // поздний отказ фонового сохранения обязан заменить это уведомление.
+        app.notify(format!("Импортировано профилей: {}", report.added.len()), false);
+
+        let saver = app.existing_saver().expect("импорт должен запустить фоновое сохранение");
+        assert!(saver.wait_idle(Duration::from_secs(5)), "очередь сохранения не опустела");
+        app.poll();
+        let (message, is_error, _) = app.notice.clone().expect("ошибка сохранения должна быть видна");
+        assert!(is_error, "ошибка сохранения не должна заменяться успехом: {message}");
+        assert!(message.contains("Не удалось сохранить настройки"), "{message}");
+        assert!(!message.contains(EXISTING_SECRET), "уведомление раскрыло секрет: {message}");
+        assert!(!settings_path.exists(), "ошибочное сохранение не должно создавать settings.toml");
+        assert_eq!(app.settings.profiles[1].name, "home", "профиль остаётся только в памяти");
     }
 }
 

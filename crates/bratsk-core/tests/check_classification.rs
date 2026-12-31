@@ -1,16 +1,16 @@
 //! #70: классификация ошибок проверки профиля, таймауты и задержка.
 //!
-//! Сценарии используют только локальные подменные HTTP/SOCKS5/TLS-сервисы и
-//! заведомо несуществующее имя `.invalid` для ошибки DNS. Внешняя сеть не
-//! требуется, реальные настройки ОС не затрагиваются. Пароль синтетический:
-//! проверяется, что он, логин и заголовок Basic не попадают в текст ошибки.
+//! Сценарии используют локальные подменные HTTP/SOCKS5/TLS-сервисы и
+//! подменный Dialer для ошибки DNS. Внешняя сеть не требуется, реальные
+//! настройки ОС не затрагиваются. Пароль синтетический: проверяется, что он,
+//! логин и заголовок Basic не попадают в текст ошибки.
 
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bratsk_core::dialer::{DialFuture, Dialer, DirectDialer};
+use bratsk_core::dialer::{DialError, DialFuture, Dialer, DirectDialer};
 use bratsk_core::{CheckErrorKind, Error, ProxyKind, ProxyProfile, TargetAddr, Upstream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -296,14 +296,52 @@ fn tls_profile(fake: &TlsFake) -> ProxyProfile {
 
 #[tokio::test]
 async fn dns_failure_is_classified_as_dns() {
-    // Заведомо несуществующее имя по RFC 2606: локальный резолвер отвечает
-    // ошибкой без обращения к внешним сервисам.
+    // Системный резолвер в CI может ответить не сразу, поэтому NXDOMAIN
+    // проверяем через локальный подменный Dialer без обращения к DNS.
     let p = profile(ProxyKind::Http, "bratsk-check-70.invalid", 3128);
-    let err = tokio::time::timeout(Duration::from_secs(10), check_failure(p))
+    for (kind, message) in [
+        (io::ErrorKind::NotFound, "имя не разрешилось"),
+        (io::ErrorKind::Other, "failed to lookup address information: Name or service not known"),
+    ] {
+        let dialer = FailingDialer { kind, message, delay: Duration::ZERO };
+        let up = Upstream::new(p.clone(), Arc::new(dialer)).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), up.probe(&target()))
+            .await
+            .expect("ошибка DNS не должна зависать")
+            .unwrap_err();
+        assert_kind(&err, CheckErrorKind::Dns);
+        assert!(!err.is_timeout(), "NXDOMAIN не должен считаться таймаутом: {err}");
+    }
+
+    // Типизированная ошибка DialError::Dns не должна превращаться в TCP.
+    struct DnsDialer;
+    impl Dialer for DnsDialer {
+        fn dial<'a>(&'a self, _host: &'a str, _port: u16) -> DialFuture<'a> {
+            Box::pin(async {
+                Err(DialError::Dns {
+                    host: "bratsk-check-70.invalid".into(),
+                    source: io::Error::new(io::ErrorKind::NotFound, "имя не разрешилось"),
+                }
+                .into_io())
+            })
+        }
+    }
+    let up = Upstream::new(p.clone(), Arc::new(DnsDialer)).unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(2), up.probe(&target()))
         .await
-        .expect("проверка с недоступным именем не должна зависать");
+        .expect("ошибка DNS не должна зависать")
+        .unwrap_err();
     assert_kind(&err, CheckErrorKind::Dns);
-    assert!(!err.is_timeout(), "NXDOMAIN не должен считаться таймаутом: {err}");
+    assert!(!err.is_timeout(), "DNS NotFound не должен считаться таймаутом: {err}");
+
+    // Реальный DirectDialer тоже относит сбой разрешения имени к DNS.
+    // Резолвер CI может задержать ответ до таймаута — это допустимый исход.
+    let up = Upstream::new(p, direct(Duration::from_secs(1))).unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), up.probe(&target()))
+        .await
+        .expect("проверка с недоступным именем не должна зависать")
+        .unwrap_err();
+    assert_kind(&err, CheckErrorKind::Dns);
 }
 
 #[tokio::test]

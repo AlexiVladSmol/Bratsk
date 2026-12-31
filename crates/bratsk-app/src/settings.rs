@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use bratsk_core::config::{default_bypass, default_listen};
+use bratsk_core::config::{default_bypass, default_listen, ListenConfig};
 use bratsk_core::ProxyProfile;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -835,6 +835,62 @@ impl Settings {
     pub fn active(&self) -> Option<&ProxyProfile> {
         let name = self.active_profile.as_ref()?;
         self.profiles.iter().find(|p| &p.name == name)
+    }
+
+    /// `[listen]` для экспорта профилей в формате `bratsk.toml`: адрес и
+    /// исключения берутся из настроек, активный профиль — из `active_profile`
+    /// либо первый экспортируемый.
+    fn export_listen(&self) -> ListenConfig {
+        let profile = self
+            .active_profile
+            .as_ref()
+            .filter(|name| self.profiles.iter().any(|p| &p.name == *name))
+            .cloned()
+            .or_else(|| self.profiles.first().map(|p| p.name.clone()))
+            .unwrap_or_default();
+        ListenConfig { addr: self.listen, profile, bypass: self.bypass.clone() }
+    }
+
+    /// Экспортирует все профили в TOML без паролей, совместимый с `bratsk.toml`.
+    pub fn export_profiles_toml(&self) -> Result<String, bratsk_core::Error> {
+        let listen = self.export_listen();
+        bratsk_core::export_profiles_toml(&self.profiles, Some(&listen))
+    }
+
+    /// Импортирует профили из TOML (`bratsk.toml`, `settings.toml` или экспорт
+    /// Bratsk) в память настроек: без паролей и с переименованием конфликтов.
+    /// Файл и хранилище секретов не изменяются; для записи вызовите
+    /// [`Settings::save`] (или сохранение GUI).
+    pub fn import_profiles_toml(
+        &mut self,
+        text: &str,
+    ) -> Result<bratsk_core::ImportReport, bratsk_core::Error> {
+        let parsed = bratsk_core::import_profiles_toml(text)?;
+        self.merge_imported(parsed)
+    }
+
+    /// Импортирует профили из файла в память настроек без паролей.
+    pub fn import_profiles_from_file(&mut self, path: &Path) -> io::Result<bratsk_core::ImportReport> {
+        let parsed = bratsk_core::read_profiles_file(path)?;
+        self.merge_imported(parsed).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    /// Атомарно записывает все профили без паролей в файл, совместимый с `bratsk.toml`.
+    pub fn export_profiles_to_file(&self, path: &Path) -> io::Result<()> {
+        let listen = self.export_listen();
+        bratsk_core::write_profiles_file(path, &self.profiles, Some(&listen))
+    }
+
+    fn merge_imported(
+        &mut self,
+        parsed: bratsk_core::ImportedProfiles,
+    ) -> Result<bratsk_core::ImportReport, bratsk_core::Error> {
+        let mut report = bratsk_core::merge_imported_profiles(&mut self.profiles, &parsed.profiles)?;
+        report.ignored_passwords = report.ignored_passwords.max(parsed.ignored_passwords);
+        for profile in &report.added {
+            self.secret_baseline.remove(&profile_key(&profile.name));
+        }
+        Ok(report)
     }
 
     /// Копия настроек для фонового сохранения, разделяющая снимок отпечатков

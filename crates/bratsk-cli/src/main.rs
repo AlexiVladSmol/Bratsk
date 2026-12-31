@@ -77,6 +77,25 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         exclude: Vec<u32>,
     },
+    /// Экспортировать профили без паролей в TOML, совместимый с bratsk.toml.
+    Export {
+        #[arg(short, long, default_value = "bratsk.toml")]
+        config: PathBuf,
+        /// Файл для сохранения; без него TOML печатается в stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Экспортировать только указанный профиль (по умолчанию все).
+        #[arg(short, long)]
+        profile: Option<String>,
+    },
+    /// Импортировать профили из TOML в bratsk.toml без переноса паролей.
+    Import {
+        #[arg(short, long, default_value = "bratsk.toml")]
+        config: PathBuf,
+        /// Файл с профилями (bratsk.toml, settings.toml или экспорт Bratsk).
+        #[arg(short, long)]
+        input: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -98,7 +117,59 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Recover { state_dir } => recover(state_dir),
         Cmd::Route { dest, exclude } => route(dest, exclude),
+        Cmd::Export { config, output, profile } => export_profiles(config, output, profile),
+        Cmd::Import { config, input } => import_profiles(config, input),
     }
+}
+
+fn export_profiles(config: PathBuf, output: Option<PathBuf>, profile: Option<String>) -> anyhow::Result<()> {
+    let cfg = Config::load(&config)
+        .with_context(|| format!("не удалось загрузить конфигурацию {}", config.display()))?;
+    let (profiles, listen) = match profile {
+        Some(name) => {
+            let selected = cfg.profile(&name)?.clone();
+            let mut listen = cfg.listen.clone();
+            listen.profile = selected.name.clone();
+            (vec![selected], listen)
+        }
+        None => (cfg.profiles.clone(), cfg.listen.clone()),
+    };
+    match output {
+        Some(path) => {
+            bratsk_core::write_profiles_file(&path, &profiles, Some(&listen))
+                .with_context(|| format!("не удалось сохранить профили в {}", path.display()))?;
+            println!("Экспортировано профилей: {} → {}", profiles.len(), path.display());
+        }
+        None => {
+            let text = bratsk_core::export_profiles_toml(&profiles, Some(&listen))?;
+            print!("{text}");
+        }
+    }
+    Ok(())
+}
+
+fn import_profiles(config: PathBuf, input: PathBuf) -> anyhow::Result<()> {
+    let mut cfg = Config::load(&config)
+        .with_context(|| format!("не удалось загрузить конфигурацию {}", config.display()))?;
+    let parsed = bratsk_core::read_profiles_file(&input)
+        .with_context(|| format!("не удалось прочитать профили из {}", input.display()))?;
+    if parsed.ignored_passwords > 0 {
+        eprintln!(
+            "Внимание: поля password из файла не импортируются (проигнорировано: {})",
+            parsed.ignored_passwords
+        );
+    }
+    let report = bratsk_core::merge_imported_profiles(&mut cfg.profiles, &parsed.profiles)?;
+    cfg.validate()?;
+    let text =
+        toml::to_string_pretty(&cfg).map_err(|_| anyhow::anyhow!("не удалось сериализовать конфигурацию"))?;
+    bratsk_core::write_text_atomic(&config, text.as_bytes())
+        .with_context(|| format!("не удалось записать {}", config.display()))?;
+    println!("Импортировано профилей: {}", report.added.len());
+    for (from, to) in &report.renamed {
+        println!("  «{from}» → «{to}» (конфликт имён)");
+    }
+    Ok(())
 }
 
 /// Dialer для соединений к прокси: на Windows — защищённый (физический интерфейс).
