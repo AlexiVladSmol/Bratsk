@@ -645,7 +645,19 @@ jobs:
           cat "$REPORT"
           rm -f "$RAW" "$BUILD_JSON"
           exit "$status"
-      - if: always()
+      - name: Check KWallet report availability
+        id: kwallet-report
+        if: always()
+        shell: bash
+        env:
+          KWALLET_TEST_VERSION: ${{ matrix.version }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/kwallet-${KWALLET_TEST_VERSION}-report.log" ]]; then
+            printf 'present=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'present=false\n' >> "$GITHUB_OUTPUT"
+          fi
+      - if: always() && steps.kwallet-report.outputs.present == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: kwallet-${{ matrix.version }}-report
