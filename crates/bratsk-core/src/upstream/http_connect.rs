@@ -6,6 +6,11 @@ use crate::httputil::read_head;
 use crate::stream::{with_prefix, BoxStream};
 use crate::target::TargetAddr;
 
+/// Максимум заголовка ответа HTTP-прокси вместе с `\r\n\r\n`.
+const MAX_HEAD: usize = 16 * 1024;
+/// Максимум полей заголовка в ответе HTTP-прокси.
+const MAX_HEADER_FIELDS: usize = 64;
+
 pub(crate) fn basic_auth(user: &str, pass: &str) -> String {
     let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
     format!("Basic {token}")
@@ -26,16 +31,30 @@ pub(super) async fn handshake(
     s.write_all(req.as_bytes()).await?;
     s.flush().await?;
 
-    let (head, rest) = read_head(&mut s, 16 * 1024).await?;
-    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let (head, rest) = read_head(&mut s, MAX_HEAD).await?;
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADER_FIELDS];
     let mut resp = httparse::Response::new(&mut headers);
-    resp.parse(&head).map_err(|e| Error::Protocol(format!("некорректный ответ HTTP-прокси: {e}")))?;
-    let code = resp.code.unwrap_or(0);
+    match resp.parse(&head) {
+        Ok(httparse::Status::Complete(_)) => {}
+        Ok(httparse::Status::Partial) => {
+            return Err(Error::Protocol("неполный ответ HTTP-прокси".into()));
+        }
+        Err(httparse::Error::TooManyHeaders) => {
+            return Err(Error::Protocol(format!(
+                "ответ HTTP-прокси содержит больше {MAX_HEADER_FIELDS} полей заголовка"
+            )));
+        }
+        Err(e) => {
+            return Err(Error::Protocol(format!("некорректный ответ HTTP-прокси: {e}")));
+        }
+    }
+    let code =
+        resp.code.ok_or_else(|| Error::Protocol("в ответе HTTP-прокси отсутствует код статуса".into()))?;
     let reason = resp.reason.unwrap_or("").to_string();
 
     match code {
         200..=299 => Ok(with_prefix(rest, s)),
-        407 => Err(Error::ProxyAuth(format!("407 {reason}"))),
+        401 | 407 => Err(Error::ProxyAuth(format!("{code} {reason}"))),
         403 => Err(Error::ProxyDenied(format!(
             "403 {reason} — CONNECT на {authority} запрещён правилами прокси \
              (Squid по умолчанию разрешает CONNECT только на порт 443)"

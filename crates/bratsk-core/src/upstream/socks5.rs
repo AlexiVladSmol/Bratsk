@@ -1,5 +1,6 @@
 //! Клиентская часть SOCKS5 (RFC 1928) с аутентификацией по паролю (RFC 1929).
 
+use std::io;
 use std::net::SocketAddr;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,6 +13,7 @@ const VER: u8 = 0x05;
 const NO_AUTH: u8 = 0x00;
 const USER_PASS: u8 = 0x02;
 const NO_ACCEPTABLE: u8 = 0xFF;
+const AUTH_VER: u8 = 0x01;
 
 pub(super) async fn handshake(
     mut s: BoxStream,
@@ -22,7 +24,7 @@ pub(super) async fn handshake(
     let greeting: &[u8] = if creds.is_some() { &[VER, 2, NO_AUTH, USER_PASS] } else { &[VER, 1, NO_AUTH] };
     s.write_all(greeting).await?;
     let mut sel = [0u8; 2];
-    s.read_exact(&mut sel).await?;
+    read_exact_proto(&mut s, &mut sel, "ответа на выбор метода").await?;
     if sel[0] != VER {
         return Err(Error::Protocol(format!("сервер ответил не по SOCKS5 (версия {})", sel[0])));
     }
@@ -31,15 +33,25 @@ pub(super) async fn handshake(
         USER_PASS => {
             let (u, p) =
                 creds.ok_or_else(|| Error::ProxyAuth("SOCKS5-сервер требует логин и пароль".into()))?;
+            let ulen = u8::try_from(u.len())
+                .map_err(|_| Error::Protocol("SOCKS5: логин длиннее 255 байт".into()))?;
+            let plen = u8::try_from(p.len())
+                .map_err(|_| Error::Protocol("SOCKS5: пароль длиннее 255 байт".into()))?;
             let mut msg = Vec::with_capacity(3 + u.len() + p.len());
-            msg.push(0x01);
-            msg.push(u.len() as u8);
+            msg.push(AUTH_VER);
+            msg.push(ulen);
             msg.extend_from_slice(u.as_bytes());
-            msg.push(p.len() as u8);
+            msg.push(plen);
             msg.extend_from_slice(p.as_bytes());
             s.write_all(&msg).await?;
             let mut st = [0u8; 2];
-            s.read_exact(&mut st).await?;
+            read_exact_proto(&mut s, &mut st, "ответа на аутентификацию").await?;
+            if st[0] != AUTH_VER {
+                return Err(Error::Protocol(format!(
+                    "SOCKS5: неверная версия ответа аутентификации {:#04x}",
+                    st[0]
+                )));
+            }
             if st[1] != 0 {
                 return Err(Error::ProxyAuth("неверный логин или пароль SOCKS5".into()));
             }
@@ -59,20 +71,38 @@ pub(super) async fn handshake(
     encode_addr(&mut req, target)?;
     s.write_all(&req).await?;
 
-    let mut head = [0u8; 4];
-    s.read_exact(&mut head).await?;
-    if head[0] != VER {
+    let mut ver_rep = [0u8; 2];
+    read_exact_proto(&mut s, &mut ver_rep, "ответа на CONNECT").await?;
+    if ver_rep[0] != VER {
         return Err(Error::Protocol("SOCKS5: некорректный ответ на CONNECT".into()));
     }
-    // BND.ADDR / BND.PORT нам не нужны, но их надо дочитать.
-    skip_addr(&mut s, head[3]).await?;
-    if head[1] != 0 {
-        return Err(Error::ProxyDenied(format!("SOCKS5: {} ({target})", reply_text(head[1]))));
+    if ver_rep[1] != 0 {
+        // Код отказа важнее отсутствующего или короткого BND.ADDR/PORT.
+        return Err(Error::ProxyDenied(format!(
+            "SOCKS5: {} (код {:#04x}, {target})",
+            reply_text(ver_rep[1]),
+            ver_rep[1]
+        )));
     }
+    // В успешном ответе BND.ADDR / BND.PORT должны быть полными.
+    let mut rsv_atyp = [0u8; 2];
+    read_exact_proto(&mut s, &mut rsv_atyp, "адреса в ответе на CONNECT").await?;
+    skip_addr(&mut s, rsv_atyp[1]).await?;
     Ok(s)
 }
 
+async fn read_exact_proto(s: &mut BoxStream, buf: &mut [u8], what: &str) -> Result<()> {
+    match s.read_exact(buf).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(Error::Protocol(format!("SOCKS5: неполный {what}")))
+        }
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
 pub(crate) fn encode_addr(buf: &mut Vec<u8>, target: &TargetAddr) -> Result<()> {
+    target.validate()?;
     match target {
         TargetAddr::Ip(SocketAddr::V4(a)) => {
             buf.push(0x01);
@@ -83,11 +113,10 @@ pub(crate) fn encode_addr(buf: &mut Vec<u8>, target: &TargetAddr) -> Result<()> 
             buf.extend_from_slice(&a.ip().octets());
         }
         TargetAddr::Domain(d, _) => {
-            if d.len() > 255 {
-                return Err(Error::Protocol("доменное имя длиннее 255 байт".into()));
-            }
+            let len =
+                u8::try_from(d.len()).map_err(|_| Error::Protocol("доменное имя длиннее 255 байт".into()))?;
             buf.push(0x03);
-            buf.push(d.len() as u8);
+            buf.push(len);
             buf.extend_from_slice(d.as_bytes());
         }
     }
@@ -99,11 +128,15 @@ async fn skip_addr(s: &mut BoxStream, atyp: u8) -> Result<()> {
     let n = match atyp {
         0x01 => 4,
         0x04 => 16,
-        0x03 => s.read_u8().await? as usize,
+        0x03 => {
+            let mut len = [0u8; 1];
+            read_exact_proto(s, &mut len, "адреса в ответе на CONNECT").await?;
+            len[0] as usize
+        }
         t => return Err(Error::Protocol(format!("SOCKS5: неизвестный тип адреса {t:#04x}"))),
     };
     let mut buf = vec![0u8; n + 2];
-    s.read_exact(&mut buf).await?;
+    read_exact_proto(s, &mut buf, "адреса в ответе на CONNECT").await?;
     Ok(())
 }
 

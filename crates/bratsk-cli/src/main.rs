@@ -223,7 +223,7 @@ async fn check(
     no_protect: bool,
 ) -> anyhow::Result<()> {
     let cfg = Config::load(&path)?;
-    let target = TargetAddr::parse(&target, Some(443))?;
+    let target = TargetAddr::parse(target.trim(), Some(443))?;
     let profiles: Vec<&ProxyProfile> = match &profile {
         Some(n) => vec![cfg.profile(n)?],
         None => cfg.profiles.iter().collect(),
@@ -243,7 +243,8 @@ async fn check(
             Ok(d) => println!("OK    {label} → {target}: {} мс", d.as_millis()),
             Err(e) => {
                 failed += 1;
-                println!("ОШИБКА {label} → {target}: {e}");
+                let text = e.redact(|text| p.redact_secrets(text)).to_string();
+                println!("ОШИБКА {label} → {target}: {text}");
             }
         }
     }

@@ -37,6 +37,19 @@ pub struct ProxyProfile {
     /// Доп. корневой сертификат (PEM) для собственного УЦ организации.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_file: Option<PathBuf>,
+    /// Делить первый TLS ClientHello туннеля на две записи.
+    ///
+    /// По умолчанию включено: старые профили без этого поля сохраняют
+    /// прежнее поведение. Для защищённого upstream (`tls = true`) разделение
+    /// вложенного ClientHello пока сохраняется всегда, в том числе при явном
+    /// `false`, до отдельного решения; см. [`ProxyProfile::effective_tls_split`].
+    #[serde(default = "default_tls_split")]
+    pub tls_split: bool,
+}
+
+/// Значение `tls_split` для профилей, где поле не указано.
+fn default_tls_split() -> bool {
+    true
 }
 
 impl ProxyProfile {
@@ -45,6 +58,16 @@ impl ProxyProfile {
             (Some(u), p) if !u.is_empty() => Some((u.as_str(), p.as_deref().unwrap_or(""))),
             _ => None,
         }
+    }
+
+    /// Действует ли разделение первого TLS ClientHello для этого профиля.
+    ///
+    /// Для защищённого upstream (`tls = true`) прежнее разделение вложенного
+    /// ClientHello сохраняется при обоих значениях `tls_split`, включая явное
+    /// `false`, до отдельного архитектурного решения. В остальных режимах
+    /// используется значение `tls_split`.
+    pub fn effective_tls_split(&self) -> bool {
+        self.tls || self.tls_split
     }
 
     /// Краткое описание типа для UI и лога: «HTTP», «SOCKS5+TLS», ...
@@ -91,6 +114,37 @@ impl ProxyProfile {
             )
         })
     }
+
+    /// Скрывает логин, пароль и основанный на них заголовок авторизации в тексте.
+    pub fn redact_secrets(&self, text: &str) -> String {
+        use base64::Engine as _;
+
+        let mut secrets: Vec<String> = Vec::new();
+        let push = |value: &str, secrets: &mut Vec<String>| {
+            if !value.is_empty() {
+                secrets.push(value.to_string());
+            }
+        };
+        if let Some(user) = &self.username {
+            push(user, &mut secrets);
+        }
+        if let Some(password) = &self.password {
+            push(password, &mut secrets);
+        }
+        if let Some((user, password)) = self.credentials() {
+            let pair = format!("{user}:{password}");
+            push(&pair, &mut secrets);
+            let token = base64::engine::general_purpose::STANDARD.encode(pair.as_bytes());
+            push(&format!("Basic {token}"), &mut secrets);
+            push(&token, &mut secrets);
+        }
+        secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        let mut out = text.to_string();
+        for secret in secrets {
+            out = out.replace(&secret, "***");
+        }
+        out
+    }
 }
 
 impl fmt::Debug for ProxyProfile {
@@ -105,6 +159,7 @@ impl fmt::Debug for ProxyProfile {
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("tls_server_name", &self.tls_server_name)
             .field("tls_ca_file", &self.tls_ca_file)
+            .field("tls_split", &self.tls_split)
             .finish()
     }
 }
@@ -122,11 +177,13 @@ pub struct ListenConfig {
     pub bypass: String,
 }
 
-fn default_listen() -> SocketAddr {
+/// Адрес локального прокси по умолчанию (HTTP и SOCKS5 на одном порту).
+pub fn default_listen() -> SocketAddr {
     "127.0.0.1:18080".parse().unwrap()
 }
 
-fn default_bypass() -> String {
+/// Исключения системного прокси по умолчанию для текущей ОС.
+pub fn default_bypass() -> String {
     if cfg!(target_os = "linux") {
         "localhost;127.0.0.0/8;::1".into()
     } else {
@@ -141,9 +198,55 @@ pub struct Config {
     pub profiles: Vec<ProxyProfile>,
 }
 
+/// Текст ошибки TOML без строки исходника: в конфигурации есть пароль.
+fn toml_error(source: &str, err: &toml::de::Error) -> String {
+    let message = mask_quoted(err.message());
+    let Some(span) = err.span() else {
+        return format!("TOML: {message}");
+    };
+    let mut offset = span.start.min(source.len());
+    while offset > 0 && !source.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let prefix = &source[..offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let column = source[line_start..offset].chars().count() + 1;
+    format!("TOML: {message} (строка {line}, столбец {column})")
+}
+
+/// Скрывает значения в кавычках из сообщения TOML-парсера.
+fn mask_quoted(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in message.chars() {
+        match quote {
+            Some('"') if escaped => {
+                escaped = false;
+            }
+            Some('"') if ch == '\\' => {
+                escaped = true;
+            }
+            Some(q) if ch == q => {
+                quote = None;
+                out.push(ch);
+            }
+            Some(_) => {}
+            None if matches!(ch, '`' | '\'' | '"') => {
+                quote = Some(ch);
+                out.push(ch);
+                out.push_str("***");
+            }
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
 impl Config {
     pub fn from_toml(s: &str) -> Result<Self> {
-        let cfg: Config = toml::from_str(s).map_err(|e| Error::Config(e.to_string()))?;
+        let cfg: Config = toml::from_str(s).map_err(|e| Error::Config(toml_error(s, &e)))?;
         cfg.validate()?;
         Ok(cfg)
     }
