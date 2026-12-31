@@ -251,6 +251,25 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShutdownWriter<'_, W> {
 }
 
 /// Двунаправленная пересылка с немедленным учётом успешных записей.
+/// Возвращает доставленные байты по направлениям даже при ошибке и отдельно
+/// результат передачи, чтобы вызывающий мог точно учесть и залогировать
+/// частично переданные данные.
+pub(crate) async fn relay_with_stats_detailed<A, B>(
+    client: &mut A,
+    server: &mut B,
+    stats: &Stats,
+) -> (u64, u64, io::Result<()>)
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let mut client = CountedStream::new(client, stats, Direction::Down);
+    let mut server = CountedStream::new(server, stats, Direction::Up);
+    let result = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    (server.written, client.written, result.map(|_| ()))
+}
+
+/// Двунаправленная пересылка с немедленным учётом успешных записей.
 /// Возвращает (клиент→сервер, сервер→клиент) байт при успешном завершении;
 /// при обрыве уже записанные байты остаются в `stats`, а ошибка возвращается.
 pub(crate) async fn relay_with_stats<A, B>(
@@ -262,20 +281,21 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let mut client = CountedStream::new(client, stats, Direction::Down);
-    let mut server = CountedStream::new(server, stats, Direction::Up);
-    tokio::io::copy_bidirectional(&mut client, &mut server).await
+    let (up, down, result) = relay_with_stats_detailed(client, server, stats).await;
+    result.map(|()| (up, down))
 }
 
 /// Записать данные в сторону сервера (клиент→сервер), учитывая каждую
-/// успешную запись ровно один раз.
-pub(crate) async fn write_all_up<W>(writer: &mut W, data: &[u8], stats: &Stats) -> io::Result<()>
+/// успешную запись ровно один раз. Возвращает фактически записанные байты и
+/// результат, чтобы при ошибке сохранить точный учёт уже доставленного.
+pub(crate) async fn write_all_up<W>(writer: &mut W, data: &[u8], stats: &Stats) -> (u64, io::Result<()>)
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
     use tokio::io::AsyncWriteExt;
     let mut counted = CountedStream::new(writer, stats, Direction::Up);
-    counted.write_all(data).await
+    let result = counted.write_all(data).await;
+    (counted.written, result)
 }
 
 /// Tunnel relay with first-ClientHello record splitting. Count application bytes,

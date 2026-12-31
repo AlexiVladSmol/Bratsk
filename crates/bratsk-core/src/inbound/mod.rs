@@ -8,7 +8,7 @@ mod http;
 mod socks;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +24,14 @@ use crate::upstream::Upstream;
 
 /// Сколько ждём от локального клиента запрос (CONNECT / SOCKS5-рукопожатие).
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Предельное время штатного завершения активных соединений при остановке.
+///
+/// После отмены `shutdown` слушатель закрывается сразу и новые подключения
+/// не принимаются. Уже обслуживаемые сессии продолжают работу до этого срока;
+/// по его истечении оставшиеся соединения принудительно прерываются (сессии
+/// не считаются сбойными, уже переданные байты сохраняются в статистике).
+pub const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Максимум одновременно обслуживаемых подключений на один экземпляр прокси.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
@@ -86,8 +94,10 @@ impl LocalProxy {
         self.stats.clone()
     }
 
-    /// Принимает соединения, пока не отменён `shutdown`. При отмене
-    /// закрывает и все активные соединения («Стоп» в GUI).
+    /// Принимает соединения, пока не отменён `shutdown`. При отмене сразу
+    /// закрывает слушатель, даёт активным соединениям ограниченное время
+    /// ([`GRACEFUL_DRAIN_TIMEOUT`]) завершиться штатно и затем принудительно
+    /// прерывает оставшиеся.
     pub async fn serve(&self, listener: TcpListener, shutdown: CancellationToken) -> Result<()> {
         let local = listener.local_addr()?;
         info!(
@@ -103,8 +113,10 @@ impl LocalProxy {
 
         let limit = Arc::new(Semaphore::new(self.max_connections));
         let tracker = TaskTracker::new();
+        let forced = Arc::new(AtomicUsize::new(0));
         loop {
             let (sock, peer) = tokio::select! {
+                biased;
                 _ = shutdown.cancelled() => break,
                 r = listener.accept() => match r {
                     Ok(v) => v,
@@ -129,24 +141,53 @@ impl LocalProxy {
             let up = self.upstream.clone();
             let stats = self.stats.clone();
             let token = shutdown.clone();
+            let forced = forced.clone();
             tracker.spawn(async move {
                 let _permit = permit;
                 stats.active.fetch_add(1, Ordering::Relaxed);
                 let _active = ActiveGuard(&stats);
                 stats.total.fetch_add(1, Ordering::Relaxed);
-                tokio::select! {
-                    _ = token.cancelled() => {}
-                    r = handle(sock, peer, &up, &stats) => if let Err(e) = r {
-                        stats.failed.fetch_add(1, Ordering::Relaxed);
-                        warn!("{peer}: {e}");
-                    }
+                if token.is_cancelled() {
+                    return;
+                }
+                let mut session = std::pin::pin!(handle(sock, peer, &up, &stats));
+                let done = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => None,
+                    r = session.as_mut() => Some(r),
+                };
+                let result = match done {
+                    Some(result) => result,
+                    None => match tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, session.as_mut()).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            forced.fetch_add(1, Ordering::Relaxed);
+                            debug!(
+                                "{peer}: штатное завершение при остановке не уложилось \
+                                     в {GRACEFUL_DRAIN_TIMEOUT:?}, соединение прервано принудительно"
+                            );
+                            Ok(())
+                        }
+                    },
+                };
+                if let Err(e) = result {
+                    stats.failed.fetch_add(1, Ordering::Relaxed);
+                    warn!("{peer}: {e}");
                 }
             });
         }
         drop(listener);
         tracker.close();
         tracker.wait().await;
-        info!("локальный прокси остановлен");
+        let forced = forced.load(Ordering::Relaxed);
+        if forced == 0 {
+            info!("локальный прокси остановлен");
+        } else {
+            info!(
+                "локальный прокси остановлен: соединений, не завершившихся за \
+                 {GRACEFUL_DRAIN_TIMEOUT:?}, принудительно прервано: {forced}"
+            );
+        }
         Ok(())
     }
 }
