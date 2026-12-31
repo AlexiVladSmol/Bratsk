@@ -1,7 +1,9 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -26,7 +28,102 @@ where
     }
 }
 
-/// Счётчики для строки состояния в GUI.
+/// Скорость передачи по последнему измеренному интервалу, байт/с.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransferRate {
+    pub up: u64,
+    pub down: u64,
+}
+
+/// Минимальное окно усреднения скорости.
+///
+/// GUI перерисовывается на каждом кадре (в том числе при движении мыши и
+/// анимациях), поэтому более частые обращения к [`SpeedMeter::sample`] не
+/// должны дробить интервал и давать пики на отдельных кадрах.
+pub const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy)]
+struct SpeedSample {
+    at: Instant,
+    up: u64,
+    down: u64,
+}
+
+/// Расчёт скорости передачи по изменениям счётчиков за окно измерения.
+///
+/// Состояние принадлежит одному потребителю: для нескольких независимых
+/// потребителей (например, GUI и CLI) создайте отдельный `SpeedMeter` на
+/// каждого и передавайте снимки счётчиков.
+#[derive(Debug, Default)]
+pub struct SpeedMeter {
+    last: Option<SpeedSample>,
+    rate: TransferRate,
+}
+
+impl SpeedMeter {
+    /// Обновляет скорость по текущим значениям счётчиков и времени `now`.
+    ///
+    /// Пока с последнего принятого замера прошло меньше
+    /// [`MIN_SAMPLE_INTERVAL`], возвращается прежняя скорость без сдвига
+    /// опорной точки: накопленные байты учтёт следующий полный интервал.
+    pub fn sample(&mut self, now: Instant, up: u64, down: u64) -> TransferRate {
+        let Some(last) = self.last else {
+            self.last = Some(SpeedSample { at: now, up, down });
+            self.rate = TransferRate::default();
+            return self.rate;
+        };
+        let elapsed = now.saturating_duration_since(last.at);
+        if elapsed < MIN_SAMPLE_INTERVAL {
+            return self.rate;
+        }
+        let delta_up = counter_delta(last.up, up);
+        let delta_down = counter_delta(last.down, down);
+        self.rate = TransferRate {
+            up: rate_per_second(delta_up, elapsed),
+            down: rate_per_second(delta_down, elapsed),
+        };
+        self.last = Some(SpeedSample { at: now, up, down });
+        self.rate
+    }
+}
+
+/// Разница монотонного счётчика с учётом переполнения `u64`.
+///
+/// Скачок вниз меньше половины диапазона считается переносом через границу
+/// `u64::MAX`; больший скачок — сбросом счётчика (например, новым сеансом),
+/// который не должен давать фиктивную огромную скорость.
+fn counter_delta(previous: u64, current: u64) -> u64 {
+    if current >= previous {
+        current - previous
+    } else {
+        let wrapped = current.wrapping_sub(previous);
+        if wrapped < (1u64 << 63) {
+            wrapped
+        } else {
+            0
+        }
+    }
+}
+
+fn rate_per_second(bytes: u64, elapsed: Duration) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    let nanos = elapsed.as_nanos();
+    if nanos == 0 {
+        return 0;
+    }
+    let per_second = u128::from(bytes).saturating_mul(1_000_000_000) / nanos;
+    per_second.min(u128::from(u64::MAX)) as u64
+}
+
+/// Счётчики трафика и встроенный расчёт скорости для одного потребителя.
+///
+/// `Stats` разделяется сетевыми задачами, но методы [`Stats::speed`] и
+/// [`Stats::speed_at`] используют общее изменяемое состояние замера. Это
+/// удобно для одиночного потребителя (например, строки состояния GUI);
+/// нескольким независимым потребителям следует брать [`Stats::snapshot`] и
+/// вести собственный [`SpeedMeter`].
 #[derive(Debug, Default)]
 pub struct Stats {
     pub active: AtomicUsize,
@@ -34,6 +131,7 @@ pub struct Stats {
     pub failed: AtomicU64,
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
+    speed: Mutex<SpeedMeter>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -54,6 +152,26 @@ impl Stats {
             bytes_up: self.bytes_up.load(Ordering::Relaxed),
             bytes_down: self.bytes_down.load(Ordering::Relaxed),
         }
+    }
+
+    /// Скорость по интервалу между текущим и предыдущим обращением.
+    ///
+    /// Состояние замера одно на все вызовы: рассчитано на одного
+    /// потребителя. Для нескольких потребителей используйте
+    /// [`Stats::snapshot`] и собственный [`SpeedMeter`].
+    pub fn speed(&self) -> TransferRate {
+        self.speed_at(Instant::now())
+    }
+
+    /// То же, но с явным временем измерения (для детерминированных проверок).
+    ///
+    /// Как и [`Stats::speed`], делит состояние замера между всеми
+    /// вызывающими.
+    pub fn speed_at(&self, now: Instant) -> TransferRate {
+        let up = self.bytes_up.load(Ordering::Relaxed);
+        let down = self.bytes_down.load(Ordering::Relaxed);
+        let mut meter = self.speed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        meter.sample(now, up, down)
     }
 
     #[allow(dead_code)]
@@ -734,5 +852,139 @@ mod tests {
                 "client_shutdown_error={client_shutdown_error}, server_shutdown_error={server_shutdown_error}"
             );
         }
+    }
+
+    #[test]
+    fn speed_is_zero_until_an_interval_with_traffic_is_measured() {
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        // Первое обращение задаёт опорную точку и не считает накопленные ранее байты.
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+
+        stats.add_bytes(1500, 600);
+        let window = MIN_SAMPLE_INTERVAL;
+        let expected = |bytes: u64| -> u64 {
+            (u128::from(bytes) * 1_000_000_000 / window.as_nanos()).min(u128::from(u64::MAX)) as u64
+        };
+        assert_eq!(stats.speed_at(t0 + window), TransferRate { up: expected(1500), down: expected(600) });
+
+        // Следующий интервал считается только по новым байтам, а не по сумме.
+        let t1 = t0 + window;
+        let interval = Duration::from_secs(1);
+        stats.add_bytes(500, 0);
+        assert_eq!(stats.speed_at(t1 + interval), TransferRate { up: 500, down: 0 });
+
+        // Без нового трафика скорость падает до нуля, суммарные счётчики сохраняются.
+        assert_eq!(stats.speed_at(t1 + interval * 2), TransferRate::default());
+        assert_eq!(stats.snapshot().bytes_up, 2000);
+        assert_eq!(stats.snapshot().bytes_down, 600);
+    }
+
+    #[test]
+    fn speed_zero_elapsed_keeps_previous_rate_and_accumulates_bytes() {
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+
+        stats.add_bytes(1000, 0);
+        let first = stats.speed_at(t0 + Duration::from_secs(1));
+        assert_eq!(first, TransferRate { up: 1000, down: 0 });
+
+        // Повтор в ту же отметку не делит на ноль и сохраняет последнюю скорость.
+        stats.add_bytes(250, 500);
+        assert_eq!(stats.speed_at(t0 + Duration::from_secs(1)), first);
+
+        // Накопленные за нулевой интервал байты попадают в следующий интервал.
+        assert_eq!(stats.speed_at(t0 + Duration::from_secs(2)), TransferRate { up: 250, down: 500 });
+    }
+
+    #[test]
+    fn speed_minimum_window_suppresses_per_frame_spikes_and_keeps_baseline() {
+        let mut meter = SpeedMeter::default();
+        let t0 = Instant::now();
+        assert_eq!(meter.sample(t0, 0, 0), TransferRate::default());
+
+        // Кадр через 2 мс после трафика: без минимального окна получилось бы
+        // 1500 Б / 2 мс = 750 000 Б/с. Опорная точка не должна сдвигаться.
+        assert_eq!(meter.sample(t0 + Duration::from_millis(2), 1500, 750), TransferRate::default());
+        assert_eq!(meter.sample(t0 + Duration::from_millis(250), 1500, 750), TransferRate::default());
+
+        // Ровно полное окно принимается и учитывает все накопленные байты.
+        let t1 = t0 + MIN_SAMPLE_INTERVAL;
+        let full = TransferRate { up: 3000, down: 1500 };
+        assert_eq!(meter.sample(t1, 1500, 750), full);
+
+        // Быстрые кадры после принятого замера возвращают прежнюю скорость,
+        // не обнуляют её и не дробят следующий интервал.
+        assert_eq!(meter.sample(t1 + Duration::from_millis(2), 3000, 1500), full);
+        assert_eq!(meter.sample(t1 + MIN_SAMPLE_INTERVAL - Duration::from_millis(1), 3000, 1500), full);
+
+        // На следующем полном окне новые байты усредняются за всё окно.
+        let t2 = t1 + MIN_SAMPLE_INTERVAL;
+        assert_eq!(meter.sample(t2, 3000, 1500), TransferRate { up: 3000, down: 1500 });
+
+        // Обратный ход времени не сдвигает опорную точку и не делит на ноль.
+        assert_eq!(meter.sample(t2, 4500, 3000), TransferRate { up: 3000, down: 1500 });
+        assert_eq!(meter.sample(t2 + MIN_SAMPLE_INTERVAL, 4500, 3000), TransferRate { up: 3000, down: 3000 });
+    }
+
+    #[test]
+    fn speed_stats_rapid_frames_do_not_spike_or_shift_window() {
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+
+        stats.add_bytes(1536, 1024);
+        assert_eq!(stats.speed_at(t0 + Duration::from_millis(2)), TransferRate::default());
+        assert_eq!(stats.speed_at(t0 + Duration::from_millis(250)), TransferRate::default());
+
+        let full = TransferRate { up: 3072, down: 2048 };
+        assert_eq!(stats.speed_at(t0 + MIN_SAMPLE_INTERVAL), full);
+
+        // Новый трафик в быстром кадре не даёт пика и не обнуляет скорость.
+        stats.add_bytes(1536, 1024);
+        assert_eq!(stats.speed_at(t0 + MIN_SAMPLE_INTERVAL + Duration::from_millis(10)), full);
+        assert_eq!(stats.speed_at(t0 + MIN_SAMPLE_INTERVAL * 2), full);
+    }
+
+    #[test]
+    fn speed_handles_counter_overflow_and_reset() {
+        assert_eq!(counter_delta(10, 25), 15);
+        assert_eq!(counter_delta(25, 25), 0);
+        assert_eq!(counter_delta(1_000_000, 1_000), 0, "сброс не должен давать огромную дельту");
+        assert_eq!(counter_delta(u64::MAX - 9, 5), 15, "перенос через границу u64");
+        assert_eq!(counter_delta(1u64 << 63, 0), 0, "ровно половина диапазона считается сбросом");
+
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        stats.bytes_up.store(u64::MAX - 999, Ordering::Relaxed);
+        stats.bytes_down.store(1_000_000, Ordering::Relaxed);
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+
+        // up: (MAX-999) + 1000 = 0 (перенос) → дельта 1000.
+        // down: сброс 1_000_000 → 1000 → дельта 0, без фиктивного всплеска.
+        stats.bytes_up.fetch_add(1000, Ordering::Relaxed);
+        stats.bytes_down.store(1000, Ordering::Relaxed);
+        assert_eq!(stats.speed_at(t0 + Duration::from_secs(1)), TransferRate { up: 1000, down: 0 });
+
+        // После сброса и переноса опорная точка обновлена: новые байты снова считаются.
+        stats.bytes_up.fetch_add(250, Ordering::Relaxed);
+        stats.bytes_down.fetch_add(500, Ordering::Relaxed);
+        assert_eq!(stats.speed_at(t0 + Duration::from_secs(2)), TransferRate { up: 250, down: 500 });
+    }
+
+    #[test]
+    fn rate_calculation_saturates_and_handles_zero_inputs() {
+        assert_eq!(rate_per_second(0, Duration::from_secs(1)), 0);
+        assert_eq!(rate_per_second(1000, Duration::ZERO), 0);
+        assert_eq!(rate_per_second(1500, Duration::from_millis(500)), 3000);
+        assert_eq!(rate_per_second(u64::MAX, Duration::from_nanos(1)), u64::MAX);
+
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+        stats.bytes_up.store(u64::MAX, Ordering::Relaxed);
+        stats.bytes_down.store(0, Ordering::Relaxed);
+        assert_eq!(stats.speed_at(t0 + MIN_SAMPLE_INTERVAL), TransferRate { up: u64::MAX, down: 0 });
     }
 }

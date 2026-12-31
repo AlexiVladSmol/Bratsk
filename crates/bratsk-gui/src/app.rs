@@ -783,15 +783,19 @@ impl BratskApp {
             .response
             .on_disabled_hover_text("Остановите, чтобы сменить профиль или режим");
 
-            if let (Some(s), Status::Running { since, .. }) = (self.engine.stats(), &status) {
+            if let (Some(s), Some(rate), Status::Running { since, .. }) =
+                (self.engine.stats(), self.engine.speed(), &status)
+            {
                 ui.separator();
                 ui.label(format!(
-                    "соединений: {} (всего {}, ошибок {}) · отправлено {} · получено {} · {}",
+                    "соединений: {} (всего {}, ошибок {}) · отправлено {} (↑ {}) · получено {} (↓ {}) · {}",
                     s.active,
                     s.total,
                     s.failed,
                     util::bytes(s.bytes_up),
+                    util::rate(rate.up),
                     util::bytes(s.bytes_down),
+                    util::rate(rate.down),
                     util::uptime(since.elapsed())
                 ));
             }
@@ -7127,6 +7131,253 @@ mod profile_transfer_tests {
         assert!(!message.contains(EXISTING_SECRET), "уведомление раскрыло секрет: {message}");
         assert!(!settings_path.exists(), "ошибочное сохранение не должно создавать settings.toml");
         assert_eq!(app.settings.profiles[1].name, "home", "профиль остаётся только в памяти");
+    }
+}
+
+#[cfg(test)]
+mod speed_status_ui_tests {
+    //! #80: скорость передачи в строке состояния рядом с суммарными счётчиками.
+    //! Проверяются расчёт по интервалу, нулевой трафик, остановка и смена
+    //! профиля. Трафик идёт только по loopback через подменный HTTP-прокси.
+
+    use super::test_support::{make_engine, runtime, wait_for, FakeOps, TempDir};
+    use super::*;
+    use bratsk_core::relay::MIN_SAMPLE_INTERVAL;
+    use bratsk_core::ProxyProfile;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn wait_speed_window() {
+        std::thread::sleep(MIN_SAMPLE_INTERVAL + Duration::from_millis(150));
+    }
+
+    fn settings_with_proxy(upstream: std::net::SocketAddr) -> Settings {
+        let profile = |name: &str| ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Http,
+            host: upstream.ip().to_string(),
+            port: upstream.port(),
+            username: None,
+            password: None,
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        };
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::LocalOnly,
+            active_profile: Some("первый".into()),
+            profiles: vec![profile("первый"), profile("второй")],
+            ..Settings::default()
+        }
+    }
+
+    fn build_app(rt: &tokio::runtime::Runtime, dir: &TempDir, settings: Settings) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(bratsk_platform::SystemProxyState::default()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n));
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(bratsk_app::secrets::MemoryStore::default()),
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_top_bar(app: &mut BratskApp) -> String {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.top_bar(ui));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        texts.join("\n")
+    }
+
+    fn rate_segment<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+        let start = text.find(prefix)? + prefix.len();
+        let rest = &text[start..];
+        let end = rest.find(')')?;
+        Some(&rest[..end])
+    }
+
+    async fn http_echo_proxy() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    loop {
+                        if s.read_exact(&mut b).await.is_err() {
+                            return;
+                        }
+                        head.push(b[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    if !head.starts_with(b"CONNECT ") {
+                        return;
+                    }
+                    if s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.is_err() {
+                        return;
+                    }
+                    let (mut r, mut w) = tokio::io::split(s);
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn echo_through_proxy(local: std::net::SocketAddr, payload: &[u8]) {
+        let mut c = TcpStream::connect(local).await.unwrap();
+        c.write_all(b"CONNECT echo.test:443 HTTP/1.1\r\nHost: echo.test:443\r\n\r\n").await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            c.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&head));
+        c.write_all(payload).await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        c.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        c.shutdown().await.unwrap();
+        let mut eof = Vec::new();
+        let _ = c.read_to_end(&mut eof).await;
+    }
+
+    #[test]
+    fn top_bar_shows_speed_next_to_totals_zero_and_resets_on_profile_change() {
+        let rt = runtime();
+        let upstream = rt.block_on(http_echo_proxy());
+        let dir = TempDir::new("speed-status");
+        let settings = settings_with_proxy(upstream);
+        let mut app = build_app(&rt, &dir, settings);
+
+        let stopped = render_top_bar(&mut app);
+        assert!(!stopped.contains("отправлено"), "вне Running счётчики не показываются: {stopped}");
+
+        app.request_start();
+        wait_for(&app.engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let listen = match app.engine.status() {
+            Status::Running { listen, .. } => listen,
+            other => panic!("ожидали Running, получили {other:?}"),
+        };
+
+        let idle = render_top_bar(&mut app);
+        assert!(idle.contains("Работает · «первый»"), "нет активного профиля: {idle}");
+        assert!(idle.contains("отправлено 0 Б (↑ 0 Б/с)"), "нулевая скорость отправки: {idle}");
+        assert!(idle.contains("получено 0 Б (↓ 0 Б/с)"), "нулевая скорость приёма: {idle}");
+
+        const PAYLOAD: usize = 64 * 1024;
+        rt.block_on(echo_through_proxy(listen, &vec![b'z'; PAYLOAD]));
+        wait_speed_window();
+        let busy = render_top_bar(&mut app);
+        assert!(busy.contains("отправлено 64,0 КБ (↑ "), "итог и скорость отправки рядом: {busy}");
+        assert!(busy.contains("получено 64,0 КБ (↓ "), "итог и скорость приёма рядом: {busy}");
+        let up_rate = rate_segment(&busy, "отправлено 64,0 КБ (↑ ")
+            .unwrap_or_else(|| panic!("нет скорости отправки: {busy}"));
+        let down_rate = rate_segment(&busy, "получено 64,0 КБ (↓ ")
+            .unwrap_or_else(|| panic!("нет скорости приёма: {busy}"));
+        assert_ne!(up_rate, "0 Б/с", "скорость отправки должна быть ненулевой: {busy}");
+        assert_ne!(down_rate, "0 Б/с", "скорость приёма должна быть ненулевой: {busy}");
+        assert!(up_rate.ends_with("/с"), "нет единиц скорости отправки: {busy}");
+        assert!(down_rate.ends_with("/с"), "нет единиц скорости приёма: {busy}");
+
+        // Следующий кадр UI приходит почти сразу (как при движении мыши):
+        // внутри минимального окна показывается прежняя скорость, а не 0 Б/с.
+        let rapid = render_top_bar(&mut app);
+        assert_eq!(
+            rate_segment(&rapid, "отправлено 64,0 КБ (↑ "),
+            Some(up_rate),
+            "частый кадр не должен обнулять скорость отправки: {rapid}"
+        );
+        assert_eq!(
+            rate_segment(&rapid, "получено 64,0 КБ (↓ "),
+            Some(down_rate),
+            "частый кадр не должен обнулять скорость приёма: {rapid}"
+        );
+
+        wait_speed_window();
+        let idle_after = render_top_bar(&mut app);
+        assert!(
+            idle_after.contains("отправлено 64,0 КБ (↑ 0 Б/с)"),
+            "при паузе скорость отправки должна обнулиться: {idle_after}"
+        );
+        assert!(
+            idle_after.contains("получено 64,0 КБ (↓ 0 Б/с)"),
+            "при паузе скорость приёма должна обнулиться: {idle_after}"
+        );
+
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(app.engine.status(), Status::Stopped);
+        let stopped_after = render_top_bar(&mut app);
+        assert!(
+            !stopped_after.contains("64,0 КБ"),
+            "после остановки старые счётчики не показываются: {stopped_after}"
+        );
+
+        app.settings.active_profile = Some("второй".into());
+        app.selected = Some(1);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[1]));
+        app.request_start();
+        wait_for(&app.engine, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let second = render_top_bar(&mut app);
+        assert!(second.contains("Работает · «второй»"), "новый профиль не показан: {second}");
+        assert!(
+            second.contains("отправлено 0 Б (↑ 0 Б/с)"),
+            "новый профиль начинает с нулевого счётчика и скорости: {second}"
+        );
+        assert!(
+            second.contains("получено 0 Б (↓ 0 Б/с)"),
+            "новый профиль начинает с нулевого счётчика и скорости: {second}"
+        );
+        assert!(!second.contains("64,0 КБ"), "данные прошлого профиля не должны переноситься: {second}");
+
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(app.engine.status(), Status::Stopped);
     }
 }
 
