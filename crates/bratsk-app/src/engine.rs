@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use bratsk_core::dialer::{Dialer, DirectDialer};
 use bratsk_core::inbound::{check_listen_policy, system_proxy_addr, LocalProxy};
-use bratsk_core::relay::{Stats, StatsSnapshot};
+use bratsk_core::relay::{SpeedMeter, Stats, StatsSnapshot, TransferRate};
 use bratsk_core::{ProxyProfile, TargetAddr, Upstream};
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemChanges, SystemOps, SystemProxyState};
@@ -76,6 +76,9 @@ struct ActiveRun {
 struct State {
     status: Status,
     stats: Option<Arc<Stats>>,
+    /// Замер скорости для строки состояния; отдельно от счётчиков `Stats`,
+    /// чтобы посторонние вызовы `Stats::speed()` его не сбивали.
+    speed: SpeedMeter,
     next_id: u64,
     active: Option<ActiveRun>,
 }
@@ -98,7 +101,13 @@ impl Engine {
         Self {
             rt,
             shared: Arc::new(Shared {
-                state: Mutex::new(State { status: Status::Stopped, stats: None, next_id: 0, active: None }),
+                state: Mutex::new(State {
+                    status: Status::Stopped,
+                    stats: None,
+                    speed: SpeedMeter::default(),
+                    next_id: 0,
+                    active: None,
+                }),
             }),
             state_dir,
             ops,
@@ -119,6 +128,22 @@ impl Engine {
 
     pub fn stats(&self) -> Option<StatsSnapshot> {
         self.shared.state.lock().unwrap().stats.as_ref().map(|s| s.snapshot())
+    }
+
+    /// Текущая скорость передачи для строки состояния GUI.
+    ///
+    /// Возвращает `None` вне состояния `Running`. Окно измерения хранится в
+    /// движке отдельно от счётчиков [`Stats`], поэтому сторонние вызовы
+    /// `Stats::speed()` его не сбрасывают. Предполагается один потребитель
+    /// (строка состояния); второму независимому потребителю следует взять
+    /// [`Engine::stats`] и вести собственный [`SpeedMeter`].
+    pub fn speed(&self) -> Option<TransferRate> {
+        let mut st = self.shared.state.lock().unwrap();
+        if !matches!(st.status, Status::Running { .. }) {
+            return None;
+        }
+        let snapshot = st.stats.as_ref()?.snapshot();
+        Some(st.speed.sample(Instant::now(), snapshot.bytes_up, snapshot.bytes_down))
     }
 
     /// Откат изменений, оставшихся после аварийного завершения (вызывать при старте приложения).
@@ -164,6 +189,7 @@ impl Engine {
         st.next_id = st.next_id.wrapping_add(1);
         st.status = Status::Starting;
         st.stats = None;
+        st.speed = SpeedMeter::default();
         st.active = Some(ActiveRun { id, cancel: token.clone(), done: done_tx.clone() });
         let job = Job {
             shared: self.shared.clone(),
@@ -518,9 +544,11 @@ fn rollback_warning(report: &RecoveryReport) -> Option<String> {
 mod tests {
     use super::*;
     use std::io;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::time::Duration;
 
+    use bratsk_core::relay::MIN_SAMPLE_INTERVAL;
     use bratsk_core::ProxyKind;
     use bratsk_platform::{RouteSpec, SystemProxyState};
 
@@ -860,5 +888,36 @@ mod tests {
         assert!(e.recover().unwrap().is_none());
         assert_eq!(ops.current(), prior);
         assert_eq!(ops.writes(), after_recover);
+    }
+
+    /// Окно замера скорости движка принадлежит ему самому: посторонний вызов
+    /// `Stats::speed()` не сдвигает опорную точку и не скрывает новый трафик.
+    #[test]
+    fn engine_speed_window_is_independent_from_stats_speed_calls() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ops = RecordingOps::new(SystemProxyState::default());
+        let mut e = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops);
+        e.protect = false;
+        e.start(&test_settings()).unwrap();
+        wait_status(&e, |s| matches!(s, Status::Running { .. }), Duration::from_secs(5));
+        let stats = { e.shared.state.lock().unwrap().stats.clone().expect("статистика Running") };
+
+        assert_eq!(e.speed(), Some(TransferRate::default()), "первый замер задаёт опорную точку");
+        std::thread::sleep(MIN_SAMPLE_INTERVAL + Duration::from_millis(150));
+
+        // Посторонний вызов Stats::speed() задаёт собственную опорную точку
+        // встроенного замера Stats; окно движка от этого не зависит.
+        assert_eq!(stats.speed(), TransferRate::default());
+        stats.bytes_up.fetch_add(1000, Ordering::Relaxed);
+        stats.bytes_down.fetch_add(500, Ordering::Relaxed);
+
+        let rate = e.speed().expect("в состоянии Running скорость доступна");
+        assert!(rate.up > 0, "окно движка сброшено вызовом Stats::speed(): {rate:?}");
+        assert!(rate.down > 0, "окно движка сброшено вызовом Stats::speed(): {rate:?}");
+
+        assert_eq!(e.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        assert_eq!(e.status(), Status::Stopped);
+        assert_eq!(e.speed(), None);
     }
 }

@@ -22,6 +22,11 @@ pub fn uptime(d: Duration) -> String {
     format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
+/// 1536 байт/с → «1,5 КБ/с».
+pub fn rate(bytes_per_second: u64) -> String {
+    format!("{}/с", bytes(bytes_per_second))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -32,5 +37,15 @@ mod tests {
         assert_eq!(bytes(1536), "1,5 КБ");
         assert_eq!(bytes(5 * 1024 * 1024), "5,0 МБ");
         assert_eq!(uptime(Duration::from_secs(3725)), "1:02:05");
+    }
+
+    #[test]
+    fn formats_rates_with_per_second_suffix() {
+        assert_eq!(rate(0), "0 Б/с");
+        assert_eq!(rate(1023), "1023 Б/с");
+        assert_eq!(rate(1024), "1,0 КБ/с");
+        assert_eq!(rate(1536), "1,5 КБ/с");
+        assert_eq!(rate(5 * 1024 * 1024), "5,0 МБ/с");
+        assert_eq!(rate(1024 * 1024 * 1024), "1,0 ГБ/с");
     }
 }

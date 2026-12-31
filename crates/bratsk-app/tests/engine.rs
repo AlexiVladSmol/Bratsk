@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bratsk_app::{Engine, Mode, Settings, Status};
+use bratsk_core::relay::{TransferRate, MIN_SAMPLE_INTERVAL};
 use bratsk_core::{ProxyKind, ProxyProfile};
 use bratsk_platform::{RouteSpec, SystemOps, SystemProxyState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -285,4 +286,73 @@ fn check_reports_wrong_password() {
     let rx = e.check(p, "127.0.0.1:9".into());
     let r = rt.block_on(rx).unwrap();
     assert!(r.unwrap_err().contains("неверный логин или пароль"));
+}
+
+#[test]
+fn speed_tracks_intervals_is_hidden_outside_running_and_resets_on_profile_change() {
+    let rt = Runtime::new().unwrap();
+    let (proxy, echo) = rt.block_on(socks_and_echo());
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(&rt, dir.path(), Arc::new(FakeOps::default()));
+    let first = settings(proxy, Mode::LocalOnly);
+
+    assert_eq!(e.speed(), None, "до запуска скорость не показывается");
+    e.start(&first).unwrap();
+    let listen = running_listen(&wait_for(&e, |s| matches!(s, Status::Running { .. })));
+    assert_eq!(e.speed(), Some(TransferRate::default()), "первый замер задаёт опорную точку");
+
+    const PAYLOAD: usize = 64 * 1024;
+    rt.block_on(async {
+        let mut c = TcpStream::connect(listen).await.unwrap();
+        c.write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut b = [0u8; 1];
+            c.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 200"));
+        let payload = vec![b'x'; PAYLOAD];
+        c.write_all(&payload).await.unwrap();
+        let mut got = vec![0u8; PAYLOAD];
+        c.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+    });
+    std::thread::sleep(MIN_SAMPLE_INTERVAL + Duration::from_millis(150));
+    let busy = e.speed().expect("в состоянии Running скорость доступна");
+    assert!(busy.up > 0, "скорость отправки должна быть ненулевой: {busy:?}");
+    assert!(busy.down > 0, "скорость приёма должна быть ненулевой: {busy:?}");
+
+    // Частый кадр UI внутри минимального окна не должен обнулять скорость
+    // или давать новый пик: возвращается последний принятый замер.
+    assert_eq!(e.speed(), Some(busy), "частый замер сохраняет предыдущую скорость");
+
+    std::thread::sleep(MIN_SAMPLE_INTERVAL + Duration::from_millis(150));
+    assert_eq!(e.speed(), Some(TransferRate::default()), "без нового трафика скорость обнуляется");
+    let snap = e.stats().unwrap();
+    assert!(snap.bytes_up >= PAYLOAD as u64, "суммарные отправленные байты: {snap:?}");
+    assert!(snap.bytes_down >= PAYLOAD as u64, "суммарные полученные байты: {snap:?}");
+
+    e.stop();
+    assert_eq!(e.speed(), None, "вне Running скорость не возвращается");
+    wait_for(&e, |s| *s == Status::Stopped);
+
+    let mut second = first.clone();
+    second.profiles.push(ProxyProfile { name: "второй".into(), ..first.profiles[0].clone() });
+    second.active_profile = Some("второй".into());
+    e.start(&second).unwrap();
+    let running = wait_for(&e, |s| matches!(s, Status::Running { .. }));
+    match running {
+        Status::Running { profile, .. } => assert_eq!(profile, "второй"),
+        other => panic!("ожидали Running, получили {other:?}"),
+    }
+    assert_eq!(e.speed(), Some(TransferRate::default()), "новый профиль начинает с нулевой скорости");
+    std::thread::sleep(MIN_SAMPLE_INTERVAL + Duration::from_millis(150));
+    assert_eq!(e.speed(), Some(TransferRate::default()), "без трафика скорость остаётся нулевой");
+    let snap = e.stats().unwrap();
+    assert_eq!((snap.total, snap.failed, snap.bytes_up, snap.bytes_down), (0, 0, 0, 0));
+
+    e.shutdown(Duration::from_secs(5));
+    assert_eq!(e.status(), Status::Stopped);
+    assert_eq!(e.speed(), None);
 }
