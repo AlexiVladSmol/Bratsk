@@ -440,13 +440,17 @@ async fn origin_for_half_close_before_shutdown(
 /// Ждёт, пока слушатель локального прокси перестанет принимать подключения.
 /// Используется, чтобы убедиться, что отмена уже обработана, пока активная
 /// сессия ещё находится в окне штатного завершения.
+///
+/// Закрытый loopback-порт на Windows может отвечать отказом дольше окна
+/// drain (1 с), поэтому таймаут попытки подключения без установленного
+/// соединения тоже считается признаком остановки слушателя: открытый
+/// локальный слушатель завершает рукопожатие почти мгновенно.
 async fn wait_listener_stopped(local: SocketAddr) {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         match tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(local)).await {
-            Ok(Err(_)) => return,
+            Ok(Err(_)) | Err(_) => return,
             Ok(Ok(s)) => drop(s),
-            Err(_) => {}
         }
         assert!(
             Instant::now() < deadline,
