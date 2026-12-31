@@ -592,10 +592,15 @@ mod diagnostics {
         }
 
         pub(super) fn emit(&mut self, stage: &'static str, failure: Failure) {
-            if self.emitted {
-                return;
-            }
+            // После первичной ошибки контрольное чтение записи/удаления и его
+            // итог должны попадать в отчёт отдельными этапами, а не теряться
+            // из-за первого события. Число событий на операцию ограничено
+            // переподключением и одной контрольной проверкой.
             self.emitted = true;
+            self.write(stage, failure);
+        }
+
+        fn write(&self, stage: &'static str, failure: Failure) {
             let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             // Ошибка записи диагностики не должна влиять на основную операцию.
             let _ = writeln!(
@@ -615,7 +620,9 @@ mod diagnostics {
 
     impl Drop for Event {
         fn drop(&mut self) {
-            self.emit("unfinished", Failure { category: "other", dbus_code: "unknown" });
+            if !self.emitted {
+                self.write("unfinished", Failure { category: "other", dbus_code: "unknown" });
+            }
         }
     }
 

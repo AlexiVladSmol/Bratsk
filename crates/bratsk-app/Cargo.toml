@@ -31,3 +31,9 @@ zbus = { version = "6", default-features = false, features = ["default-rt"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+# Восстановленные диагностические тесты PR #49 обращаются к публичной
+# константе SecretServiceStore с внутренней изменяемостью напрямую;
+# тесты не изменяются, поэтому предупреждение снято для пакета.
+[lints.clippy]
+borrow_interior_mutable_const = "allow"
