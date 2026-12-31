@@ -3,6 +3,20 @@ name: KWallet Secret Service integration
 on:
   workflow_call:
   workflow_dispatch:
+    inputs:
+      diagnostics:
+        description: 'Собрать bratsk-app с feature kwallet-diagnostics и включить BRATSK_KWALLET_DIAGNOSTICS=1'
+        required: false
+        type: boolean
+        default: false
+      stress_cycles:
+        description: 'Число циклов ручной фазы write-stress (10 или 50)'
+        required: false
+        type: choice
+        options:
+          - '10'
+          - '50'
+        default: '10'
 
 permissions:
   contents: read
@@ -42,9 +56,598 @@ jobs:
         shell: bash
         env:
           KWALLET_TEST_DAEMON: ${{ matrix.daemon }}
-        run: bash scripts/test-kwallet-linux.sh 2>&1 | tee "$RUNNER_TEMP/kwallet.log"
+          KWALLET_TEST_VERSION: ${{ matrix.version }}
+          DIAGNOSTICS: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostics && '1' || '' }}
+          STRESS_CYCLES: ${{ github.event_name == 'workflow_dispatch' && inputs.stress_cycles || '10' }}
+        run: |
+          set -uo pipefail
+          RAW="$RUNNER_TEMP/kwallet-raw-${KWALLET_TEST_VERSION}.log"
+          REPORT="$RUNNER_TEMP/kwallet-${KWALLET_TEST_VERSION}-report.log"
+          BUILD_JSON="$RUNNER_TEMP/kwallet-build-${KWALLET_TEST_VERSION}.json"
+          : > "$RAW"
+          : > "$REPORT"
+          status=0
+          build_status=0
+          DIAG_BIN=""
+          if [[ "${DIAGNOSTICS:-}" == "1" ]]; then
+            if cargo test --locked -p bratsk-app --features kwallet-diagnostics \
+                --test credentials_linux --no-run --message-format=json \
+                > "$BUILD_JSON" 2>> "$RAW"; then
+              DIAG_BIN="$(python3 - "$BUILD_JSON" <<'PY'
+          import json
+          import sys
+
+          artifacts = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
+          binaries = [
+              artifact["executable"]
+              for artifact in artifacts
+              if artifact.get("reason") == "compiler-artifact"
+              and artifact.get("target", {}).get("name") == "credentials_linux"
+              and artifact.get("executable")
+          ]
+          assert len(binaries) == 1, "expected one credentials_linux test binary"
+          print(binaries[0])
+          PY
+          )" || build_status=1
+            else
+              build_status=97
+            fi
+          fi
+          if [[ "$build_status" -eq 0 ]]; then
+            if [[ -n "$DIAG_BIN" ]]; then
+              if BRATSK_KWALLET_DIAGNOSTICS=1 \
+                BRATSK_KWALLET_STRESS_CYCLES="${STRESS_CYCLES:-10}" \
+                KWALLET_STRESS_CYCLES="${STRESS_CYCLES:-10}" \
+                bash scripts/test-kwallet-linux.sh "$DIAG_BIN" > "$RAW" 2>&1; then
+                status=0
+              else
+                status=$?
+              fi
+            else
+              if bash scripts/test-kwallet-linux.sh > "$RAW" 2>&1; then
+                status=0
+              else
+                status=$?
+              fi
+            fi
+          else
+            status="$build_status"
+            printf 'BUILD_FAILED\n' >> "$RAW"
+          fi
+          python3 - "$RAW" "$REPORT" "$status" <<'PY'
+          import re
+          import sys
+
+          raw_path, report_path, status = sys.argv[1], sys.argv[2], sys.argv[3]
+          known_phases = {
+              "write",
+              "replace",
+              "write-stress",
+              "verify-stress",
+              "delete",
+              "locked",
+              "after-lock",
+              "read-after-lock",
+              "repeat",
+              "no-default",
+              "missing-default",
+              "unavailable",
+          }
+          allowed_phases = known_phases | {"unknown"}
+          event_phases = {"write", "replace", "write-stress", "verify-stress", "unknown"}
+          event_keys = [
+              "event",
+              "series",
+              "operation",
+              "phase",
+              "kind",
+              "stage",
+              "category",
+              "dbus_code",
+              "duration_ms",
+          ]
+          kinds = {"get", "set", "delete"}
+          stages = {
+              "connect_bus",
+              "connect_service",
+              "get_default",
+              "ensure_unlocked",
+              "create_item",
+              "search",
+              "read",
+              "delete",
+              "complete",
+              "unfinished",
+          }
+          categories = {
+              "ok",
+              "locked",
+              "prompt",
+              "prompt_disconnected",
+              "not_found",
+              "unavailable",
+              "crypto",
+              "connection",
+              "io",
+              "handshake",
+              "dbus",
+              "protocol",
+              "duplicate",
+              "invalid_utf8",
+              "other",
+          }
+          dbus_codes = {
+              "other",
+              "unknown",
+              "failed",
+              "no_memory",
+              "service_unknown",
+              "name_has_no_owner",
+              "no_reply",
+              "io_error",
+              "bad_address",
+              "not_supported",
+              "limits_exceeded",
+              "access_denied",
+              "auth_failed",
+              "no_server",
+              "timeout",
+              "no_network",
+              "address_in_use",
+              "disconnected",
+              "invalid_args",
+              "file_not_found",
+              "file_exists",
+              "unknown_method",
+              "unknown_object",
+              "unknown_interface",
+              "unknown_property",
+              "property_read_only",
+              "timed_out",
+              "match_rule_not_found",
+              "match_rule_invalid",
+              "spawn_exec_failed",
+              "spawn_fork_failed",
+              "spawn_child_exited",
+              "spawn_child_signaled",
+              "spawn_failed",
+              "spawn_failed_to_setup",
+              "spawn_config_invalid",
+              "spawn_service_not_valid",
+              "spawn_service_not_found",
+              "spawn_permissions_invalid",
+              "spawn_file_invalid",
+              "spawn_no_memory",
+              "unix_process_id_unknown",
+              "invalid_signature",
+              "invalid_file_content",
+              "selinux_security_context_unknown",
+              "adt_audit_data_unknown",
+              "object_path_in_use",
+              "inconsistent_message",
+              "interactive_authorization_required",
+              "not_container",
+          }
+          statuses = {"ok", "failed"}
+          summary_kinds = ("create", "replace", "read", "delete", "search")
+          summary_counters = ("planned", "executed", "succeeded", "failed", "skipped")
+          summary_categories = {"ok", "error", "data-loss", "isolation", "precondition"}
+          failure_categories = {"error", "data-loss", "isolation", "precondition"}
+          failure_steps = {
+              "none",
+              "persistent",
+              "cycles_invalid",
+              "fault_invalid",
+              "precondition_a",
+              "precondition_b",
+              "create",
+              "create_a",
+              "create_b",
+              "create_keep",
+              "replace_a",
+              "read_a",
+              "read_b",
+              "read_b_absent",
+              "read_keep",
+              "search_a",
+              "search_b",
+              "delete",
+              "delete_a",
+              "delete_a_again",
+              "delete_b",
+              "delete_keep",
+              "get_absent",
+              "get_a_absent",
+              "locked_get",
+              "locked_get_leak",
+              "locked_set",
+              "locked_delete",
+              "no_default_get",
+              "no_default_set",
+              "no_default_delete",
+              "unavailable_get",
+              "unavailable_set",
+              "unavailable_delete",
+              "provider_connect",
+              "provider_default",
+              "provider_unlock",
+              "provider_lock",
+              "provider_locked_check",
+              "provider_search",
+              "provider_delete_default",
+              "repeat_connect",
+              "repeat_default",
+              "repeat_unlock",
+              "unknown_phase",
+              "simulated_before_write",
+              "simulated_after_write",
+              "verify_b_absent",
+              "verify_a_preserved",
+              "verify_a",
+              "verify_b",
+              "verify_search_a",
+              "verify_search_b",
+              "cleanup_delete_a",
+              "cleanup_delete_b",
+              "cleanup_verify_absent",
+          }
+          primary_codes = {
+              "diagnostics",
+              "prepare",
+              "phase",
+              "read_after_lock",
+              "session_bus",
+              "daemon_start",
+              "unexpected_dialog",
+              "cleanup",
+              "cleanup_failed",
+              "cleanup_missing",
+              "cleanup_changed",
+              "cleanup_exited",
+              "cleanup_unknown",
+              "exit",
+              "error",
+              "timeout",
+              "internal",
+              "interrupted",
+              "dependencies",
+              "owner_unknown",
+              "owner_mismatch",
+              "owner_pid",
+              "owner_missing",
+              "owner_changed",
+              "daemon_exited",
+              "dialog_timeout",
+              "dialog_action",
+              "dialog_fields",
+              "dialog_password",
+              "dialog_dismissed",
+              "default_missing",
+              "default_exists",
+              "create_collection_prompt",
+          }
+          check_profiles = {"A", "B"}
+          check_values = {"absent", "previous", "expected", "other", "unknown"}
+          session_daemon_states = {"running", "exited"}
+          session_owner_states = {"unknown", "missing", "original", "changed"}
+          number = re.compile(r"[0-9]{1,20}\Z")
+          phase_line = re.compile(r"KWallet phase: ([a-z-]+)\Z")
+          known_owner_names = {"kwalletd5", "kwalletd6", "gnome-keyring-daemon"}
+          pass_phase_line = re.compile(r"PASS KWallet phase: ([a-z-]+)\Z")
+          pass_owner_line = re.compile(r"PASS Secret Service owner: ([A-Za-z0-9_.-]{1,96})\Z")
+          fail_phase_status_line = re.compile(r"FAIL KWallet phase: ([a-z-]+) status=([0-9]{1,3})\Z")
+          fail_phase_child_line = re.compile(
+              r"FAIL KWallet phase: ([a-z-]+) child_status=([0-9]{1,3}) analysis_status=([0-9]{1,3})\Z"
+          )
+          fixed_pass_lines = {
+              "PASS KWallet persistence, replacement, deletion, locking, 500 DH connections and unavailable service",
+              "PASS KWallet isolated scenario",
+              "PASS Secret Service isolated scenario",
+          }
+          fixed_fail_lines = {
+              "FAIL KWallet configuration: invalid BRATSK_KWALLET_DIAGNOSTICS",
+              "FAIL KWallet configuration: BRATSK_KWALLET_STRESS_CYCLES must be 1..50",
+              "FAIL KWallet configuration: expected at most one test binary",
+              "FAIL KWallet configuration: test binary is not executable",
+              "FAIL KWallet build",
+              "FAIL KWallet build: test binary not found",
+              "FAIL KWallet configuration: integration test is missing",
+              "FAIL KWallet configuration: daemon is not executable",
+              "FAIL KWallet configuration: empty phase list",
+              "FAIL KWallet configuration: invalid phase",
+              "FAIL KWallet isolated scenario",
+              "FAIL wallet session: usage",
+              "FAIL wallet session: dependencies unavailable",
+              "FAIL wallet session: unsafe test root",
+              "FAIL wallet session: unsafe XDG path",
+              "FAIL wallet session: invalid phase",
+          }
+
+          summary_keys = ["phase", "status", "category", "failure_step"]
+          for kind in summary_kinds:
+              for counter in summary_counters:
+                  summary_keys.append(f"{counter}_{kind}")
+          summary_keys.extend(["duplicates", "restart_mismatch"])
+          check_keys = ("phase", "profile", "matches", "value")
+          result_keys = ("phase", "functional", "diagnostics", "status")
+          failure_keys = ("phase", "primary")
+          diagnostics_error_keys = ("phase", "codes")
+          session_keys = ("phase", "daemon", "owner")
+          session_result_keys = ("phase", "status")
+          cleanup_keys = ("phase", "status")
+
+          allowed_errors = {
+              "invalid_summary",
+              "invalid_check",
+              "unexpected_diagnostics",
+              "malformed_event",
+              "events_missing",
+              "invalid_phase",
+              "output_unreadable",
+              "unfinished_operation",
+              "phase_mismatch",
+              "default_misattributed_to_create",
+              "lock_misattributed_to_create",
+              "connect_misattributed",
+              "locked_setup_stage",
+              "stress_set_stage",
+              "stress_read_stage",
+              "verify_read_stage",
+              "verify_delete_stage",
+              "leak_profile",
+              "leak_value",
+              "leak_external",
+              "leak_daemon",
+          }
+          allowed_errors.update("missing_" + field for field in event_keys)
+          for field in ("event", "kind", "stage", "category", "dbus_code", "phase"):
+              allowed_errors.add("unsafe_" + field)
+          for field in (
+              "series",
+              "operation",
+              "duration_ms",
+              "kind",
+              "stage",
+              "category",
+              "dbus_code",
+          ):
+              allowed_errors.add("invalid_" + field)
+          for stage in ("get", "set", "delete"):
+              allowed_errors.add("write_stage_" + stage)
+              allowed_errors.add("default_stage_" + stage)
+              allowed_errors.add("lock_stage_" + stage)
+              allowed_errors.add("connect_stage_" + stage)
+          for phase in ("replace", "delete", "after_lock", "read_after_lock"):
+              allowed_errors.add(phase + "_read_stage")
+          for phase in ("replace", "delete", "after_lock"):
+              allowed_errors.add(phase + "_mutation_stage")
+
+          def parse_fields(payload, expected_keys):
+              expected = set(expected_keys)
+              if not payload or len(payload) > 4096:
+                  return None
+              parts = payload.split(" ")
+              if len(parts) != len(expected_keys):
+                  return None
+              fields = {}
+              for part in parts:
+                  if "=" not in part:
+                      return None
+                  key, value = part.split("=", 1)
+                  if key not in expected or key in fields or not value:
+                      return None
+                  fields[key] = value
+              if set(fields) != expected:
+                  return None
+              return fields
+
+          def render_fields(keys, fields):
+              return " ".join(f"{key}={fields[key]}" for key in keys)
+
+          def valid_status(value):
+              return value in statuses
+
+          def valid_phase(value):
+              return value in allowed_phases
+
+          def valid_event(fields):
+              if fields["event"] != "secret_store":
+                  return False
+              if not number.fullmatch(fields["series"]) or not number.fullmatch(fields["operation"]):
+                  return False
+              if fields["phase"] not in event_phases or fields["kind"] not in kinds:
+                  return False
+              if fields["stage"] not in stages or fields["category"] not in categories:
+                  return False
+              if fields["dbus_code"] not in dbus_codes or not number.fullmatch(fields["duration_ms"]):
+                  return False
+              return True
+
+          def valid_check(fields):
+              if not valid_phase(fields["phase"]):
+                  return False
+              if fields["profile"] not in check_profiles:
+                  return False
+              if fields["matches"] != "unknown" and not number.fullmatch(fields["matches"]):
+                  return False
+              return fields["value"] in check_values
+
+          def valid_summary(fields):
+              if not valid_phase(fields["phase"]):
+                  return False
+              if not valid_status(fields["status"]):
+                  return False
+              if fields["category"] not in summary_categories:
+                  return False
+              if fields["failure_step"] not in failure_steps:
+                  return False
+              for kind in summary_kinds:
+                  values = {}
+                  for counter in summary_counters:
+                      raw = fields[f"{counter}_{kind}"]
+                      if not number.fullmatch(raw):
+                          return False
+                      values[counter] = int(raw)
+                  if values["executed"] > values["planned"]:
+                      return False
+                  if values["succeeded"] + values["failed"] != values["executed"]:
+                      return False
+                  if values["skipped"] != values["planned"] - values["executed"]:
+                      return False
+              for field in ("duplicates", "restart_mismatch"):
+                  value = fields[field]
+                  if value not in {"unknown", "not_checked"} and not number.fullmatch(value):
+                      return False
+              return True
+
+          def valid_result(fields):
+              if not valid_phase(fields["phase"]):
+                  return False
+              if not all(valid_status(fields[key]) for key in ("functional", "diagnostics", "status")):
+                  return False
+              expected = "ok" if fields["functional"] == "ok" and fields["diagnostics"] == "ok" else "failed"
+              return fields["status"] == expected
+
+          def valid_failure(fields):
+              if not valid_phase(fields["phase"]):
+                  return False
+              primary = fields["primary"]
+              if primary in primary_codes:
+                  return True
+              if ":" not in primary:
+                  return False
+              category, step = primary.split(":", 1)
+              return category in failure_categories and step in failure_steps
+
+          def valid_diagnostics_errors(fields):
+              if not valid_phase(fields["phase"]):
+                  return False
+              codes = fields["codes"].split(",")
+              if len(codes) != len(set(codes)):
+                  return False
+              return all(code in allowed_errors for code in codes)
+
+          def valid_session(fields):
+              return (
+                  valid_phase(fields["phase"])
+                  and fields["daemon"] in session_daemon_states
+                  and fields["owner"] in session_owner_states
+              )
+
+          def valid_exit_code(text):
+              return text.isdigit() and int(text) <= 255
+
+          report = []
+          with open(raw_path, "r", encoding="utf-8", errors="replace") as raw:
+              for line in raw:
+                  line = line.rstrip("\r\n")
+                  if line == "BUILD_FAILED":
+                      report.append(line)
+                      continue
+                  match = phase_line.fullmatch(line)
+                  if match and match.group(1) in known_phases:
+                      report.append(f"KWallet phase: {match.group(1)}")
+                      continue
+                  if line in fixed_pass_lines:
+                      report.append(line)
+                      continue
+                  match = pass_phase_line.fullmatch(line)
+                  if match and match.group(1) in known_phases:
+                      report.append(f"PASS KWallet phase: {match.group(1)}")
+                      continue
+                  match = pass_owner_line.fullmatch(line)
+                  if match and match.group(1) in known_owner_names:
+                      report.append(line)
+                      continue
+                  if line in fixed_fail_lines:
+                      report.append(line)
+                      continue
+                  match = fail_phase_status_line.fullmatch(line)
+                  if (
+                      match
+                      and match.group(1) in known_phases
+                      and valid_exit_code(match.group(2))
+                  ):
+                      report.append(
+                          f"FAIL KWallet phase: {match.group(1)} status={int(match.group(2))}"
+                      )
+                      continue
+                  match = fail_phase_child_line.fullmatch(line)
+                  if (
+                      match
+                      and match.group(1) in known_phases
+                      and valid_exit_code(match.group(2))
+                      and valid_exit_code(match.group(3))
+                  ):
+                      report.append(
+                          f"FAIL KWallet phase: {match.group(1)} "
+                          f"child_status={int(match.group(2))} analysis_status={int(match.group(3))}"
+                      )
+                      continue
+                  if line.startswith("BRATSK_WALLET_SUMMARY "):
+                      fields = parse_fields(line[len("BRATSK_WALLET_SUMMARY ") :], summary_keys)
+                      if fields is not None and valid_summary(fields):
+                          report.append("BRATSK_WALLET_SUMMARY " + render_fields(summary_keys, fields))
+                      continue
+                  if line.startswith("BRATSK_WALLET_CHECK "):
+                      fields = parse_fields(line[len("BRATSK_WALLET_CHECK ") :], check_keys)
+                      if fields is not None and valid_check(fields):
+                          report.append("BRATSK_WALLET_CHECK " + render_fields(check_keys, fields))
+                      continue
+                  if line.startswith("BRATSK_WALLET_RESULT "):
+                      fields = parse_fields(line[len("BRATSK_WALLET_RESULT ") :], result_keys)
+                      if fields is not None and valid_result(fields):
+                          report.append("BRATSK_WALLET_RESULT " + render_fields(result_keys, fields))
+                      continue
+                  if line.startswith("BRATSK_WALLET_FAILURE "):
+                      fields = parse_fields(line[len("BRATSK_WALLET_FAILURE ") :], failure_keys)
+                      if fields is not None and valid_failure(fields):
+                          report.append("BRATSK_WALLET_FAILURE " + render_fields(failure_keys, fields))
+                      continue
+                  if line.startswith("BRATSK_WALLET_DIAGNOSTICS_ERRORS "):
+                      fields = parse_fields(
+                          line[len("BRATSK_WALLET_DIAGNOSTICS_ERRORS ") :],
+                          diagnostics_error_keys,
+                      )
+                      if fields is not None and valid_diagnostics_errors(fields):
+                          report.append("BRATSK_WALLET_DIAGNOSTICS_ERRORS " + render_fields(diagnostics_error_keys, fields))
+                      continue
+                  if line.startswith("BRATSK_WALLET_SESSION_RESULT "):
+                      fields = parse_fields(
+                          line[len("BRATSK_WALLET_SESSION_RESULT ") :],
+                          session_result_keys,
+                      )
+                      if fields is not None and valid_phase(fields["phase"]) and valid_status(fields["status"]):
+                          report.append("BRATSK_WALLET_SESSION_RESULT " + render_fields(session_result_keys, fields))
+                      continue
+                  if line.startswith("BRATSK_WALLET_SESSION "):
+                      fields = parse_fields(line[len("BRATSK_WALLET_SESSION ") :], session_keys)
+                      if fields is not None and valid_session(fields):
+                          report.append("BRATSK_WALLET_SESSION " + render_fields(session_keys, fields))
+                      continue
+                  if line.startswith("BRATSK_WALLET_CLEANUP "):
+                      fields = parse_fields(line[len("BRATSK_WALLET_CLEANUP ") :], cleanup_keys)
+                      if (
+                          fields is not None
+                          and valid_phase(fields["phase"])
+                          and fields["status"] == "stuck"
+                      ):
+                          report.append("BRATSK_WALLET_CLEANUP " + render_fields(cleanup_keys, fields))
+                      continue
+                  fields = parse_fields(line, event_keys) if line.startswith("event=") else None
+                  if fields is not None and valid_event(fields):
+                      report.append(render_fields(event_keys, fields))
+          with open(report_path, "w", encoding="utf-8") as out:
+              for line in report:
+                  out.write(line + "\n")
+              out.write(f"RESULT exit_code={int(status)}\n")
+          PY
+          cat "$REPORT"
+          rm -f "$RAW" "$BUILD_JSON"
+          exit "$status"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kwallet-${{ matrix.version }}-log
-          path: ${{ runner.temp }}/kwallet.log
+          name: kwallet-${{ matrix.version }}-report
+          path: ${{ runner.temp }}/kwallet-${{ matrix.version }}-report.log
+          if-no-files-found: error
