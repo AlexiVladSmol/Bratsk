@@ -35,6 +35,13 @@ pub struct TransferRate {
     pub down: u64,
 }
 
+/// Минимальное окно усреднения скорости.
+///
+/// GUI перерисовывается на каждом кадре (в том числе при движении мыши и
+/// анимациях), поэтому более частые обращения к [`SpeedMeter::sample`] не
+/// должны дробить интервал и давать пики на отдельных кадрах.
+pub const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone, Copy)]
 struct SpeedSample {
     at: Instant,
@@ -42,23 +49,31 @@ struct SpeedSample {
     down: u64,
 }
 
+/// Расчёт скорости передачи по изменениям счётчиков за окно измерения.
+///
+/// Состояние принадлежит одному потребителю: для нескольких независимых
+/// потребителей (например, GUI и CLI) создайте отдельный `SpeedMeter` на
+/// каждого и передавайте снимки счётчиков.
 #[derive(Debug, Default)]
-struct SpeedMeter {
+pub struct SpeedMeter {
     last: Option<SpeedSample>,
     rate: TransferRate,
 }
 
 impl SpeedMeter {
-    fn sample(&mut self, now: Instant, up: u64, down: u64) -> TransferRate {
+    /// Обновляет скорость по текущим значениям счётчиков и времени `now`.
+    ///
+    /// Пока с последнего принятого замера прошло меньше
+    /// [`MIN_SAMPLE_INTERVAL`], возвращается прежняя скорость без сдвига
+    /// опорной точки: накопленные байты учтёт следующий полный интервал.
+    pub fn sample(&mut self, now: Instant, up: u64, down: u64) -> TransferRate {
         let Some(last) = self.last else {
             self.last = Some(SpeedSample { at: now, up, down });
             self.rate = TransferRate::default();
             return self.rate;
         };
         let elapsed = now.saturating_duration_since(last.at);
-        if elapsed.is_zero() {
-            // Слишком частые обращения не должны давать деление на ноль и
-            // терять уже накопленные байты: следующий интервал их учтёт.
+        if elapsed < MIN_SAMPLE_INTERVAL {
             return self.rate;
         }
         let delta_up = counter_delta(last.up, up);
@@ -102,7 +117,13 @@ fn rate_per_second(bytes: u64, elapsed: Duration) -> u64 {
     per_second.min(u128::from(u64::MAX)) as u64
 }
 
-/// Счётчики для строки состояния в GUI.
+/// Счётчики трафика и встроенный расчёт скорости для одного потребителя.
+///
+/// `Stats` разделяется сетевыми задачами, но методы [`Stats::speed`] и
+/// [`Stats::speed_at`] используют общее изменяемое состояние замера. Это
+/// удобно для одиночного потребителя (например, строки состояния GUI);
+/// нескольким независимым потребителям следует брать [`Stats::snapshot`] и
+/// вести собственный [`SpeedMeter`].
 #[derive(Debug, Default)]
 pub struct Stats {
     pub active: AtomicUsize,
@@ -134,11 +155,18 @@ impl Stats {
     }
 
     /// Скорость по интервалу между текущим и предыдущим обращением.
+    ///
+    /// Состояние замера одно на все вызовы: рассчитано на одного
+    /// потребителя. Для нескольких потребителей используйте
+    /// [`Stats::snapshot`] и собственный [`SpeedMeter`].
     pub fn speed(&self) -> TransferRate {
         self.speed_at(Instant::now())
     }
 
     /// То же, но с явным временем измерения (для детерминированных проверок).
+    ///
+    /// Как и [`Stats::speed`], делит состояние замера между всеми
+    /// вызывающими.
     pub fn speed_at(&self, now: Instant) -> TransferRate {
         let up = self.bytes_up.load(Ordering::Relaxed);
         let down = self.bytes_down.load(Ordering::Relaxed);

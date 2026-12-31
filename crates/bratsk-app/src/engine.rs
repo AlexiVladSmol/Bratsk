@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use bratsk_core::dialer::{Dialer, DirectDialer};
 use bratsk_core::inbound::{check_listen_policy, system_proxy_addr, LocalProxy};
-use bratsk_core::relay::{Stats, StatsSnapshot, TransferRate};
+use bratsk_core::relay::{SpeedMeter, Stats, StatsSnapshot, TransferRate};
 use bratsk_core::{ProxyProfile, TargetAddr, Upstream};
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemChanges, SystemOps, SystemProxyState};
@@ -76,6 +76,9 @@ struct ActiveRun {
 struct State {
     status: Status,
     stats: Option<Arc<Stats>>,
+    /// Замер скорости для строки состояния; отдельно от счётчиков `Stats`,
+    /// чтобы посторонние вызовы `Stats::speed()` его не сбивали.
+    speed: SpeedMeter,
     next_id: u64,
     active: Option<ActiveRun>,
 }
@@ -98,7 +101,13 @@ impl Engine {
         Self {
             rt,
             shared: Arc::new(Shared {
-                state: Mutex::new(State { status: Status::Stopped, stats: None, next_id: 0, active: None }),
+                state: Mutex::new(State {
+                    status: Status::Stopped,
+                    stats: None,
+                    speed: SpeedMeter::default(),
+                    next_id: 0,
+                    active: None,
+                }),
             }),
             state_dir,
             ops,
@@ -121,17 +130,20 @@ impl Engine {
         self.shared.state.lock().unwrap().stats.as_ref().map(|s| s.snapshot())
     }
 
-    /// Текущая скорость передачи по интервалу между обращениями.
-    /// Возвращает `None` вне состояния `Running`.
+    /// Текущая скорость передачи для строки состояния GUI.
+    ///
+    /// Возвращает `None` вне состояния `Running`. Окно измерения хранится в
+    /// движке отдельно от счётчиков [`Stats`], поэтому сторонние вызовы
+    /// `Stats::speed()` его не сбрасывают. Предполагается один потребитель
+    /// (строка состояния); второму независимому потребителю следует взять
+    /// [`Engine::stats`] и вести собственный [`SpeedMeter`].
     pub fn speed(&self) -> Option<TransferRate> {
-        let stats = {
-            let st = self.shared.state.lock().unwrap();
-            if !matches!(st.status, Status::Running { .. }) {
-                return None;
-            }
-            st.stats.clone()?
-        };
-        Some(stats.speed())
+        let mut st = self.shared.state.lock().unwrap();
+        if !matches!(st.status, Status::Running { .. }) {
+            return None;
+        }
+        let snapshot = st.stats.as_ref()?.snapshot();
+        Some(st.speed.sample(Instant::now(), snapshot.bytes_up, snapshot.bytes_down))
     }
 
     /// Откат изменений, оставшихся после аварийного завершения (вызывать при старте приложения).
@@ -177,6 +189,7 @@ impl Engine {
         st.next_id = st.next_id.wrapping_add(1);
         st.status = Status::Starting;
         st.stats = None;
+        st.speed = SpeedMeter::default();
         st.active = Some(ActiveRun { id, cancel: token.clone(), done: done_tx.clone() });
         let job = Job {
             shared: self.shared.clone(),
