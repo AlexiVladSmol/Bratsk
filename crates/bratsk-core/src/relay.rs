@@ -606,6 +606,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_all_up_returns_exact_partial_bytes_on_error() {
+        let data = b"0123456789abcdef";
+        for (max_chunk, accept_limit) in [(1usize, 0usize), (1, 1), (3, 5), (7, data.len() - 1)] {
+            let mut writer = MockStream::limited(&[], max_chunk, accept_limit, Stop::Error);
+            let stats = Stats::default();
+            let (written, result) = write_all_up(&mut writer, data, &stats).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(written, accept_limit as u64);
+            assert_eq!(writer.written.as_slice(), &data[..accept_limit]);
+            assert_eq!(stats.bytes_up.load(Ordering::Relaxed), accept_limit as u64);
+            assert_eq!(stats.bytes_down.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn write_all_up_counts_full_data_once_with_short_writes() {
+        let data = b"0123456789abcdef";
+        for max_chunk in [1usize, 3, 5, 16] {
+            let mut writer = MockStream::new(&[]);
+            writer.max_chunk = max_chunk;
+            let stats = Stats::default();
+            let (written, result) = write_all_up(&mut writer, data, &stats).await;
+            result.unwrap();
+            assert_eq!(written, data.len() as u64);
+            assert_eq!(writer.written.as_slice(), data);
+            assert_eq!(stats.bytes_up.load(Ordering::Relaxed), data.len() as u64);
+            assert_eq!(stats.bytes_down.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_with_stats_detailed_returns_delivered_bytes_on_error() {
+        let input = b"client-to-server-payload";
+        for (max_chunk, accept_limit) in [(1usize, 0usize), (1, 1), (3, 5), (4, input.len() - 1)] {
+            let mut client = MockStream::new(input);
+            let mut server = MockStream::limited(&[], max_chunk, accept_limit, Stop::Error);
+            let stats = Stats::default();
+            let (up, down, result) = relay_with_stats_detailed(&mut client, &mut server, &stats).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(up, accept_limit as u64);
+            assert_eq!(down, 0);
+            assert_eq!(server.written.as_slice(), &input[..accept_limit]);
+            assert_eq!(stats.bytes_up.load(Ordering::Relaxed), up);
+            assert_eq!(stats.bytes_down.load(Ordering::Relaxed), down);
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_partial_writes_keep_only_delivered_application_bytes() {
         let input = client_hello();
         let cases = [
