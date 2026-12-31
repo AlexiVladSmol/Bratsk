@@ -869,4 +869,52 @@ mod tests {
         ttl_store.delete(ttl_key).unwrap();
         drop(bus);
     }
+
+    #[cfg(feature = "kwallet-diagnostics")]
+    fn classified(error: &Error) -> (&'static str, &'static str) {
+        let failure = super::diagnostics::classify(error);
+        (failure.category, failure.dbus_code)
+    }
+
+    #[cfg(feature = "kwallet-diagnostics")]
+    #[test]
+    fn diagnostics_classification_uses_only_fixed_vocabulary() {
+        use std::sync::Arc;
+
+        assert_eq!(classified(&Error::Locked), ("locked", "unknown"));
+        assert_eq!(classified(&Error::Prompt), ("prompt", "unknown"));
+        assert_eq!(classified(&Error::PromptDisconnected), ("prompt_disconnected", "unknown"));
+        assert_eq!(classified(&Error::NoResult), ("not_found", "unknown"));
+        assert_eq!(classified(&Error::Unavailable), ("unavailable", "unknown"));
+        assert_eq!(classified(&Error::Crypto("SYNTHETIC_CRYPTO_MARKER")), ("crypto", "unknown"));
+        assert_eq!(
+            classified(&Error::Zbus(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "SYNTHETIC_IO_MARKER",
+            ))))),
+            ("io", "unknown")
+        );
+        assert_eq!(
+            classified(&Error::Zbus(zbus::Error::Handshake("SYNTHETIC_HANDSHAKE_MARKER".into()))),
+            ("handshake", "unknown")
+        );
+        assert_eq!(
+            classified(&Error::Zbus(zbus::Error::Failure("SYNTHETIC_FAILURE_MARKER".into()))),
+            ("protocol", "unknown")
+        );
+        assert_eq!(
+            classified(&Error::Zbus(zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
+                "SYNTHETIC_FDO_MARKER".into(),
+            ))))),
+            ("dbus", "service_unknown")
+        );
+        assert_eq!(
+            classified(&Error::ZbusFdo(zbus::fdo::Error::AccessDenied("SYNTHETIC_ACCESS_MARKER".into()))),
+            ("dbus", "access_denied")
+        );
+        assert_eq!(
+            classified(&Error::ZbusFdo(zbus::fdo::Error::Timeout("SYNTHETIC_TIMEOUT_MARKER".into()))),
+            ("dbus", "timeout")
+        );
+    }
 }
