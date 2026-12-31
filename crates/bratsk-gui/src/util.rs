@@ -22,6 +22,11 @@ pub fn uptime(d: Duration) -> String {
     format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
+/// 1536 байт/с → «1,5 КБ/с».
+pub fn rate(bytes_per_second: u64) -> String {
+    format!("{}/с", bytes(bytes_per_second))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

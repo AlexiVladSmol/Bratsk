@@ -743,15 +743,19 @@ impl BratskApp {
             .response
             .on_disabled_hover_text("Остановите, чтобы сменить профиль или режим");
 
-            if let (Some(s), Status::Running { since, .. }) = (self.engine.stats(), &status) {
+            if let (Some(s), Some(rate), Status::Running { since, .. }) =
+                (self.engine.stats(), self.engine.speed(), &status)
+            {
                 ui.separator();
                 ui.label(format!(
-                    "соединений: {} (всего {}, ошибок {}) · отправлено {} · получено {} · {}",
+                    "соединений: {} (всего {}, ошибок {}) · отправлено {} (↑ {}) · получено {} (↓ {}) · {}",
                     s.active,
                     s.total,
                     s.failed,
                     util::bytes(s.bytes_up),
+                    util::rate(rate.up),
                     util::bytes(s.bytes_down),
+                    util::rate(rate.down),
                     util::uptime(since.elapsed())
                 ));
             }

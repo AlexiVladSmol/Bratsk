@@ -1,7 +1,9 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -26,6 +28,80 @@ where
     }
 }
 
+/// Скорость передачи по последнему измеренному интервалу, байт/с.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransferRate {
+    pub up: u64,
+    pub down: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpeedSample {
+    at: Instant,
+    up: u64,
+    down: u64,
+}
+
+#[derive(Debug, Default)]
+struct SpeedMeter {
+    last: Option<SpeedSample>,
+    rate: TransferRate,
+}
+
+impl SpeedMeter {
+    fn sample(&mut self, now: Instant, up: u64, down: u64) -> TransferRate {
+        let Some(last) = self.last else {
+            self.last = Some(SpeedSample { at: now, up, down });
+            self.rate = TransferRate::default();
+            return self.rate;
+        };
+        let elapsed = now.saturating_duration_since(last.at);
+        if elapsed.is_zero() {
+            // Слишком частые обращения не должны давать деление на ноль и
+            // терять уже накопленные байты: следующий интервал их учтёт.
+            return self.rate;
+        }
+        let delta_up = counter_delta(last.up, up);
+        let delta_down = counter_delta(last.down, down);
+        self.rate = TransferRate {
+            up: rate_per_second(delta_up, elapsed),
+            down: rate_per_second(delta_down, elapsed),
+        };
+        self.last = Some(SpeedSample { at: now, up, down });
+        self.rate
+    }
+}
+
+/// Разница монотонного счётчика с учётом переполнения `u64`.
+///
+/// Скачок вниз меньше половины диапазона считается переносом через границу
+/// `u64::MAX`; больший скачок — сбросом счётчика (например, новым сеансом),
+/// который не должен давать фиктивную огромную скорость.
+fn counter_delta(previous: u64, current: u64) -> u64 {
+    if current >= previous {
+        current - previous
+    } else {
+        let wrapped = current.wrapping_sub(previous);
+        if wrapped < (1u64 << 63) {
+            wrapped
+        } else {
+            0
+        }
+    }
+}
+
+fn rate_per_second(bytes: u64, elapsed: Duration) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    let nanos = elapsed.as_nanos();
+    if nanos == 0 {
+        return 0;
+    }
+    let per_second = u128::from(bytes).saturating_mul(1_000_000_000) / nanos;
+    per_second.min(u128::from(u64::MAX)) as u64
+}
+
 /// Счётчики для строки состояния в GUI.
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -34,6 +110,7 @@ pub struct Stats {
     pub failed: AtomicU64,
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
+    speed: Mutex<SpeedMeter>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -54,6 +131,19 @@ impl Stats {
             bytes_up: self.bytes_up.load(Ordering::Relaxed),
             bytes_down: self.bytes_down.load(Ordering::Relaxed),
         }
+    }
+
+    /// Скорость по интервалу между текущим и предыдущим обращением.
+    pub fn speed(&self) -> TransferRate {
+        self.speed_at(Instant::now())
+    }
+
+    /// То же, но с явным временем измерения (для детерминированных проверок).
+    pub fn speed_at(&self, now: Instant) -> TransferRate {
+        let up = self.bytes_up.load(Ordering::Relaxed);
+        let down = self.bytes_down.load(Ordering::Relaxed);
+        let mut meter = self.speed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        meter.sample(now, up, down)
     }
 
     #[allow(dead_code)]

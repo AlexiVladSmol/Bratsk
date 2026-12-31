@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use bratsk_core::dialer::{Dialer, DirectDialer};
 use bratsk_core::inbound::{check_listen_policy, system_proxy_addr, LocalProxy};
-use bratsk_core::relay::{Stats, StatsSnapshot};
+use bratsk_core::relay::{Stats, StatsSnapshot, TransferRate};
 use bratsk_core::{ProxyProfile, TargetAddr, Upstream};
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemChanges, SystemOps, SystemProxyState};
@@ -119,6 +119,19 @@ impl Engine {
 
     pub fn stats(&self) -> Option<StatsSnapshot> {
         self.shared.state.lock().unwrap().stats.as_ref().map(|s| s.snapshot())
+    }
+
+    /// Текущая скорость передачи по интервалу между обращениями.
+    /// Возвращает `None` вне состояния `Running`.
+    pub fn speed(&self) -> Option<TransferRate> {
+        let stats = {
+            let st = self.shared.state.lock().unwrap();
+            if !matches!(st.status, Status::Running { .. }) {
+                return None;
+            }
+            st.stats.clone()?
+        };
+        Some(stats.speed())
     }
 
     /// Откат изменений, оставшихся после аварийного завершения (вызывать при старте приложения).
