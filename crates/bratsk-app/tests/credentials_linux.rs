@@ -302,15 +302,18 @@ impl WalletOps for ServiceOps {
         if self.inspection_unavailable.get() {
             return Err(io::Error::other("inspection unavailable"));
         }
-        SecretServiceStore.get(key)
+        let store = SecretServiceStore;
+        store.get(key)
     }
 
     fn set(&self, key: &str, secret: &str) -> io::Result<()> {
-        SecretServiceStore.set(key, secret)
+        let store = SecretServiceStore;
+        store.set(key, secret)
     }
 
     fn delete(&self, key: &str) -> io::Result<()> {
-        SecretServiceStore.delete(key)
+        let store = SecretServiceStore;
+        store.delete(key)
     }
 
     fn search_count(&self, key: &str) -> io::Result<usize> {

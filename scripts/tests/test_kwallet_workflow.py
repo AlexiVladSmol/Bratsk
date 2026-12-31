@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -89,6 +90,38 @@ def _extract_report_filter(text: str) -> str:
     return textwrap.dedent(text[start : start + match.start()])
 
 
+def _extract_step(text: str, marker: str) -> str:
+    start = text.index(marker)
+    tail = text[start + len(marker) :]
+    match = re.search(r"(?m)^      - ", tail)
+    if match is None:
+        return text[start:]
+    return text[start : start + len(marker) + match.start()]
+
+
+def _extract_run_block(step: str) -> str:
+    match = re.search(r"(?m)^        run: \|\n((?:          .*\n?)+)", step)
+    if match is None:
+        raise AssertionError("не найден блок run: | в шаге workflow")
+    return textwrap.dedent(match.group(1))
+
+
+def _run_report_filter(work: Path, script: str, raw_lines: list[str], status: str):
+    filter_path = work / "report_filter.py"
+    filter_path.write_text(script, encoding="utf-8")
+    raw_path = work / "raw.log"
+    report_path = work / "report.log"
+    raw_path.write_text("\n".join(raw_lines) + ("\n" if raw_lines else ""), encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, str(filter_path), str(raw_path), str(report_path), status],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    report = report_path.read_text(encoding="utf-8") if report_path.exists() else ""
+    return completed, report
+
+
 class KWalletWorkflowContractTests(unittest.TestCase):
     def test_reusable_and_manual_triggers_are_preserved(self):
         text = _read(WORKFLOW)
@@ -145,7 +178,9 @@ class KWalletWorkflowContractTests(unittest.TestCase):
         self.assertIn('cat "$REPORT"', text)
         self.assertIn('rm -f "$RAW" "$BUILD_JSON"', text)
         self.assertLess(text.index('rm -f "$RAW" "$BUILD_JSON"'), text.index('exit "$status"'))
-        artifact = text[text.index("- if: always()") :]
+        upload_marker = "      - if: always() && steps.kwallet-report.outputs.present == 'true'\n"
+        self.assertIn(upload_marker, text)
+        artifact = text[text.index(upload_marker) :]
         self.assertIn("uses: actions/upload-artifact@v4", artifact)
         self.assertIn("name: kwallet-${{ matrix.version }}-report", artifact)
         self.assertIn(
@@ -156,6 +191,75 @@ class KWalletWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("RAW", artifact)
         self.assertNotIn("BUILD_JSON", artifact)
         self.assertNotIn("kwallet.log", artifact)
+
+    def test_report_availability_gate_skips_upload_on_early_failure(self):
+        text = _read(WORKFLOW)
+        test_step = "      - name: Test encrypted wallet in isolated sessions\n"
+        availability_marker = "      - name: Check KWallet report availability\n"
+        upload_marker = "      - if: always() && steps.kwallet-report.outputs.present == 'true'\n"
+        test_pos = text.index(test_step)
+        availability_pos = text.index(availability_marker)
+        upload_pos = text.index(upload_marker)
+        self.assertLess(test_pos, availability_pos)
+        self.assertLess(availability_pos, upload_pos)
+
+        availability = _extract_step(text, availability_marker)
+        self.assertIn("        id: kwallet-report\n", availability)
+        self.assertIn("        if: always()\n", availability)
+        self.assertIn("        shell: bash\n", availability)
+        self.assertIn("          KWALLET_TEST_VERSION: ${{ matrix.version }}\n", availability)
+        self.assertIn(
+            '          if [[ -f "$RUNNER_TEMP/kwallet-${KWALLET_TEST_VERSION}-report.log" ]]; then\n',
+            availability,
+        )
+        self.assertIn('            printf \'present=true\\n\' >> "$GITHUB_OUTPUT"\n', availability)
+        self.assertIn('            printf \'present=false\\n\' >> "$GITHUB_OUTPUT"\n', availability)
+        script = _extract_run_block(availability)
+        self.assertNotIn("${{", script, "значение matrix не должно подставляться в shell напрямую")
+
+        upload = text[upload_pos:]
+        self.assertIn("        uses: actions/upload-artifact@v4\n", upload)
+        self.assertIn("          if-no-files-found: error\n", upload)
+        self.assertIn(
+            "          path: ${{ runner.temp }}/kwallet-${{ matrix.version }}-report.log\n",
+            upload,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="bratsk-kwallet-workflow-") as directory:
+            work = Path(directory)
+            script_path = work / "check_report.sh"
+            script_path.write_text(script, encoding="utf-8")
+            output_path = work / "github_output"
+            report_path = work / "kwallet-5-report.log"
+            marker = "SYNTHETIC_REPORT_CONTENT_MARKER"
+
+            def run_check(version="5"):
+                output_path.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": os.environ.get("PATH", ""),
+                    "RUNNER_TEMP": str(work),
+                    "GITHUB_OUTPUT": str(output_path),
+                    "KWALLET_TEST_VERSION": version,
+                }
+                completed = subprocess.run(
+                    ["bash", str(script_path)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(completed.stdout, "")
+                self.assertEqual(completed.stderr, "")
+                self.assertNotIn(marker, completed.stdout)
+                self.assertNotIn(marker, completed.stderr)
+                return output_path.read_text(encoding="utf-8")
+
+            self.assertEqual(run_check(), "present=false\n", "ранний сбой без отчёта не должен запускать upload")
+            report_path.write_text(marker + "\n", encoding="utf-8")
+            self.assertEqual(run_check(), "present=true\n")
+            self.assertNotIn(marker, run_check(), "проверка наличия не должна выводить содержимое отчёта")
+            self.assertEqual(run_check("6"), "present=false\n", "отчёт другой версии не подменяет отсутствующий")
 
     def test_embedded_report_filter_keeps_old_lines_and_confirmation_events(self):
         workflow = _read(WORKFLOW)
@@ -216,6 +320,13 @@ class KWalletWorkflowContractTests(unittest.TestCase):
             "BRATSK_WALLET_RESULT phase=write-stress functional=failed diagnostics=ok status=ok",
             "FAIL KWallet phase: write status=999",
             "BRATSK_WALLET_CLEANUP phase=locked status=ok",
+            "PASS Secret Service owner: external-error-marker",
+            "PASS KWallet phase: synthetic-phase",
+            "KWallet phase: synthetic-phase",
+            "FAIL KWallet phase: write status=256",
+            "BRATSK_WALLET_SESSION phase=locked daemon=external-error-marker owner=original",
+            "BRATSK_WALLET_DIAGNOSTICS_ERRORS phase=write-stress codes=leak_profile,external-error-marker",
+            "BRATSK_WALLET_FAILURE phase=write-stress primary=error:external-error-marker",
         ]
         raw_lines.append("thread panicked: " + markers[3])
 
@@ -223,25 +334,48 @@ class KWalletWorkflowContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="bratsk-kwallet-workflow-") as directory:
             work = Path(directory)
-            filter_path = work / "report_filter.py"
-            filter_path.write_text(script, encoding="utf-8")
-            raw_path = work / "raw.log"
-            report_path = work / "report.log"
-            raw_path.write_text("\n".join(safe_lines + raw_lines) + "\n", encoding="utf-8")
-            completed = subprocess.run(
-                [sys.executable, str(filter_path), str(raw_path), str(report_path), "7"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            completed, report = _run_report_filter(work, script, safe_lines + raw_lines, "7")
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            report = report_path.read_text(encoding="utf-8")
             self.assertEqual(completed.stdout, "")
             self.assertEqual(report.splitlines(), expected)
             for marker in markers:
                 self.assertNotIn(marker, report)
-            for forbidden in ("raw=", "status=999", "functional=failed diagnostics=ok status=ok"):
+            for forbidden in (
+                "raw=",
+                "status=999",
+                "status=256",
+                "synthetic-phase",
+                "functional=failed diagnostics=ok status=ok",
+            ):
                 self.assertNotIn(forbidden, report)
+
+    def test_early_build_failure_report_contains_only_allowed_marker(self):
+        workflow = _read(WORKFLOW)
+        script = _extract_report_filter(workflow)
+        markers = [
+            "SYNTHETIC_RAW_COMPILER_MARKER",
+            "SYNTHETIC_COMPILER_SECRET_MARKER",
+            "SYNTHETIC_EXTRA_MARKER",
+        ]
+        with tempfile.TemporaryDirectory(prefix="bratsk-kwallet-workflow-") as directory:
+            work = Path(directory)
+            raw_lines = [
+                "error: could not compile bratsk-app " + markers[0],
+                "warning: " + markers[1],
+                "BUILD_FAILED",
+                "BUILD_FAILED " + markers[2],
+            ]
+            completed, report = _run_report_filter(work, script, raw_lines, "97")
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stdout, "")
+            self.assertEqual(report.splitlines(), ["BUILD_FAILED", "RESULT exit_code=97"])
+            for marker in markers:
+                self.assertNotIn(marker, report)
+
+            completed, report = _run_report_filter(work, script, [], "1")
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stdout, "")
+            self.assertEqual(report.splitlines(), ["RESULT exit_code=1"])
 
 
 if __name__ == "__main__":
