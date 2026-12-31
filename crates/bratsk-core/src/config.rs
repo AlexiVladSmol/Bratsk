@@ -1,6 +1,10 @@
+use std::collections::BTreeSet;
 use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -199,7 +203,7 @@ pub struct Config {
 }
 
 /// Текст ошибки TOML без строки исходника: в конфигурации есть пароль.
-fn toml_error(source: &str, err: &toml::de::Error) -> String {
+pub fn toml_error(source: &str, err: &toml::de::Error) -> String {
     let message = mask_quoted(err.message());
     let Some(span) = err.span() else {
         return format!("TOML: {message}");
@@ -244,6 +248,212 @@ fn mask_quoted(message: &str) -> String {
     out
 }
 
+/// Профили, прочитанные из файла импорта (пароли удалены).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportedProfiles {
+    pub profiles: Vec<ProxyProfile>,
+    /// Сколько полей `password` из файла проигнорировано.
+    pub ignored_passwords: usize,
+}
+
+/// Результат добавления импортированных профилей к существующим.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Добавленные профили с итоговыми уникальными именами и без паролей.
+    pub added: Vec<ProxyProfile>,
+    /// Профили, переименованные из-за конфликта имён: `(имя в файле, новое имя)`.
+    pub renamed: Vec<(String, String)>,
+    /// Сколько полей `password` было проигнорировано.
+    pub ignored_passwords: usize,
+}
+
+#[derive(Deserialize)]
+struct ProfilesImportFile {
+    #[serde(default)]
+    profiles: Vec<ProxyProfile>,
+}
+
+#[derive(Serialize)]
+struct ProfilesExportFile<'a> {
+    profiles: &'a [ProxyProfile],
+}
+
+static PROFILE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn validate_profile_list(profiles: &[ProxyProfile]) -> Result<()> {
+    for (i, p) in profiles.iter().enumerate() {
+        p.validate()?;
+        if profiles[..i].iter().any(|q| q.name == p.name) {
+            return Err(Error::Config(format!("профиль «{}» указан дважды", p.name)));
+        }
+    }
+    Ok(())
+}
+
+/// Сериализует профили в TOML без паролей.
+///
+/// Формат совместим с `bratsk.toml`: при переданном `listen` получается полная
+/// конфигурация с `[listen]` и `[[profiles]]`; без него — документ только с
+/// `[[profiles]]`, который можно вставить в `bratsk.toml` или `settings.toml`.
+/// Поле `password` не записывается ни при каком значении.
+pub fn export_profiles_toml(profiles: &[ProxyProfile], listen: Option<&ListenConfig>) -> Result<String> {
+    if profiles.is_empty() {
+        return Err(Error::Config("нет профилей для экспорта".into()));
+    }
+    let mut clean = profiles.to_vec();
+    for p in &mut clean {
+        p.password = None;
+    }
+    validate_profile_list(&clean)?;
+    if let Some(listen) = listen {
+        let cfg = Config { listen: listen.clone(), profiles: clean };
+        cfg.validate()?;
+        return toml::to_string_pretty(&cfg)
+            .map_err(|_| Error::Config("не удалось сериализовать профили".into()));
+    }
+    toml::to_string_pretty(&ProfilesExportFile { profiles: &clean })
+        .map_err(|_| Error::Config("не удалось сериализовать профили".into()))
+}
+
+/// Разбирает профили из экспорта Bratsk, `bratsk.toml` или `settings.toml`.
+///
+/// Пароли из файла не импортируются; ошибки TOML не раскрывают значения полей.
+pub fn import_profiles_toml(text: &str) -> Result<ImportedProfiles> {
+    let doc: ProfilesImportFile = toml::from_str(text).map_err(|e| Error::Config(toml_error(text, &e)))?;
+    if doc.profiles.is_empty() {
+        return Err(Error::Config("в файле импорта нет профилей".into()));
+    }
+    let mut profiles = doc.profiles;
+    let mut ignored_passwords = 0usize;
+    for p in &mut profiles {
+        if p.password.take().is_some() {
+            ignored_passwords += 1;
+        }
+        p.validate()?;
+    }
+    Ok(ImportedProfiles { profiles, ignored_passwords })
+}
+
+/// Добавляет импортированные профили к существующим без перезаписи.
+///
+/// Пароли из `imported` отбрасываются. Конфликты имён решаются суффиксом
+/// ` (2)`, ` (3)`, …; при ошибке проверки списки не изменяются.
+pub fn merge_imported_profiles(
+    existing: &mut Vec<ProxyProfile>,
+    imported: &[ProxyProfile],
+) -> Result<ImportReport> {
+    let mut clean = Vec::with_capacity(imported.len());
+    let mut ignored_passwords = 0usize;
+    for p in imported {
+        let mut p = p.clone();
+        if p.password.take().is_some() {
+            ignored_passwords += 1;
+        }
+        p.validate()?;
+        clean.push(p);
+    }
+    let mut used: BTreeSet<String> = existing.iter().map(|p| p.name.clone()).collect();
+    let mut added = Vec::with_capacity(clean.len());
+    let mut renamed = Vec::new();
+    for mut p in clean {
+        let original = p.name.clone();
+        if used.contains(&p.name) {
+            let mut suffix = 2u32;
+            loop {
+                let candidate = format!("{original} ({suffix})");
+                if !used.contains(&candidate) {
+                    p.name = candidate;
+                    break;
+                }
+                suffix = suffix
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Config("не удалось подобрать свободное имя профиля".into()))?;
+            }
+            renamed.push((original, p.name.clone()));
+        }
+        used.insert(p.name.clone());
+        added.push(p);
+    }
+    existing.extend(added.iter().cloned());
+    Ok(ImportReport { added, renamed, ignored_passwords })
+}
+
+fn write_text_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let Some(file_name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("некорректный путь файла {}", path.display()),
+        ));
+    };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        if !parent.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("каталог {} не существует", parent.display()),
+            ));
+        }
+    }
+    let seq = PROFILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{}.{}.{}.tmp", file_name.to_string_lossy(), std::process::id(), seq);
+    let tmp = match parent {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    let result = (|| -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(data)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = parent {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Атомарно записывает профили без паролей в файл, совместимый с `bratsk.toml`.
+pub fn write_profiles_file(
+    path: &Path,
+    profiles: &[ProxyProfile],
+    listen: Option<&ListenConfig>,
+) -> io::Result<()> {
+    let text = export_profiles_toml(profiles, listen)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    write_text_atomic(path, text.as_bytes())
+}
+
+/// Читает профили из файла импорта; пароли игнорируются.
+pub fn read_profiles_file(path: &Path) -> io::Result<ImportedProfiles> {
+    let bytes = fs::read(path).map_err(|e| {
+        io::Error::new(e.kind(), format!("не удалось прочитать файл профилей {}: {e}", path.display()))
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("файл профилей {} не является корректным UTF-8", path.display()),
+        )
+    })?;
+    import_profiles_toml(&text)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+}
+
 impl Config {
     pub fn from_toml(s: &str) -> Result<Self> {
         let cfg: Config = toml::from_str(s).map_err(|e| Error::Config(toml_error(s, &e)))?;
@@ -257,13 +467,22 @@ impl Config {
         Self::from_toml(&s)
     }
 
+    /// Экспортирует все профили без паролей в TOML, совместимый с `bratsk.toml`.
+    pub fn export_profiles_toml(&self) -> Result<String> {
+        export_profiles_toml(&self.profiles, Some(&self.listen))
+    }
+
+    /// Добавляет профили из TOML в конфигурацию без паролей и без перезаписи
+    /// существующих профилей.
+    pub fn import_profiles_toml(&mut self, text: &str) -> Result<ImportReport> {
+        let parsed = import_profiles_toml(text)?;
+        let mut report = merge_imported_profiles(&mut self.profiles, &parsed.profiles)?;
+        report.ignored_passwords = report.ignored_passwords.max(parsed.ignored_passwords);
+        Ok(report)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        for (i, p) in self.profiles.iter().enumerate() {
-            p.validate()?;
-            if self.profiles[..i].iter().any(|q| q.name == p.name) {
-                return Err(Error::Config(format!("профиль «{}» указан дважды", p.name)));
-            }
-        }
+        validate_profile_list(&self.profiles)?;
         self.profile(&self.listen.profile)?;
         Ok(())
     }

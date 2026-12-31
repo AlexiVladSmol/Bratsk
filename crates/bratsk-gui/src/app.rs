@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -782,7 +782,7 @@ impl BratskApp {
         let mut clicked = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
-            .max_height(ui.available_height() - 110.0)
+            .max_height((ui.available_height() - 160.0).max(80.0))
             .show(ui, |ui| {
                 for (i, p) in self.settings.profiles.iter().enumerate() {
                     let active = self.settings.active_profile.as_deref() == Some(&p.name);
@@ -872,7 +872,118 @@ impl BratskApp {
                     self.checks.insert(p.name, Check::Running(rx));
                 }
             }
+            if ui
+                .add_enabled(!self.settings.profiles.is_empty(), egui::Button::new("Экспорт…"))
+                .on_hover_text("Сохранить все профили в TOML без паролей (формат совместим с bratsk.toml)")
+                .on_disabled_hover_text("Нет профилей для экспорта")
+                .clicked()
+            {
+                self.pick_export_profiles();
+            }
+            if ui
+                .button("Импорт…")
+                .on_hover_text(
+                    "Добавить профили из bratsk.toml, settings.toml или экспорта Bratsk. \
+                     Пароли из файла не импортируются, совпадающие имена получают суффикс.",
+                )
+                .clicked()
+            {
+                self.pick_import_profiles();
+            }
         });
+    }
+
+    // ---------- импорт и экспорт профилей ----------
+
+    fn pick_export_profiles(&mut self) {
+        if self.settings.profiles.is_empty() {
+            self.notify("Нет профилей для экспорта", true);
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Экспорт профилей")
+            .add_filter("TOML", &["toml"])
+            .add_filter("Все файлы", &["*"])
+            .set_file_name("bratsk-profiles.toml");
+        let dir = bratsk_app::config_dir();
+        if dir.is_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else { return };
+        let path = if path.extension().is_none() { path.with_extension("toml") } else { path };
+        match self.export_profiles_to(&path) {
+            Ok(count) => self.notify(format!("Экспортировано профилей: {count} → {}", path.display()), false),
+            Err(e) => self.notify(e, true),
+        }
+    }
+
+    fn pick_import_profiles(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Импорт профилей")
+            .add_filter("TOML", &["toml"])
+            .add_filter("Все файлы", &["*"]);
+        let dir = bratsk_app::config_dir();
+        if dir.is_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        match self.import_profiles_from(&path) {
+            Ok(report) => {
+                let mut message = format!("Импортировано профилей: {}", report.added.len());
+                if !report.renamed.is_empty() {
+                    let renamed: Vec<String> =
+                        report.renamed.iter().map(|(from, to)| format!("«{from}» → «{to}»")).collect();
+                    message.push_str(&format!("; переименованы: {}", renamed.join(", ")));
+                }
+                if report.ignored_passwords > 0 {
+                    message.push_str(&format!(
+                        "; поля password из файла проигнорированы: {}",
+                        report.ignored_passwords
+                    ));
+                }
+                self.notify(message, false);
+            }
+            Err(e) => self.notify(e, true),
+        }
+    }
+
+    /// Экспортирует все профили в выбранный файл без паролей.
+    pub(crate) fn export_profiles_to(&mut self, path: &Path) -> Result<usize, String> {
+        if self.settings.profiles.is_empty() {
+            return Err("Нет профилей для экспорта".into());
+        }
+        self.settings
+            .export_profiles_to_file(path)
+            .map_err(|e| format!("Не удалось сохранить профили в {}: {e}", path.display()))?;
+        let count = self.settings.profiles.len();
+        info!("экспортировано профилей: {count} → {}", path.display());
+        Ok(count)
+    }
+
+    /// Импортирует профили из файла без паролей и сохраняет настройки.
+    /// При ошибке файла или проверки настройки не изменяются.
+    pub(crate) fn import_profiles_from(&mut self, path: &Path) -> Result<bratsk_core::ImportReport, String> {
+        let report = self
+            .settings
+            .import_profiles_from_file(path)
+            .map_err(|e| format!("Не удалось импортировать профили: {e}"))?;
+        self.removed.retain(|name| !report.added.iter().any(|p| &p.name == name));
+        for profile in &report.added {
+            self.checks.remove(&profile.name);
+        }
+        self.pending_external_start = None;
+        if self.selected.is_none() && self.form.is_none() {
+            if let Some(first) = report.added.first() {
+                if let Some(i) = self.settings.profiles.iter().position(|p| p.name == first.name) {
+                    self.selected = Some(i);
+                    self.form = Some(ProfileForm::from_profile(&self.settings.profiles[i]));
+                }
+            }
+        }
+        if !report.added.is_empty() && self.save_settings() {
+            info!("импортировано профилей: {}", report.added.len());
+        }
+        Ok(report)
     }
 
     // ---------- редактор профиля ----------
