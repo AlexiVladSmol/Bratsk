@@ -323,6 +323,46 @@ impl LogFilter {
     }
 }
 
+/// Признаки текущего списка строк журнала, по которым окно понимает, что кэш
+/// отфильтрованных индексов устарел. Штатные изменения списка — добавление в
+/// конец, удаление старых строк при переполнении и очистка — меняют хотя бы
+/// одно из этих значений; само содержимое строк при этом не просматривается.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogLinesStamp {
+    log_seq: u64,
+    len: usize,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+}
+
+impl LogLinesStamp {
+    fn new(lines: &[LogLine], log_seq: u64) -> Self {
+        Self {
+            log_seq,
+            len: lines.len(),
+            first_seq: lines.first().map(|line| line.seq),
+            last_seq: lines.last().map(|line| line.seq),
+        }
+    }
+}
+
+/// Кэш отфильтрованных индексов строк журнала для текущих фильтра, поиска и
+/// состояния списка. Хранится в данных egui, чтобы не пересчитывать строки и
+/// не понижать регистр сообщений на каждом кадре.
+#[derive(Clone)]
+struct LogViewCache {
+    stamp: LogLinesStamp,
+    filter: LogFilter,
+    search: String,
+    rows: Arc<Vec<usize>>,
+}
+
+impl LogViewCache {
+    fn matches(&self, stamp: LogLinesStamp, filter: LogFilter, search: &str) -> bool {
+        self.stamp == stamp && self.filter == filter && self.search == search
+    }
+}
+
 pub struct BratskApp {
     engine: Arc<Engine>,
     shutdown: Arc<ShutdownController>,
@@ -1435,21 +1475,42 @@ impl BratskApp {
         });
         ui.separator();
 
-        let search = self.log_search.to_lowercase();
-        let filter = self.log_filter;
-        let rows: Vec<&LogLine> = self
-            .log_lines
-            .iter()
-            .filter(|l| filter.shows(l.level))
-            .filter(|l| search.is_empty() || l.message.to_lowercase().contains(&search))
-            .collect();
+        let cache_id = egui::Id::unique("bratsk.log_panel.view_cache");
+        let stamp = LogLinesStamp::new(&self.log_lines, self.log_seq);
+        let cached = ui.ctx().data(|data| data.get_temp::<Arc<LogViewCache>>(cache_id));
+        let rows = match cached.filter(|cache| cache.matches(stamp, self.log_filter, &self.log_search)) {
+            Some(cache) => Arc::clone(&cache.rows),
+            None => {
+                let search = self.log_search.to_lowercase();
+                let filter = self.log_filter;
+                let rows = Arc::new(
+                    self.log_lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| filter.shows(l.level))
+                        .filter(|(_, l)| search.is_empty() || l.message.to_lowercase().contains(&search))
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>(),
+                );
+                let cache = Arc::new(LogViewCache {
+                    stamp,
+                    filter,
+                    search: self.log_search.clone(),
+                    rows: Arc::clone(&rows),
+                });
+                ui.ctx().data_mut(|data| data.insert_temp(cache_id, cache));
+                rows
+            }
+        };
+        let log_lines = &self.log_lines;
         let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show_rows(
             ui,
             row_h,
             rows.len(),
             |ui, range| {
-                for l in &rows[range] {
+                for &index in &rows[range] {
+                    let l = &log_lines[index];
                     let color = match l.level {
                         Level::ERROR => palette.error,
                         Level::WARN => palette.warning,
