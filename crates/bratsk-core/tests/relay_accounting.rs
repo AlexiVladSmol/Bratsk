@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bratsk_core::dialer::{DialFuture, Dialer, DirectDialer};
 use bratsk_core::inbound::LocalProxy;
-use bratsk_core::relay::{Stats, StatsSnapshot};
+use bratsk_core::relay::{Stats, StatsSnapshot, TransferRate};
 use bratsk_core::{ProxyKind, ProxyProfile, Upstream};
 use common::*;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -1699,6 +1699,55 @@ async fn protected_proxy_keeps_current_nested_tls_split_and_counts() {
 
         proxy_task.abort();
         drop(ca_file);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn speed_reflects_interval_traffic_and_resets_to_zero_when_idle() {
+    bounded(async {
+        const UP: &[u8] = b"speed-up-payload-20b";
+        const DOWN: &[u8] = b"speed-down-response";
+
+        for upstream_kind in UpstreamKind::all() {
+            for inbound in Inbound::all() {
+                let upstream = spawn_upstream(upstream_kind).await;
+                let (origin, origin_task) = origin_server_first(UP, DOWN).await;
+                let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+
+                let t0 = Instant::now();
+                assert_eq!(h.stats.speed_at(t0), TransferRate::default());
+
+                let mut c = open_tunnel(h.local, origin, inbound).await;
+                let mut down = vec![0u8; DOWN.len()];
+                tokio::time::timeout(STEP, c.read_exact(&mut down)).await.expect("чтение ответа").unwrap();
+                assert_eq!(down, DOWN);
+                c.write_all(UP).await.unwrap();
+                c.shutdown().await.unwrap();
+                let mut eof = Vec::new();
+                tokio::time::timeout(STEP, c.read_to_end(&mut eof))
+                    .await
+                    .expect("EOF после закрытия")
+                    .unwrap();
+                assert!(eof.is_empty());
+                tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+                wait_active(&h.stats, 0).await;
+
+                assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+                assert_eq!(
+                    h.stats.speed_at(t0 + Duration::from_secs(1)),
+                    TransferRate { up: UP.len() as u64, down: DOWN.len() as u64 },
+                    "{upstream_kind:?}/{inbound:?}"
+                );
+                assert_eq!(
+                    h.stats.speed_at(t0 + Duration::from_secs(2)),
+                    TransferRate::default(),
+                    "без трафика между замерами скорость должна обнулиться: {upstream_kind:?}/{inbound:?}"
+                );
+                drop(c);
+                h.stop().await;
+            }
+        }
     })
     .await;
 }

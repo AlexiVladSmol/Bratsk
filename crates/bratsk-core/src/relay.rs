@@ -757,4 +757,83 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn speed_is_zero_until_an_interval_with_traffic_is_measured() {
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        // Первое обращение задаёт опорную точку и не считает накопленные ранее байты.
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+
+        stats.add_bytes(1500, 600);
+        assert_eq!(stats.speed_at(t0 + Duration::from_millis(500)), TransferRate { up: 3000, down: 1200 });
+
+        // Следующий интервал считается только по новым байтам, а не по сумме.
+        stats.add_bytes(500, 0);
+        assert_eq!(stats.speed_at(t0 + Duration::from_millis(1500)), TransferRate { up: 500, down: 0 });
+
+        // Без нового трафика скорость падает до нуля, суммарные счётчики сохраняются.
+        assert_eq!(stats.speed_at(t0 + Duration::from_millis(2500)), TransferRate::default());
+        assert_eq!(stats.snapshot().bytes_up, 2000);
+        assert_eq!(stats.snapshot().bytes_down, 600);
+    }
+
+    #[test]
+    fn speed_zero_elapsed_keeps_previous_rate_and_accumulates_bytes() {
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+
+        stats.add_bytes(1000, 0);
+        let first = stats.speed_at(t0 + Duration::from_secs(1));
+        assert_eq!(first, TransferRate { up: 1000, down: 0 });
+
+        // Повтор в ту же отметку не делит на ноль и сохраняет последнюю скорость.
+        stats.add_bytes(250, 500);
+        assert_eq!(stats.speed_at(t0 + Duration::from_secs(1)), first);
+
+        // Накопленные за нулевой интервал байты попадают в следующий интервал.
+        assert_eq!(stats.speed_at(t0 + Duration::from_secs(2)), TransferRate { up: 250, down: 500 });
+    }
+
+    #[test]
+    fn speed_handles_counter_overflow_and_reset() {
+        assert_eq!(counter_delta(10, 25), 15);
+        assert_eq!(counter_delta(25, 25), 0);
+        assert_eq!(counter_delta(1_000_000, 1_000), 0, "сброс не должен давать огромную дельту");
+        assert_eq!(counter_delta(u64::MAX - 9, 5), 15, "перенос через границу u64");
+        assert_eq!(counter_delta(1u64 << 63, 0), 0, "ровно половина диапазона считается сбросом");
+
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        stats.bytes_up.store(u64::MAX - 999, Ordering::Relaxed);
+        stats.bytes_down.store(1_000_000, Ordering::Relaxed);
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+
+        // up: (MAX-999) + 1000 = 0 (перенос) → дельта 1000.
+        // down: сброс 1_000_000 → 1000 → дельта 0, без фиктивного всплеска.
+        stats.bytes_up.fetch_add(1000, Ordering::Relaxed);
+        stats.bytes_down.store(1000, Ordering::Relaxed);
+        assert_eq!(stats.speed_at(t0 + Duration::from_secs(1)), TransferRate { up: 1000, down: 0 });
+
+        // После сброса и переноса опорная точка обновлена: новые байты снова считаются.
+        stats.bytes_up.fetch_add(250, Ordering::Relaxed);
+        stats.bytes_down.fetch_add(500, Ordering::Relaxed);
+        assert_eq!(stats.speed_at(t0 + Duration::from_secs(2)), TransferRate { up: 250, down: 500 });
+    }
+
+    #[test]
+    fn rate_calculation_saturates_and_handles_zero_inputs() {
+        assert_eq!(rate_per_second(0, Duration::from_secs(1)), 0);
+        assert_eq!(rate_per_second(1000, Duration::ZERO), 0);
+        assert_eq!(rate_per_second(1500, Duration::from_millis(500)), 3000);
+        assert_eq!(rate_per_second(u64::MAX, Duration::from_nanos(1)), u64::MAX);
+
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+        stats.bytes_up.store(u64::MAX, Ordering::Relaxed);
+        stats.bytes_down.store(0, Ordering::Relaxed);
+        assert_eq!(stats.speed_at(t0 + Duration::from_nanos(1)), TransferRate { up: u64::MAX, down: 0 });
+    }
 }

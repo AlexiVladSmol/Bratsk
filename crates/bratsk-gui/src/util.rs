@@ -38,4 +38,14 @@ mod tests {
         assert_eq!(bytes(5 * 1024 * 1024), "5,0 МБ");
         assert_eq!(uptime(Duration::from_secs(3725)), "1:02:05");
     }
+
+    #[test]
+    fn formats_rates_with_per_second_suffix() {
+        assert_eq!(rate(0), "0 Б/с");
+        assert_eq!(rate(1023), "1023 Б/с");
+        assert_eq!(rate(1024), "1,0 КБ/с");
+        assert_eq!(rate(1536), "1,5 КБ/с");
+        assert_eq!(rate(5 * 1024 * 1024), "5,0 МБ/с");
+        assert_eq!(rate(1024 * 1024 * 1024), "1,0 ГБ/с");
+    }
 }
