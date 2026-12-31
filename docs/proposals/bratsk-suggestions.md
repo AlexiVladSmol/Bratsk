@@ -25,9 +25,9 @@
 
 ### 1.2. Объединить жизненный цикл прокси в `bratsk-cli` и `bratsk-app::Engine`
 - **Где:** `crates/bratsk-cli/Cargo.toml`, `crates/bratsk-cli/src/main.rs`, `crates/bratsk-app/src/engine.rs`
-- **Суть:** `bratsk-cli` не зависит от `bratsk-app` и вручную дублирует `make_dialer`, `report_recovery`, `SystemChanges::begin`, подмену `is_unspecified()`, сборку `SystemProxyState`, `LocalProxy::new` и откат. Из-за этого правки жизненного цикла (B03, B04) приходится поддерживать в двух местах.
+- **Исходная суть:** `bratsk-cli` не зависит от `bratsk-app` и вручную дублирует `make_dialer`, `report_recovery`, `SystemChanges::begin`, подмену `is_unspecified()`, сборку `SystemProxyState`, `LocalProxy::new` и откат. Из-за этого правки жизненного цикла (B03, B04) приходится поддерживать в двух местах.
 - **Идея:** выделить общий `SessionRunner` (или подключить `bratsk-cli` к `bratsk-app` через Cargo features без GUI-зависимостей), чтобы на этапе 4 не дублировать ещё более сложный сценарий поднятия/отката TUN.
-- **Статус:** не реализовано, issue #53. Дублирование в `bratsk-cli` сохраняется.
+- **Статус:** не реализовано, issue #53. Дублирование `make_dialer`, `report_recovery`, `SystemChanges::begin`, сборки `SystemProxyState`, `LocalProxy::new` и отката в `bratsk-cli` сохраняется; подмена wildcard-адреса для системного прокси уже вынесена в общий `bratsk_core::inbound::system_proxy_addr`, используемый и CLI, и `Engine`.
 
 ### 1.3. Разделить профиль и секреты на уровне типов (дубли дефолтов уже убраны)
 - **Где:** `crates/bratsk-core/src/config.rs`, `crates/bratsk-app/src/settings.rs`
