@@ -7,9 +7,11 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
+#[cfg(unix)]
+use bratsk_core::write_text_atomic;
 use bratsk_core::{
     export_profiles_toml, import_profiles_toml, merge_imported_profiles, read_profiles_file,
-    write_profiles_file, write_text_atomic, Config, ListenConfig, ProxyKind, ProxyProfile,
+    write_profiles_file, Config, ListenConfig, ProxyKind, ProxyProfile,
 };
 
 const SECRET_OFFICE: &str = "synthetic-69-office-secret";
