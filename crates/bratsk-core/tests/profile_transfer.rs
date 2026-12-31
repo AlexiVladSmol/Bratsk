@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use bratsk_core::{
     export_profiles_toml, import_profiles_toml, merge_imported_profiles, read_profiles_file,
-    write_profiles_file, Config, ListenConfig, ProxyKind, ProxyProfile,
+    write_profiles_file, write_text_atomic, Config, ListenConfig, ProxyKind, ProxyProfile,
 };
 
 const SECRET_OFFICE: &str = "synthetic-69-office-secret";
@@ -370,4 +370,62 @@ fn write_profiles_file_reports_errors_and_keeps_existing_destination() {
     let err = export_profiles_toml(&[invalid], None).unwrap_err().to_string();
     assert!(err.contains("адрес"), "{err}");
     assert_no_secret(&err, "ошибка проверки при экспорте");
+}
+
+#[test]
+fn read_profiles_file_enforces_size_limit_at_boundary() {
+    const MAX: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = "[[profiles]]\nname = \"limit\"\nkind = \"http\"\nhost = \"127.0.0.1\"\nport = 3128\n# ";
+    let exact = dir.path().join("exact.toml");
+    let mut text = String::from(prefix);
+    text.push_str(&"a".repeat(MAX - text.len()));
+    assert_eq!(text.len(), MAX);
+    fs::write(&exact, &text).unwrap();
+
+    let imported = read_profiles_file(&exact).unwrap();
+    assert_eq!(imported.ignored_passwords, 0);
+    assert_eq!(imported.profiles.len(), 1);
+    assert_eq!(imported.profiles[0].name, "limit");
+
+    let over = dir.path().join("over.toml");
+    let mut too_big = text;
+    too_big.push('a');
+    assert_eq!(too_big.len(), MAX + 1);
+    fs::write(&over, &too_big).unwrap();
+    let err = read_profiles_file(&over).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+    let message = err.to_string();
+    assert!(message.contains("слишком большой"), "{message}");
+    assert!(message.contains(&MAX.to_string()), "{message}");
+    assert!(message.contains("over.toml"), "{message}");
+}
+
+#[cfg(unix)]
+#[test]
+fn write_text_atomic_replaces_symlink_destination_without_touching_target() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim.toml");
+    fs::write(&victim, b"victim-content").unwrap();
+    let link = dir.path().join("config.toml");
+    symlink(&victim, &link).unwrap();
+
+    write_text_atomic(&link, b"replacement-content").unwrap();
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"victim-content",
+        "запись не должна следовать по символической ссылке в её цель"
+    );
+    let meta = fs::symlink_metadata(&link).unwrap();
+    assert!(meta.file_type().is_file(), "на месте ссылки должен появиться обычный файл");
+    assert_eq!(fs::read(&link).unwrap(), b"replacement-content");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let mut names: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["config.toml", "victim.toml"], "временные файлы должны быть удалены");
 }

@@ -403,3 +403,144 @@ fn import_errors_leave_config_unchanged_and_do_not_leak_secrets() {
     assert_eq!(fs::read_to_string(&bad_config).unwrap(), bad_text, "файл конфигурации не должен меняться");
     assert_no_import_secrets(&combined(&out), "некорректная конфигурация");
 }
+
+#[test]
+fn import_rejects_oversized_file_and_leaves_config_unchanged() {
+    const MAX: usize = 1024 * 1024;
+    let dir = TempDir::new("import-too-big");
+    let config = dir.path().join("bratsk.toml");
+    let initial = minimal_dest_config();
+    fs::write(&config, &initial).unwrap();
+    let input = dir.path().join("too-big.toml");
+    let mut text =
+        String::from("[[profiles]]\nname = \"huge\"\nkind = \"http\"\nhost = \"127.0.0.1\"\nport = 3128\n# ");
+    text.push_str(&"a".repeat(MAX + 1 - text.len()));
+    assert_eq!(text.len(), MAX + 1);
+    fs::write(&input, text).unwrap();
+
+    let out = run_cli(&["import", "--config", config.to_str().unwrap(), "--input", input.to_str().unwrap()]);
+    assert!(!out.status.success(), "слишком большой файл импорта должен отклоняться");
+    let text = combined(&out);
+    assert!(text.contains("слишком большой"), "{text}");
+    assert!(text.contains(&MAX.to_string()), "{text}");
+    assert!(!text.contains(EXISTING_SECRET), "ошибка раскрыла существующий пароль:\n{text}");
+    assert_no_import_secrets(&text, "ошибка размера файла");
+    assert_eq!(fs::read_to_string(&config).unwrap(), initial, "конфигурация не должна меняться");
+    let hidden: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert!(hidden.is_empty(), "остались временные файлы: {hidden:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn import_replaces_config_symlink_without_modifying_target() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = TempDir::new("import-symlink");
+    let victim = dir.path().join("victim.toml");
+    let initial = minimal_dest_config();
+    fs::write(&victim, &initial).unwrap();
+    let config = dir.path().join("bratsk.toml");
+    symlink(&victim, &config).unwrap();
+    let input = dir.path().join("input.toml");
+    fs::write(
+        &input,
+        "[[profiles]]\nname = \"added\"\nkind = \"http\"\nhost = \"added.invalid\"\nport = 3128\n",
+    )
+    .unwrap();
+
+    let out = assert_success(
+        run_cli(&["import", "--config", config.to_str().unwrap(), "--input", input.to_str().unwrap()]),
+        "import через ссылку конфигурации",
+    );
+    let text = combined(&out);
+    assert!(!text.contains(EXISTING_SECRET), "{text}");
+    assert_no_import_secrets(&text, "вывод import через ссылку");
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        initial,
+        "цель символической ссылки не должна изменяться"
+    );
+    let meta = fs::symlink_metadata(&config).unwrap();
+    assert!(meta.file_type().is_file(), "конфигурация должна стать обычным файлом");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let cfg = Config::load(&config).unwrap();
+    let names: Vec<&str> = cfg.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["existing", "added"]);
+    assert_eq!(cfg.profiles[0].password.as_deref(), Some(EXISTING_SECRET));
+    assert!(cfg.profiles[1].password.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn import_does_not_follow_predictable_temp_symlinks() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+
+    let dir = TempDir::new("import-temp-symlink");
+    let config = dir.path().join("bratsk.toml");
+    fs::write(&config, minimal_dest_config()).unwrap();
+    let victim = dir.path().join("victim.toml");
+    fs::write(&victim, "victim-must-stay").unwrap();
+    let input = dir.path().join("input.pipe");
+    let status = Command::new("mkfifo").arg(&input).status().expect("для проверки нужен mkfifo (Unix)");
+    assert!(status.success(), "mkfifo не создал {}", input.display());
+
+    let child = Command::new(env!("CARGO_BIN_EXE_bratsk-cli"))
+        .args(["import", "--config", config.to_str().unwrap(), "--input", input.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("не удалось запустить bratsk-cli");
+    let pid = child.id();
+    // Занять оба предсказуемых имени: прежнее `.tmp` и новое `.0.tmp`.
+    let legacy_tmp = dir.path().join(format!(".bratsk.toml.{pid}.tmp"));
+    let seq_tmp = dir.path().join(format!(".bratsk.toml.{pid}.0.tmp"));
+    symlink(&victim, &legacy_tmp).unwrap();
+    symlink(&victim, &seq_tmp).unwrap();
+
+    // Процесс блокируется на чтении FIFO уже после загрузки конфигурации, но до
+    // записи, поэтому ссылки гарантированно созданы до попытки записи.
+    let mut pipe = fs::OpenOptions::new().write(true).open(&input).unwrap();
+    pipe.write_all(
+        b"[[profiles]]\nname = \"added\"\nkind = \"http\"\nhost = \"added.invalid\"\nport = 3128\n",
+    )
+    .unwrap();
+    drop(pipe);
+
+    let output = child.wait_with_output().unwrap();
+    let text = combined(&output);
+    assert!(output.status.success(), "import завершился ошибкой:\n{text}");
+    assert!(!text.contains(EXISTING_SECRET), "{text}");
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "victim-must-stay",
+        "запись прошла по существующей временной символической ссылке"
+    );
+    assert!(fs::symlink_metadata(&legacy_tmp).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(&seq_tmp).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(&config).unwrap().file_type().is_file());
+    let cfg = Config::load(&config).unwrap();
+    let names: Vec<&str> = cfg.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["existing", "added"]);
+}
+
+#[test]
+fn export_to_file_matches_stdout_format() {
+    let dir = TempDir::new("export-equal");
+    let config = dir.path().join("bratsk.toml");
+    fs::write(&config, source_config()).unwrap();
+
+    let stdout = assert_success(run_cli(&["export", "--config", config.to_str().unwrap()]), "export stdout");
+    let stdout = String::from_utf8(stdout.stdout).unwrap();
+    let output_path = dir.path().join("export.toml");
+    assert_success(
+        run_cli(&["export", "--config", config.to_str().unwrap(), "--output", output_path.to_str().unwrap()]),
+        "export file",
+    );
+    assert_eq!(fs::read_to_string(&output_path).unwrap(), stdout);
+}

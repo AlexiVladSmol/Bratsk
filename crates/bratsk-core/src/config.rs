@@ -579,4 +579,42 @@ mod tests {
         let s = SAMPLE.replace("profile = \"squid\"", "profile = \"nope\"");
         assert!(Config::from_toml(&s).is_err());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_text_atomic_skips_preexisting_temp_symlinks_and_gives_up_safely() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"victim").unwrap();
+        let target = dir.path().join("config.toml");
+        std::fs::write(&target, b"old").unwrap();
+        let tmp_name = |seq: u64| dir.path().join(format!(".config.toml.{}.{seq}.tmp", std::process::id()));
+
+        // Первое предсказуемое имя занято ссылкой: запись должна взять следующее.
+        let first = PROFILE_TMP_SEQ.load(Ordering::Relaxed);
+        symlink(&victim, tmp_name(first)).unwrap();
+        write_text_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(
+            std::fs::symlink_metadata(tmp_name(first)).unwrap().file_type().is_symlink(),
+            "существующая ссылка не должна удаляться или перезаписываться"
+        );
+
+        // Если заняты все 16 допустимых имён, ошибка не меняет цель и ссылки.
+        std::fs::write(&target, b"old-2").unwrap();
+        let start = PROFILE_TMP_SEQ.load(Ordering::Relaxed);
+        for i in 0..16 {
+            symlink(&victim, tmp_name(start + i)).unwrap();
+        }
+        let err = write_text_atomic(&target, b"never").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-2");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        for i in 0..16 {
+            assert!(std::fs::symlink_metadata(tmp_name(start + i)).unwrap().file_type().is_symlink());
+        }
+    }
 }

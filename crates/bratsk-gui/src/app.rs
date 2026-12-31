@@ -7089,6 +7089,45 @@ mod profile_transfer_tests {
         assert!(err.contains("Нет профилей"), "{err}");
         assert!(!empty_path.exists());
     }
+
+    #[test]
+    fn import_surfaces_background_save_failure_instead_of_success() {
+        let rt = runtime();
+        let dir = TempDir::new("profile-save-fail");
+        let settings_path = dir.path().join("settings.toml");
+        let store = Arc::new(MemoryStore::default());
+        let mut settings = Settings {
+            listen: "127.0.0.1:19090".parse().unwrap(),
+            active_profile: Some("keep".into()),
+            profiles: vec![profile("keep", "10.0.0.5", 3128, Some(EXISTING_SECRET))],
+            ..Settings::default()
+        };
+        settings.secret_load_errors.insert("keep".into(), "synthetic-69-locked-store".into());
+        let mut app = build_app(&rt, &dir, settings, store.clone());
+
+        let import_path = dir.path().join("import.toml");
+        std::fs::write(
+            &import_path,
+            "[[profiles]]\nname = \"home\"\nkind = \"http\"\nhost = \"198.51.100.10\"\nport = 3128\n",
+        )
+        .unwrap();
+        let report = app.import_profiles_from(&import_path).unwrap();
+        assert_eq!(report.added.len(), 1);
+        assert_eq!(app.settings.profiles.len(), 2);
+        // pick_import_profiles показывает успех сразу после возврата Ok; более
+        // поздний отказ фонового сохранения обязан заменить это уведомление.
+        app.notify(format!("Импортировано профилей: {}", report.added.len()), false);
+
+        let saver = app.existing_saver().expect("импорт должен запустить фоновое сохранение");
+        assert!(saver.wait_idle(Duration::from_secs(5)), "очередь сохранения не опустела");
+        app.poll();
+        let (message, is_error, _) = app.notice.clone().expect("ошибка сохранения должна быть видна");
+        assert!(is_error, "ошибка сохранения не должна заменяться успехом: {message}");
+        assert!(message.contains("Не удалось сохранить настройки"), "{message}");
+        assert!(!message.contains(EXISTING_SECRET), "уведомление раскрыло секрет: {message}");
+        assert!(!settings_path.exists(), "ошибочное сохранение не должно создавать settings.toml");
+        assert_eq!(app.settings.profiles[1].name, "home", "профиль остаётся только в памяти");
+    }
 }
 
 #[cfg(test)]

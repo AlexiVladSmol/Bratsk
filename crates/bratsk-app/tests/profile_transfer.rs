@@ -276,3 +276,28 @@ fn imported_profile_does_not_inherit_stale_store_secret() {
     let text = fs::read_to_string(&path).unwrap();
     assert_no_secret(&text, "файл после очистки устаревшего секрета");
 }
+
+#[test]
+fn settings_import_from_file_rejects_oversized_file_without_changes() {
+    const MAX: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("too-big.toml");
+    let mut text =
+        String::from("[[profiles]]\nname = \"huge\"\nkind = \"http\"\nhost = \"127.0.0.1\"\nport = 3128\n# ");
+    text.push_str(&"a".repeat(MAX + 1 - text.len()));
+    assert_eq!(text.len(), MAX + 1);
+    fs::write(&path, text).unwrap();
+
+    let mut settings = Settings {
+        active_profile: Some("keep".into()),
+        profiles: vec![profile("keep", "10.0.0.5", 3128, Some(EXISTING_SECRET))],
+        ..Settings::default()
+    };
+    let before = settings.clone();
+    let err = settings.import_profiles_from_file(&path).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+    let message = err.to_string();
+    assert!(message.contains("слишком большой"), "{message}");
+    assert_no_secret(&message, "ошибка размера файла");
+    assert_eq!(settings, before);
+}
