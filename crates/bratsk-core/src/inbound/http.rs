@@ -22,7 +22,7 @@ use crate::error::{Error, Result};
 use crate::httputil::{
     connection_options, is_connection_option, is_hop_header, read_head, trim_ows, ReadHeadError,
 };
-use crate::relay::{relay_tunnel_with_stats_split, relay_with_stats, write_all_up, Stats};
+use crate::relay::{relay_tunnel_with_stats_split, relay_with_stats_detailed, write_all_up, Stats};
 use crate::target::TargetAddr;
 use crate::upstream::Upstream;
 
@@ -238,12 +238,21 @@ pub(super) async fn serve(mut c: TcpStream, peer: SocketAddr, up: &Upstream, sta
             return Err(e);
         }
     };
-    write_all_up(&mut server, &out, stats).await?;
-    write_all_up(&mut server, &rest, stats).await?;
+    let (out_written, result) = write_all_up(&mut server, &out, stats).await;
+    if let Err(e) = result {
+        log_closed(peer, &target, out_written, 0);
+        return Err(e.into());
+    }
+    let (rest_written, result) = write_all_up(&mut server, &rest, stats).await;
+    if let Err(e) = result {
+        log_closed(peer, &target, out_written + rest_written, 0);
+        return Err(e.into());
+    }
     info!("{peer} → {target} [{method} http] через «{}»", up.profile().name);
-    let (u, d) = relay_with_stats(&mut c, &mut server, stats).await?;
-    let up_bytes = u + out.len() as u64 + rest.len() as u64;
+    let (u, d, result) = relay_with_stats_detailed(&mut c, &mut server, stats).await;
+    let up_bytes = out_written + rest_written + u;
     log_closed(peer, &target, up_bytes, d);
+    result?;
     Ok(())
 }
 

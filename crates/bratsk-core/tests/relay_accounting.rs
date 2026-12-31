@@ -7,13 +7,14 @@
 
 mod common;
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bratsk_core::dialer::{DialFuture, Dialer, DirectDialer};
-use bratsk_core::inbound::LocalProxy;
+use bratsk_core::inbound::{LocalProxy, GRACEFUL_DRAIN_TIMEOUT};
 use bratsk_core::relay::{Stats, StatsSnapshot, TransferRate};
 use bratsk_core::{ProxyKind, ProxyProfile, Upstream};
 use common::*;
@@ -379,6 +380,86 @@ async fn origin_for_cancel(up: &'static [u8], down: &'static [u8]) -> (SocketAdd
     (addr, task)
 }
 
+/// Цель для проверки ограниченного drain: обменивается частью данных до
+/// остановки, затем по сигналу дочитывает оставшиеся байты клиента до EOF
+/// (полузакрытие) и отвечает.
+async fn origin_for_drain_completion(
+    up_before: &'static [u8],
+    down_before: &'static [u8],
+    up_after: &'static [u8],
+    down_after: &'static [u8],
+) -> (SocketAddr, oneshot::Receiver<()>, oneshot::Sender<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(down_before).await.unwrap();
+        let mut got = vec![0u8; up_before.len()];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, up_before, "искажение данных до остановки");
+        ready_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        let mut tail = Vec::new();
+        s.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, up_after, "искажение данных после остановки");
+        s.write_all(down_after).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut drain = Vec::new();
+        let _ = s.read_to_end(&mut drain).await;
+    });
+    (addr, ready_rx, release_tx, task)
+}
+
+/// Цель, ожидающая полузакрытие клиента до остановки прокси: подтверждает
+/// получение EOF, затем по сигналу отправляет ответ в оставшемся направлении.
+async fn origin_for_half_close_before_shutdown(
+    up: &'static [u8],
+    down: &'static [u8],
+) -> (SocketAddr, oneshot::Receiver<()>, oneshot::Sender<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, up, "искажение данных до полузакрытия клиента");
+        ready_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        s.write_all(down).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut drain = Vec::new();
+        let _ = s.read_to_end(&mut drain).await;
+    });
+    (addr, ready_rx, release_tx, task)
+}
+
+/// Ждёт, пока слушатель локального прокси перестанет принимать подключения.
+/// Используется, чтобы убедиться, что отмена уже обработана, пока активная
+/// сессия ещё находится в окне штатного завершения.
+///
+/// Закрытый loopback-порт на Windows может отвечать отказом дольше окна
+/// drain (1 с), поэтому таймаут попытки подключения без установленного
+/// соединения тоже считается признаком остановки слушателя: открытый
+/// локальный слушатель завершает рукопожатие почти мгновенно.
+async fn wait_listener_stopped(local: SocketAddr) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(local)).await {
+            Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(s)) => drop(s),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "локальный прокси продолжает принимать новые подключения после отмены"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Upstream для обычного HTTP: принимает переписанный запрос и чисто отвечает.
 async fn ordinary_upstream_ok(
     kind: UpstreamKind,
@@ -407,6 +488,40 @@ async fn ordinary_upstream_ok(
         let _ = s.read_to_end(&mut drain).await;
     });
     (addr, seen_rx, task)
+}
+
+/// Upstream для обычного HTTP: принимает переписанный запрос, ждёт сигнала,
+/// затем отдаёт полный ответ и штатно закрывает соединение.
+async fn ordinary_upstream_deferred(
+    kind: UpstreamKind,
+    response: &'static [u8],
+    rest_len: usize,
+) -> (SocketAddr, oneshot::Receiver<(Vec<u8>, Vec<u8>)>, oneshot::Sender<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let profile_kind = kind.profile_kind();
+    let task = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut s = match profile_kind {
+            ProxyKind::Http => s,
+            ProxyKind::Socks5 => accept_mock_tunnel(s, ProxyKind::Socks5).await,
+        };
+        let head = read_head_from(&mut s).await;
+        let mut tail = vec![0u8; rest_len];
+        if rest_len != 0 {
+            s.read_exact(&mut tail).await.unwrap();
+        }
+        let _ = seen_tx.send((head, tail));
+        release_rx.await.unwrap();
+        s.write_all(response).await.unwrap();
+        s.flush().await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut drain = Vec::new();
+        let _ = s.read_to_end(&mut drain).await;
+    });
+    (addr, seen_rx, release_tx, task)
 }
 
 /// Upstream для обычного HTTP: принимает переписанный запрос, отдаёт часть
@@ -822,6 +937,314 @@ async fn cancellation_of_pending_handshake_releases_session_without_failure() {
             StatsSnapshot { active: 0, total: 1, failed: 0, bytes_up: 0, bytes_down: 0 }
         );
         assert!(logs.warnings().is_empty(), "{:?}", logs.warnings());
+        drop(c);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn graceful_drain_allows_active_tunnel_to_finish_with_half_close() {
+    bounded(async {
+        const UP_BEFORE: &[u8] = b"drain-up-before";
+        const DOWN_BEFORE: &[u8] = b"drain-down-before";
+        const UP_AFTER: &[u8] = b"drain-up-after";
+        const DOWN_AFTER: &[u8] = b"drain-down-after";
+        let (logs, _guard) = capture();
+
+        for inbound in Inbound::all() {
+            logs.clear();
+            let upstream = spawn_upstream(UpstreamKind::Http).await;
+            let (origin, ready_rx, release_tx, origin_task) =
+                origin_for_drain_completion(UP_BEFORE, DOWN_BEFORE, UP_AFTER, DOWN_AFTER).await;
+            let mut h = start_local(ProxyKind::Http, upstream).await;
+
+            let mut c = open_tunnel(h.local, origin, inbound).await;
+            let mut down = vec![0u8; DOWN_BEFORE.len()];
+            tokio::time::timeout(STEP, c.read_exact(&mut down)).await.unwrap().unwrap();
+            assert_eq!(down, DOWN_BEFORE, "{inbound:?}");
+            c.write_all(UP_BEFORE).await.unwrap();
+            tokio::time::timeout(STEP, ready_rx).await.expect("цель не получила данные до отмены").unwrap();
+            wait_active(&h.stats, 1).await;
+
+            h.token.cancel();
+            wait_listener_stopped(h.local).await;
+            // Соединение, оставшееся активным в момент отмены, должно штатно
+            // завершиться в пределах drain-окна, включая полузакрытие клиента.
+            release_tx.send(()).unwrap();
+            c.write_all(UP_AFTER).await.unwrap();
+            c.shutdown().await.unwrap();
+            let mut tail = vec![0u8; DOWN_AFTER.len()];
+            tokio::time::timeout(STEP, c.read_exact(&mut tail))
+                .await
+                .expect("ответ после отмены не доставлен")
+                .unwrap();
+            assert_eq!(tail, DOWN_AFTER, "{inbound:?}");
+            let mut eof = Vec::new();
+            tokio::time::timeout(STEP, c.read_to_end(&mut eof)).await.expect("нет EOF").unwrap();
+            assert!(eof.is_empty(), "{inbound:?}: лишние данные после ответа: {eof:?}");
+            tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+
+            let task = h.task.take().expect("задача прокси уже завершена");
+            tokio::time::timeout(STEP, task).await.expect("прокси не остановился").expect("паника");
+            wait_active(&h.stats, 0).await;
+
+            assert_exact_counts(
+                h.stats.snapshot(),
+                UP_BEFORE.len() + UP_AFTER.len(),
+                DOWN_BEFORE.len() + DOWN_AFTER.len(),
+                0,
+            );
+            assert!(
+                logs.warnings().is_empty(),
+                "drain с штатным завершением ({inbound:?}): {:?}",
+                logs.warnings()
+            );
+            assert!(
+                logs.session_events().iter().all(|e| !e.message.contains("принудительно")),
+                "штатное завершение не должно попадать в принудительные ({inbound:?}): {:?}",
+                logs.session_events()
+            );
+            let expected_up = UP_BEFORE.len() + UP_AFTER.len();
+            let expected_down = DOWN_BEFORE.len() + DOWN_AFTER.len();
+            let closed =
+                logs.debug_closed().unwrap_or_else(|| panic!("нет DEBUG-строки о закрытии для {inbound:?}"));
+            assert!(closed.message.contains(&format!("↑{expected_up}")), "{closed:?}");
+            assert!(closed.message.contains(&format!("↓{expected_down}")), "{closed:?}");
+            drop(c);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn graceful_drain_preserves_half_close_initiated_before_shutdown() {
+    bounded(async {
+        const UP: &[u8] = b"half-closed-up";
+        const DOWN: &[u8] = b"response-during-drain";
+        let (logs, _guard) = capture();
+
+        for inbound in Inbound::all() {
+            logs.clear();
+            let upstream = spawn_upstream(UpstreamKind::Http).await;
+            let (origin, ready_rx, release_tx, origin_task) =
+                origin_for_half_close_before_shutdown(UP, DOWN).await;
+            let mut h = start_local(ProxyKind::Http, upstream).await;
+
+            let mut c = open_tunnel(h.local, origin, inbound).await;
+            c.write_all(UP).await.unwrap();
+            c.shutdown().await.unwrap();
+            tokio::time::timeout(STEP, ready_rx)
+                .await
+                .expect("цель не увидела полузакрытие до отмены")
+                .unwrap();
+            wait_active(&h.stats, 1).await;
+
+            h.token.cancel();
+            wait_listener_stopped(h.local).await;
+            release_tx.send(()).unwrap();
+
+            let mut down = Vec::new();
+            tokio::time::timeout(STEP, c.read_to_end(&mut down))
+                .await
+                .expect("ответ в оставшемся направлении не доставлен при drain")
+                .unwrap();
+            assert_eq!(down, DOWN, "{inbound:?}");
+            tokio::time::timeout(STEP, origin_task).await.unwrap().unwrap();
+
+            let task = h.task.take().expect("задача прокси уже завершена");
+            tokio::time::timeout(STEP, task).await.expect("прокси не остановился").expect("паника");
+            wait_active(&h.stats, 0).await;
+
+            assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+            assert!(
+                logs.warnings().is_empty(),
+                "полузакрытие при drain ({inbound:?}): {:?}",
+                logs.warnings()
+            );
+            assert!(
+                logs.session_events().iter().all(|e| !e.message.contains("принудительно")),
+                "полузакрытие при drain ({inbound:?}) не должно быть принудительным: {:?}",
+                logs.session_events()
+            );
+            let closed =
+                logs.debug_closed().unwrap_or_else(|| panic!("нет DEBUG-строки о закрытии для {inbound:?}"));
+            assert!(closed.message.contains(&format!("↑{}", UP.len())), "{closed:?}");
+            assert!(closed.message.contains(&format!("↓{}", DOWN.len())), "{closed:?}");
+            drop(c);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_force_closes_remaining_sessions_after_parallel_bounded_drain() {
+    bounded(async {
+        const UP: &[u8] = b"still-open-up-8";
+        const DOWN: &[u8] = b"still-open-down-11";
+        let (logs, _guard) = capture();
+        logs.clear();
+
+        let upstream = spawn_upstream(UpstreamKind::Http).await;
+        let mut h = start_local(ProxyKind::Http, upstream).await;
+        let mut clients = Vec::new();
+        let mut origins = Vec::new();
+        for inbound in [Inbound::HttpConnect, Inbound::Socks5, Inbound::HttpConnect] {
+            let (origin, origin_task) = origin_for_cancel(UP, DOWN).await;
+            let mut c = open_tunnel(h.local, origin, inbound).await;
+            c.write_all(UP).await.unwrap();
+            let mut down = vec![0u8; DOWN.len()];
+            tokio::time::timeout(STEP, c.read_exact(&mut down)).await.unwrap().unwrap();
+            assert_eq!(down, DOWN, "{inbound:?}");
+            clients.push(c);
+            origins.push(origin_task);
+        }
+        wait_active(&h.stats, 3).await;
+
+        let started = Instant::now();
+        h.token.cancel();
+        let task = h.task.take().expect("задача прокси уже завершена");
+        tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT + Duration::from_secs(2), task)
+            .await
+            .expect("остановка не ограничена drain-таймаутом")
+            .expect("задача прокси завершилась паникой");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= GRACEFUL_DRAIN_TIMEOUT.saturating_sub(Duration::from_millis(100)),
+            "оставшимся соединениям не дали окно {GRACEFUL_DRAIN_TIMEOUT:?}: {elapsed:?}"
+        );
+        assert!(
+            elapsed < GRACEFUL_DRAIN_TIMEOUT * 2 + Duration::from_millis(200),
+            "три сессии ждали drain последовательно вместо общего ограничения: {elapsed:?}"
+        );
+        wait_active(&h.stats, 0).await;
+
+        for (i, c) in clients.iter_mut().enumerate() {
+            let mut b = [0u8; 1];
+            let closed = tokio::time::timeout(STEP, c.read(&mut b))
+                .await
+                .unwrap_or_else(|_| panic!("клиент {i} не закрыт после принудительной остановки"));
+            assert!(
+                matches!(closed, Ok(0) | Err(_)),
+                "клиент {i} получил данные после остановки: {closed:?}"
+            );
+        }
+        for (i, origin_task) in origins.into_iter().enumerate() {
+            tokio::time::timeout(STEP, origin_task)
+                .await
+                .unwrap_or_else(|_| panic!("цель {i} не завершилась после принудительной остановки"))
+                .unwrap();
+        }
+
+        assert_eq!(
+            h.stats.snapshot(),
+            StatsSnapshot {
+                active: 0,
+                total: 3,
+                failed: 0,
+                bytes_up: (UP.len() * 3) as u64,
+                bytes_down: (DOWN.len() * 3) as u64,
+            }
+        );
+        assert!(
+            tokio::time::timeout(STEP, TcpStream::connect(h.local)).await.unwrap().is_err(),
+            "после остановки порт не должен принимать подключения"
+        );
+        let warns = logs.warnings();
+        assert!(
+            warns.is_empty(),
+            "принудительное завершение по таймауту не должно считаться ошибкой: {warns:?}"
+        );
+        let events = logs.session_events();
+        let forced_debug = events
+            .iter()
+            .filter(|e| e.level == Level::DEBUG && e.message.contains("соединение прервано принудительно"))
+            .count();
+        assert_eq!(forced_debug, 3, "ожидали 3 записи о принудительном прерывании: {events:?}");
+        let summary = events
+            .iter()
+            .find(|e| e.level == Level::INFO && e.message.contains("локальный прокси остановлен"))
+            .unwrap_or_else(|| panic!("нет итоговой записи об остановке: {events:?}"));
+        assert!(
+            summary.message.contains("принудительно прервано: 3"),
+            "итоговая запись не сообщает о 3 принудительно прерванных соединениях: {summary:?}"
+        );
+    })
+    .await;
+}
+
+struct OneShotDialer {
+    stream: Mutex<Option<TcpStream>>,
+}
+
+impl Dialer for OneShotDialer {
+    fn dial<'a>(&'a self, _host: &'a str, _port: u16) -> DialFuture<'a> {
+        let stream = self.stream.lock().unwrap().take();
+        Box::pin(async move {
+            stream
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "повторное подключение к upstream"))
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_http_request_write_error_is_logged_and_counted_without_bytes() {
+    bounded(async {
+        let (logs, _guard) = capture();
+        logs.clear();
+
+        // Готовим соединение к upstream, у которого запись уже закрыта:
+        // первая же запись запроса обязана завершиться ошибкой доставки.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let mut client_side = TcpStream::connect(upstream_addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        drop(accepted);
+        client_side.shutdown().await.unwrap();
+
+        let dialer = Arc::new(OneShotDialer { stream: Mutex::new(Some(client_side)) });
+        let upstream =
+            Arc::new(Upstream::new(profile(ProxyKind::Http, upstream_addr), dialer).unwrap());
+        let proxy = LocalProxy::new(upstream);
+        let stats = proxy.stats();
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = local_listener.local_addr().unwrap();
+        let token = CancellationToken::new();
+        let shutdown = token.clone();
+        let task = tokio::spawn(async move {
+            proxy.serve(local_listener, shutdown).await.unwrap();
+        });
+
+        let mut c = tokio::time::timeout(STEP, TcpStream::connect(local)).await.unwrap().unwrap();
+        c.write_all(
+            b"POST http://example.test/upload HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4\r\n\r\nTAIL",
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 1];
+        let closed = tokio::time::timeout(STEP, c.read(&mut buf))
+            .await
+            .expect("клиент не дождался закрытия после ошибки записи");
+        assert!(matches!(closed, Ok(0) | Err(_)), "неожиданный ответ при ошибке записи: {closed:?}");
+        wait_active(&stats, 0).await;
+
+        token.cancel();
+        tokio::time::timeout(STEP, task)
+            .await
+            .expect("локальный прокси не остановился")
+            .expect("задача локального прокси завершилась паникой");
+
+        assert_eq!(
+            stats.snapshot(),
+            StatsSnapshot { active: 0, total: 1, failed: 1, bytes_up: 0, bytes_down: 0 }
+        );
+        assert!(!logs.warnings().is_empty(), "ошибка записи запроса должна быть видна в журнале");
+        let closed = logs.debug_closed().unwrap_or_else(|| {
+            panic!("нет DEBUG-строки о закрытии после ошибки записи: {:?}", logs.events())
+        });
+        assert!(
+            closed.message.contains("↑0 Б ↓0 Б"),
+            "при ошибке до первой записи журнал должен показать 0 переданных байт: {closed:?}"
+        );
         drop(c);
     })
     .await;
@@ -1300,13 +1723,83 @@ async fn ordinary_http_abort_keeps_delivered_bytes_and_reports_failure() {
             tokio::time::timeout(STEP, upstream_task).await.unwrap().unwrap();
             wait_active(&h.stats, 0).await;
 
-            assert_exact_counts(h.stats.snapshot(), head.len() + tail.len(), PARTIAL.len(), 1);
+            let expected_up = head.len() + tail.len();
+            assert_exact_counts(h.stats.snapshot(), expected_up, PARTIAL.len(), 1);
             assert!(
                 !logs.warnings().is_empty(),
                 "обрыв обычного HTTP ({upstream_kind:?}) должен оставаться видимым"
             );
+            let closed = logs.debug_closed().unwrap_or_else(|| {
+                panic!(
+                    "нет DEBUG-строки о закрытии при обрыве обычного HTTP ({upstream_kind:?}): {:?}",
+                    logs.session_events()
+                )
+            });
+            assert!(closed.message.contains(&format!("↑{expected_up}")), "{closed:?}");
+            assert!(closed.message.contains(&format!("↓{}", PARTIAL.len())), "{closed:?}");
             drop(c);
             h.stop().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn graceful_drain_completes_inflight_ordinary_http_and_counts_exactly() {
+    bounded(async {
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+        const TAIL: &[u8] = b"ordinary-body-tail";
+        let (logs, _guard) = capture();
+
+        for upstream_kind in UpstreamKind::all() {
+            logs.clear();
+            let (upstream, seen_rx, release_tx, upstream_task) =
+                ordinary_upstream_deferred(upstream_kind, RESPONSE, TAIL.len()).await;
+            let mut h = start_local(upstream_kind.profile_kind(), upstream).await;
+            let mut c = tokio::time::timeout(STEP, TcpStream::connect(h.local)).await.unwrap().unwrap();
+            let mut request = b"POST http://127.0.0.1/upload HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec();
+            request.extend_from_slice(TAIL);
+            c.write_all(&request).await.unwrap();
+            c.shutdown().await.unwrap();
+            let (head, tail) = tokio::time::timeout(STEP, seen_rx)
+                .await
+                .expect("upstream не получил запрос до отмены")
+                .unwrap();
+            assert_eq!(tail, TAIL, "{upstream_kind:?}: остаток запроса изменён");
+
+            h.token.cancel();
+            wait_listener_stopped(h.local).await;
+            release_tx.send(()).unwrap();
+
+            let mut response = Vec::new();
+            tokio::time::timeout(STEP, c.read_to_end(&mut response))
+                .await
+                .expect("ответ обычного HTTP не доставлен при drain")
+                .unwrap();
+            assert_eq!(response, RESPONSE, "{upstream_kind:?}");
+            tokio::time::timeout(STEP, upstream_task).await.unwrap().unwrap();
+            let task = h.task.take().expect("задача прокси уже завершена");
+            tokio::time::timeout(STEP, task).await.expect("прокси не остановился").expect("паника");
+            wait_active(&h.stats, 0).await;
+
+            let expected_up = head.len() + tail.len();
+            assert_exact_counts(h.stats.snapshot(), expected_up, RESPONSE.len(), 0);
+            assert!(
+                logs.warnings().is_empty(),
+                "штатный drain обычного HTTP ({upstream_kind:?}): {:?}",
+                logs.warnings()
+            );
+            assert!(
+                logs.session_events().iter().all(|e| !e.message.contains("принудительно")),
+                "штатный drain обычного HTTP ({upstream_kind:?}) не должен быть принудительным: {:?}",
+                logs.session_events()
+            );
+            let closed = logs
+                .debug_closed()
+                .unwrap_or_else(|| panic!("нет DEBUG-строки о закрытии обычного HTTP ({upstream_kind:?})"));
+            assert!(closed.message.contains(&format!("↑{expected_up}")), "{closed:?}");
+            assert!(closed.message.contains(&format!("↓{}", RESPONSE.len())), "{closed:?}");
+            drop(c);
         }
     })
     .await;
