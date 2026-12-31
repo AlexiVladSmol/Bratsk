@@ -18,8 +18,8 @@ mod tls_split;
 
 pub use config::{
     default_bypass, default_listen, export_profiles_toml, import_profiles_toml, merge_imported_profiles,
-    read_profiles_file, write_profiles_file, Config, ImportReport, ImportedProfiles, ListenConfig, ProxyKind,
-    ProxyProfile,
+    read_profiles_file, write_profiles_file, write_text_atomic, Config, ImportReport, ImportedProfiles,
+    ListenConfig, ProxyKind, ProxyProfile,
 };
 pub use error::{CheckErrorKind, Error, Result};
 pub use target::TargetAddr;

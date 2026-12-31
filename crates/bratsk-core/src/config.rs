@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -280,6 +280,9 @@ struct ProfilesExportFile<'a> {
 
 static PROFILE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Максимальный допустимый размер файла импорта профилей.
+const MAX_PROFILES_FILE_BYTES: usize = 1024 * 1024;
+
 fn validate_profile_list(profiles: &[ProxyProfile]) -> Result<()> {
     for (i, p) in profiles.iter().enumerate() {
         p.validate()?;
@@ -378,7 +381,13 @@ pub fn merge_imported_profiles(
     Ok(ImportReport { added, renamed, ignored_passwords })
 }
 
-fn write_text_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+/// Атомарно записывает данные в файл без перехода по символическим ссылкам.
+///
+/// Временный файл создаётся эксклюзивно (`create_new`) рядом с целевым с
+/// правами 0600 на Unix, поэтому существующий файл или ссылка с тем же именем
+/// не перезаписываются. Замена выполняется через `rename`, не следующую по
+/// конечной ссылке; после записи синхронизируются файл и каталог.
+pub fn write_text_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let Some(file_name) = path.file_name() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -394,13 +403,13 @@ fn write_text_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
             ));
         }
     }
-    let seq = PROFILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{}.{}.{}.tmp", file_name.to_string_lossy(), std::process::id(), seq);
-    let tmp = match parent {
-        Some(parent) => parent.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    };
-    let result = (|| -> io::Result<()> {
+    for attempt in 0..16u32 {
+        let seq = PROFILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{}.{}.{}.tmp", file_name.to_string_lossy(), std::process::id(), seq);
+        let tmp = match parent {
+            Some(parent) => parent.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -408,24 +417,31 @@ fn write_text_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&tmp)?;
-        file.write_all(data)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        if let Some(parent) = parent {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 15 => continue,
+            Err(e) => return Err(e),
+        };
+        let result = (|| -> io::Result<()> {
+            file.write_all(data)?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)?;
+            #[cfg(unix)]
+            if let Some(parent) = parent {
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
             }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        return result;
     }
-    result
+    unreachable!("цикл всегда возвращает результат или повторяет попытку")
 }
 
 /// Атомарно записывает профили без паролей в файл, совместимый с `bratsk.toml`.
@@ -439,11 +455,34 @@ pub fn write_profiles_file(
     write_text_atomic(path, text.as_bytes())
 }
 
+fn profiles_file_too_large(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "файл профилей {} слишком большой: допустимо не более {} байт",
+            path.display(),
+            MAX_PROFILES_FILE_BYTES
+        ),
+    )
+}
+
 /// Читает профили из файла импорта; пароли игнорируются.
 pub fn read_profiles_file(path: &Path) -> io::Result<ImportedProfiles> {
-    let bytes = fs::read(path).map_err(|e| {
+    let mut file = fs::File::open(path).map_err(|e| {
         io::Error::new(e.kind(), format!("не удалось прочитать файл профилей {}: {e}", path.display()))
     })?;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > MAX_PROFILES_FILE_BYTES as u64 {
+            return Err(profiles_file_too_large(path));
+        }
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(MAX_PROFILES_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| {
+        io::Error::new(e.kind(), format!("не удалось прочитать файл профилей {}: {e}", path.display()))
+    })?;
+    if bytes.len() > MAX_PROFILES_FILE_BYTES {
+        return Err(profiles_file_too_large(path));
+    }
     let text = String::from_utf8(bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,

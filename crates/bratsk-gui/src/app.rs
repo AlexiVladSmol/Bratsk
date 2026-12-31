@@ -1020,8 +1020,18 @@ impl BratskApp {
                 }
             }
         }
-        if !report.added.is_empty() && self.save_settings() {
-            info!("импортировано профилей: {}", report.added.len());
+        if !report.added.is_empty() {
+            if self.save_settings() {
+                info!("импортировано профилей: {}", report.added.len());
+            } else {
+                let message = format!(
+                    "Не удалось сохранить настройки: импортировано профилей: {}, но изменения остались \
+                     только в памяти (фоновое сохранение остановлено)",
+                    report.added.len()
+                );
+                self.notify(message.clone(), true);
+                return Err(message);
+            }
         }
         Ok(report)
     }

@@ -7,7 +7,7 @@
 //!   bratsk-cli route 8.8.8.8 10.0.0.5                # через какой интерфейс пойдёт Bratsk
 
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -122,43 +122,6 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-fn write_config_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
-    use std::io::Write as _;
-
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        if !parent.is_dir() {
-            anyhow::bail!("каталог {} не существует", parent.display());
-        }
-    }
-    let name =
-        path.file_name().ok_or_else(|| anyhow::anyhow!("некорректный путь файла {}", path.display()))?;
-    let tmp = match parent {
-        Some(parent) => parent.join(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id())),
-        None => PathBuf::from(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id())),
-    };
-    let write = (|| -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if let Err(e) = write {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow::anyhow!("не удалось записать {}: {e}", path.display()));
-    }
-    Ok(())
-}
-
 fn export_profiles(config: PathBuf, output: Option<PathBuf>, profile: Option<String>) -> anyhow::Result<()> {
     let cfg = Config::load(&config)
         .with_context(|| format!("не удалось загрузить конфигурацию {}", config.display()))?;
@@ -171,14 +134,16 @@ fn export_profiles(config: PathBuf, output: Option<PathBuf>, profile: Option<Str
         }
         None => (cfg.profiles.clone(), cfg.listen.clone()),
     };
-    let text = bratsk_core::export_profiles_toml(&profiles, Some(&listen))?;
     match output {
         Some(path) => {
             bratsk_core::write_profiles_file(&path, &profiles, Some(&listen))
                 .with_context(|| format!("не удалось сохранить профили в {}", path.display()))?;
             println!("Экспортировано профилей: {} → {}", profiles.len(), path.display());
         }
-        None => print!("{text}"),
+        None => {
+            let text = bratsk_core::export_profiles_toml(&profiles, Some(&listen))?;
+            print!("{text}");
+        }
     }
     Ok(())
 }
@@ -198,7 +163,8 @@ fn import_profiles(config: PathBuf, input: PathBuf) -> anyhow::Result<()> {
     cfg.validate()?;
     let text =
         toml::to_string_pretty(&cfg).map_err(|_| anyhow::anyhow!("не удалось сериализовать конфигурацию"))?;
-    write_config_atomic(&config, &text)?;
+    bratsk_core::write_text_atomic(&config, text.as_bytes())
+        .with_context(|| format!("не удалось записать {}", config.display()))?;
     println!("Импортировано профилей: {}", report.added.len());
     for (from, to) in &report.renamed {
         println!("  «{from}» → «{to}» (конфликт имён)");
