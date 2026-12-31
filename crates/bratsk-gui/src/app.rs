@@ -6817,9 +6817,14 @@ mod speed_status_ui_tests {
 
     use super::test_support::{make_engine, runtime, wait_for, FakeOps, TempDir};
     use super::*;
+    use bratsk_core::relay::MIN_SAMPLE_INTERVAL;
     use bratsk_core::ProxyProfile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    fn wait_speed_window() {
+        std::thread::sleep(MIN_SAMPLE_INTERVAL + Duration::from_millis(150));
+    }
 
     fn settings_with_proxy(upstream: std::net::SocketAddr) -> Settings {
         let profile = |name: &str| ProxyProfile {
@@ -6983,7 +6988,7 @@ mod speed_status_ui_tests {
 
         const PAYLOAD: usize = 64 * 1024;
         rt.block_on(echo_through_proxy(listen, &vec![b'z'; PAYLOAD]));
-        std::thread::sleep(Duration::from_millis(20));
+        wait_speed_window();
         let busy = render_top_bar(&mut app);
         assert!(busy.contains("отправлено 64,0 КБ (↑ "), "итог и скорость отправки рядом: {busy}");
         assert!(busy.contains("получено 64,0 КБ (↓ "), "итог и скорость приёма рядом: {busy}");
@@ -6996,7 +7001,21 @@ mod speed_status_ui_tests {
         assert!(up_rate.ends_with("/с"), "нет единиц скорости отправки: {busy}");
         assert!(down_rate.ends_with("/с"), "нет единиц скорости приёма: {busy}");
 
-        std::thread::sleep(Duration::from_millis(20));
+        // Следующий кадр UI приходит почти сразу (как при движении мыши):
+        // внутри минимального окна показывается прежняя скорость, а не 0 Б/с.
+        let rapid = render_top_bar(&mut app);
+        assert_eq!(
+            rate_segment(&rapid, "отправлено 64,0 КБ (↑ "),
+            Some(up_rate),
+            "частый кадр не должен обнулять скорость отправки: {rapid}"
+        );
+        assert_eq!(
+            rate_segment(&rapid, "получено 64,0 КБ (↓ "),
+            Some(down_rate),
+            "частый кадр не должен обнулять скорость приёма: {rapid}"
+        );
+
+        wait_speed_window();
         let idle_after = render_top_bar(&mut app);
         assert!(
             idle_after.contains("отправлено 64,0 КБ (↑ 0 Б/с)"),

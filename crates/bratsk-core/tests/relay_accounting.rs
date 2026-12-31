@@ -1734,10 +1734,18 @@ async fn speed_reflects_interval_traffic_and_resets_to_zero_when_idle() {
                 wait_active(&h.stats, 0).await;
 
                 assert_exact_counts(h.stats.snapshot(), UP.len(), DOWN.len(), 0);
+                let measured = TransferRate { up: UP.len() as u64, down: DOWN.len() as u64 };
                 assert_eq!(
                     h.stats.speed_at(t0 + Duration::from_secs(1)),
-                    TransferRate { up: UP.len() as u64, down: DOWN.len() as u64 },
+                    measured,
                     "{upstream_kind:?}/{inbound:?}"
+                );
+                // Частый кадр внутри минимального окна не сдвигает опорную точку
+                // и не обнуляет последнюю измеренную скорость.
+                assert_eq!(
+                    h.stats.speed_at(t0 + Duration::from_millis(1100)),
+                    measured,
+                    "частый замер не должен дробить окно: {upstream_kind:?}/{inbound:?}"
                 );
                 assert_eq!(
                     h.stats.speed_at(t0 + Duration::from_secs(2)),

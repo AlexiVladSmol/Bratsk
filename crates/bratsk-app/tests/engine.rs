@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bratsk_app::{Engine, Mode, Settings, Status};
-use bratsk_core::relay::TransferRate;
+use bratsk_core::relay::{TransferRate, MIN_SAMPLE_INTERVAL};
 use bratsk_core::{ProxyKind, ProxyProfile};
 use bratsk_platform::{RouteSpec, SystemOps, SystemProxyState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -318,12 +318,16 @@ fn speed_tracks_intervals_is_hidden_outside_running_and_resets_on_profile_change
         c.read_exact(&mut got).await.unwrap();
         assert_eq!(got, payload);
     });
-    std::thread::sleep(Duration::from_millis(20));
+    std::thread::sleep(MIN_SAMPLE_INTERVAL + Duration::from_millis(150));
     let busy = e.speed().expect("в состоянии Running скорость доступна");
     assert!(busy.up > 0, "скорость отправки должна быть ненулевой: {busy:?}");
     assert!(busy.down > 0, "скорость приёма должна быть ненулевой: {busy:?}");
 
-    std::thread::sleep(Duration::from_millis(20));
+    // Частый кадр UI внутри минимального окна не должен обнулять скорость
+    // или давать новый пик: возвращается последний принятый замер.
+    assert_eq!(e.speed(), Some(busy), "частый замер сохраняет предыдущую скорость");
+
+    std::thread::sleep(MIN_SAMPLE_INTERVAL + Duration::from_millis(150));
     assert_eq!(e.speed(), Some(TransferRate::default()), "без нового трафика скорость обнуляется");
     let snap = e.stats().unwrap();
     assert!(snap.bytes_up >= PAYLOAD as u64, "суммарные отправленные байты: {snap:?}");
@@ -343,7 +347,7 @@ fn speed_tracks_intervals_is_hidden_outside_running_and_resets_on_profile_change
         other => panic!("ожидали Running, получили {other:?}"),
     }
     assert_eq!(e.speed(), Some(TransferRate::default()), "новый профиль начинает с нулевой скорости");
-    std::thread::sleep(Duration::from_millis(20));
+    std::thread::sleep(MIN_SAMPLE_INTERVAL + Duration::from_millis(150));
     assert_eq!(e.speed(), Some(TransferRate::default()), "без трафика скорость остаётся нулевой");
     let snap = e.stats().unwrap();
     assert_eq!((snap.total, snap.failed, snap.bytes_up, snap.bytes_down), (0, 0, 0, 0));

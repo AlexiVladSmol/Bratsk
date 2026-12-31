@@ -794,14 +794,20 @@ mod tests {
         assert_eq!(stats.speed_at(t0), TransferRate::default());
 
         stats.add_bytes(1500, 600);
-        assert_eq!(stats.speed_at(t0 + Duration::from_millis(500)), TransferRate { up: 3000, down: 1200 });
+        let window = MIN_SAMPLE_INTERVAL;
+        let expected = |bytes: u64| -> u64 {
+            (u128::from(bytes) * 1_000_000_000 / window.as_nanos()).min(u128::from(u64::MAX)) as u64
+        };
+        assert_eq!(stats.speed_at(t0 + window), TransferRate { up: expected(1500), down: expected(600) });
 
         // Следующий интервал считается только по новым байтам, а не по сумме.
+        let t1 = t0 + window;
+        let interval = Duration::from_secs(1);
         stats.add_bytes(500, 0);
-        assert_eq!(stats.speed_at(t0 + Duration::from_millis(1500)), TransferRate { up: 500, down: 0 });
+        assert_eq!(stats.speed_at(t1 + interval), TransferRate { up: 500, down: 0 });
 
         // Без нового трафика скорость падает до нуля, суммарные счётчики сохраняются.
-        assert_eq!(stats.speed_at(t0 + Duration::from_millis(2500)), TransferRate::default());
+        assert_eq!(stats.speed_at(t1 + interval * 2), TransferRate::default());
         assert_eq!(stats.snapshot().bytes_up, 2000);
         assert_eq!(stats.snapshot().bytes_down, 600);
     }
@@ -822,6 +828,55 @@ mod tests {
 
         // Накопленные за нулевой интервал байты попадают в следующий интервал.
         assert_eq!(stats.speed_at(t0 + Duration::from_secs(2)), TransferRate { up: 250, down: 500 });
+    }
+
+    #[test]
+    fn speed_minimum_window_suppresses_per_frame_spikes_and_keeps_baseline() {
+        let mut meter = SpeedMeter::default();
+        let t0 = Instant::now();
+        assert_eq!(meter.sample(t0, 0, 0), TransferRate::default());
+
+        // Кадр через 2 мс после трафика: без минимального окна получилось бы
+        // 1500 Б / 2 мс = 750 000 Б/с. Опорная точка не должна сдвигаться.
+        assert_eq!(meter.sample(t0 + Duration::from_millis(2), 1500, 750), TransferRate::default());
+        assert_eq!(meter.sample(t0 + Duration::from_millis(250), 1500, 750), TransferRate::default());
+
+        // Ровно полное окно принимается и учитывает все накопленные байты.
+        let t1 = t0 + MIN_SAMPLE_INTERVAL;
+        let full = TransferRate { up: 3000, down: 1500 };
+        assert_eq!(meter.sample(t1, 1500, 750), full);
+
+        // Быстрые кадры после принятого замера возвращают прежнюю скорость,
+        // не обнуляют её и не дробят следующий интервал.
+        assert_eq!(meter.sample(t1 + Duration::from_millis(2), 3000, 1500), full);
+        assert_eq!(meter.sample(t1 + MIN_SAMPLE_INTERVAL - Duration::from_millis(1), 3000, 1500), full);
+
+        // На следующем полном окне новые байты усредняются за всё окно.
+        let t2 = t1 + MIN_SAMPLE_INTERVAL;
+        assert_eq!(meter.sample(t2, 3000, 1500), TransferRate { up: 3000, down: 1500 });
+
+        // Обратный ход времени не сдвигает опорную точку и не делит на ноль.
+        assert_eq!(meter.sample(t2, 4500, 3000), TransferRate { up: 3000, down: 1500 });
+        assert_eq!(meter.sample(t2 + MIN_SAMPLE_INTERVAL, 4500, 3000), TransferRate { up: 3000, down: 3000 });
+    }
+
+    #[test]
+    fn speed_stats_rapid_frames_do_not_spike_or_shift_window() {
+        let stats = Stats::default();
+        let t0 = Instant::now();
+        assert_eq!(stats.speed_at(t0), TransferRate::default());
+
+        stats.add_bytes(1536, 1024);
+        assert_eq!(stats.speed_at(t0 + Duration::from_millis(2)), TransferRate::default());
+        assert_eq!(stats.speed_at(t0 + Duration::from_millis(250)), TransferRate::default());
+
+        let full = TransferRate { up: 3072, down: 2048 };
+        assert_eq!(stats.speed_at(t0 + MIN_SAMPLE_INTERVAL), full);
+
+        // Новый трафик в быстром кадре не даёт пика и не обнуляет скорость.
+        stats.add_bytes(1536, 1024);
+        assert_eq!(stats.speed_at(t0 + MIN_SAMPLE_INTERVAL + Duration::from_millis(10)), full);
+        assert_eq!(stats.speed_at(t0 + MIN_SAMPLE_INTERVAL * 2), full);
     }
 
     #[test]
@@ -862,6 +917,6 @@ mod tests {
         assert_eq!(stats.speed_at(t0), TransferRate::default());
         stats.bytes_up.store(u64::MAX, Ordering::Relaxed);
         stats.bytes_down.store(0, Ordering::Relaxed);
-        assert_eq!(stats.speed_at(t0 + Duration::from_nanos(1)), TransferRate { up: u64::MAX, down: 0 });
+        assert_eq!(stats.speed_at(t0 + MIN_SAMPLE_INTERVAL), TransferRate { up: u64::MAX, down: 0 });
     }
 }
