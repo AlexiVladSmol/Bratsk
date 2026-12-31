@@ -251,6 +251,25 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShutdownWriter<'_, W> {
 }
 
 /// Двунаправленная пересылка с немедленным учётом успешных записей.
+/// Возвращает доставленные байты по направлениям даже при ошибке и отдельно
+/// результат передачи, чтобы вызывающий мог точно учесть и залогировать
+/// частично переданные данные.
+pub(crate) async fn relay_with_stats_detailed<A, B>(
+    client: &mut A,
+    server: &mut B,
+    stats: &Stats,
+) -> (u64, u64, io::Result<()>)
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let mut client = CountedStream::new(client, stats, Direction::Down);
+    let mut server = CountedStream::new(server, stats, Direction::Up);
+    let result = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    (server.written, client.written, result.map(|_| ()))
+}
+
+/// Двунаправленная пересылка с немедленным учётом успешных записей.
 /// Возвращает (клиент→сервер, сервер→клиент) байт при успешном завершении;
 /// при обрыве уже записанные байты остаются в `stats`, а ошибка возвращается.
 pub(crate) async fn relay_with_stats<A, B>(
@@ -262,20 +281,21 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let mut client = CountedStream::new(client, stats, Direction::Down);
-    let mut server = CountedStream::new(server, stats, Direction::Up);
-    tokio::io::copy_bidirectional(&mut client, &mut server).await
+    let (up, down, result) = relay_with_stats_detailed(client, server, stats).await;
+    result.map(|()| (up, down))
 }
 
 /// Записать данные в сторону сервера (клиент→сервер), учитывая каждую
-/// успешную запись ровно один раз.
-pub(crate) async fn write_all_up<W>(writer: &mut W, data: &[u8], stats: &Stats) -> io::Result<()>
+/// успешную запись ровно один раз. Возвращает фактически записанные байты и
+/// результат, чтобы при ошибке сохранить точный учёт уже доставленного.
+pub(crate) async fn write_all_up<W>(writer: &mut W, data: &[u8], stats: &Stats) -> (u64, io::Result<()>)
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
     use tokio::io::AsyncWriteExt;
     let mut counted = CountedStream::new(writer, stats, Direction::Up);
-    counted.write_all(data).await
+    let result = counted.write_all(data).await;
+    (counted.written, result)
 }
 
 /// Tunnel relay with first-ClientHello record splitting. Count application bytes,
@@ -583,6 +603,54 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(server.written.len(), accept_limit);
         assert_eq!(stats.bytes_up.load(Ordering::Relaxed), HELLO_LEN as u64 + tail_accept as u64);
+    }
+
+    #[tokio::test]
+    async fn write_all_up_returns_exact_partial_bytes_on_error() {
+        let data = b"0123456789abcdef";
+        for (max_chunk, accept_limit) in [(1usize, 0usize), (1, 1), (3, 5), (7, data.len() - 1)] {
+            let mut writer = MockStream::limited(&[], max_chunk, accept_limit, Stop::Error);
+            let stats = Stats::default();
+            let (written, result) = write_all_up(&mut writer, data, &stats).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(written, accept_limit as u64);
+            assert_eq!(writer.written.as_slice(), &data[..accept_limit]);
+            assert_eq!(stats.bytes_up.load(Ordering::Relaxed), accept_limit as u64);
+            assert_eq!(stats.bytes_down.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn write_all_up_counts_full_data_once_with_short_writes() {
+        let data = b"0123456789abcdef";
+        for max_chunk in [1usize, 3, 5, 16] {
+            let mut writer = MockStream::new(&[]);
+            writer.max_chunk = max_chunk;
+            let stats = Stats::default();
+            let (written, result) = write_all_up(&mut writer, data, &stats).await;
+            result.unwrap();
+            assert_eq!(written, data.len() as u64);
+            assert_eq!(writer.written.as_slice(), data);
+            assert_eq!(stats.bytes_up.load(Ordering::Relaxed), data.len() as u64);
+            assert_eq!(stats.bytes_down.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_with_stats_detailed_returns_delivered_bytes_on_error() {
+        let input = b"client-to-server-payload";
+        for (max_chunk, accept_limit) in [(1usize, 0usize), (1, 1), (3, 5), (4, input.len() - 1)] {
+            let mut client = MockStream::new(input);
+            let mut server = MockStream::limited(&[], max_chunk, accept_limit, Stop::Error);
+            let stats = Stats::default();
+            let (up, down, result) = relay_with_stats_detailed(&mut client, &mut server, &stats).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(up, accept_limit as u64);
+            assert_eq!(down, 0);
+            assert_eq!(server.written.as_slice(), &input[..accept_limit]);
+            assert_eq!(stats.bytes_up.load(Ordering::Relaxed), up);
+            assert_eq!(stats.bytes_down.load(Ordering::Relaxed), down);
+        }
     }
 
     #[tokio::test]
