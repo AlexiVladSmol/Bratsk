@@ -22,6 +22,62 @@ const CONNECTION_MAX_AGE: Duration = Duration::from_secs(60);
 
 const SECRET_SERVICE_NAME: &str = "org.freedesktop.secrets";
 
+struct Operation {
+    #[cfg(feature = "kwallet-diagnostics")]
+    diagnostics: Option<diagnostics::Event>,
+}
+
+impl Operation {
+    fn begin(kind: &'static str) -> Self {
+        #[cfg(feature = "kwallet-diagnostics")]
+        {
+            Self { diagnostics: diagnostics::Event::start(kind) }
+        }
+        #[cfg(not(feature = "kwallet-diagnostics"))]
+        {
+            let _ = kind;
+            Self {}
+        }
+    }
+
+    fn service_failure(&mut self, stage: &'static str, error: Error) -> OpError {
+        #[cfg(feature = "kwallet-diagnostics")]
+        if let Some(event) = self.diagnostics.as_mut() {
+            event.emit(stage, diagnostics::classify(&error));
+        }
+        #[cfg(not(feature = "kwallet-diagnostics"))]
+        let _ = stage;
+        OpError::Service(error)
+    }
+
+    fn local_failure(&mut self, stage: &'static str, category: &'static str, error: io::Error) -> OpError {
+        #[cfg(feature = "kwallet-diagnostics")]
+        if let Some(event) = self.diagnostics.as_mut() {
+            event.emit(stage, diagnostics::Failure { category, dbus_code: "unknown" });
+        }
+        #[cfg(not(feature = "kwallet-diagnostics"))]
+        let _ = (stage, category);
+        OpError::Other(error)
+    }
+
+    fn connect_failure(&mut self, stage: &'static str, error: Error) -> io::Error {
+        #[cfg(feature = "kwallet-diagnostics")]
+        if let Some(event) = self.diagnostics.as_mut() {
+            event.emit(stage, diagnostics::classify(&error));
+        }
+        #[cfg(not(feature = "kwallet-diagnostics"))]
+        let _ = stage;
+        service_error(error)
+    }
+
+    fn success(&mut self) {
+        #[cfg(feature = "kwallet-diagnostics")]
+        if let Some(event) = self.diagnostics.as_mut() {
+            event.emit("complete", diagnostics::Failure { category: "ok", dbus_code: "unknown" });
+        }
+    }
+}
+
 struct CachedService {
     connection: zbus::Connection,
     service: SecretService<'static>,
@@ -29,7 +85,8 @@ struct CachedService {
     owner: Option<String>,
 }
 
-type Confirmation<'a, T> = dyn FnMut(&SecretService<'static>) -> Result<Option<T>, OpError> + 'a;
+type Confirmation<'a, T> =
+    dyn FnMut(&SecretService<'static>, &mut Operation) -> Result<Option<T>, OpError> + 'a;
 
 pub struct SecretServiceStore {
     cache: Mutex<Option<CachedService>>,
@@ -89,11 +146,12 @@ impl SecretServiceStore {
         self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn connect_cached(&self) -> io::Result<CachedService> {
+    fn connect_cached(&self, operation: &mut Operation) -> io::Result<CachedService> {
         let builder = zbus::connection::Builder::session().method_timeout(Duration::from_secs(5));
-        let connection = zbus::block_on(builder.build()).map_err(|error| service_error(error.into()))?;
+        let connection = zbus::block_on(builder.build())
+            .map_err(|error| operation.connect_failure("connect_bus", error.into()))?;
         let service = SecretService::connect_with_existing(EncryptionType::Dh, connection.clone())
-            .map_err(service_error)?;
+            .map_err(|error| operation.connect_failure("connect_service", error))?;
         let owner = service_owner(&connection).ok();
         self.connections.fetch_add(1, Ordering::Relaxed);
         Ok(CachedService { connection, service, created: Instant::now(), owner })
@@ -107,7 +165,8 @@ impl SecretServiceStore {
     ///   подтверждено, возвращается успех; иначе сохраняется первичная ошибка.
     fn with_service<T>(
         &self,
-        mut operation: impl FnMut(&SecretService<'static>) -> Result<T, OpError>,
+        operation: &mut Operation,
+        mut action: impl FnMut(&SecretService<'static>, &mut Operation) -> Result<T, OpError>,
         confirm: Option<&mut Confirmation<'_, T>>,
     ) -> io::Result<T> {
         let mut cache = self.lock_cache();
@@ -120,10 +179,10 @@ impl SecretServiceStore {
         }
         let mut fresh = false;
         if cache.is_none() {
-            *cache = Some(self.connect_cached()?);
+            *cache = Some(self.connect_cached(operation)?);
             fresh = true;
         }
-        let first = operation(&cache.as_ref().expect("соединение открыто").service);
+        let first = action(&cache.as_ref().expect("соединение открыто").service, operation);
         match first {
             Ok(value) => Ok(value),
             Err(error) => {
@@ -131,12 +190,12 @@ impl SecretServiceStore {
                     !fresh && cache.as_ref().is_some_and(|cached| is_reconnectable(&error, cached));
                 if reconnect {
                     *cache = None;
-                    let replacement = match self.connect_cached() {
+                    let replacement = match self.connect_cached(operation) {
                         Ok(replacement) => replacement,
                         Err(_) => return Err(op_error(error)),
                     };
                     if let Some(confirm) = confirm {
-                        match confirm(&replacement.service) {
+                        match confirm(&replacement.service, operation) {
                             Ok(Some(value)) => {
                                 *cache = Some(replacement);
                                 Ok(value)
@@ -159,7 +218,7 @@ impl SecretServiceStore {
                             }
                         }
                     } else {
-                        match operation(&replacement.service) {
+                        match action(&replacement.service, operation) {
                             Ok(value) => {
                                 *cache = Some(replacement);
                                 Ok(value)
@@ -318,44 +377,75 @@ fn attributes(key: &str) -> HashMap<&str, &str> {
     HashMap::from([("application", "bratsk"), ("profile", key)])
 }
 
-fn read_secret(service: &SecretService<'static>, key: &str) -> Result<Option<String>, OpError> {
-    let collection = service.get_default_collection()?;
+fn read_secret(
+    service: &SecretService<'static>,
+    key: &str,
+    operation: &mut Operation,
+) -> Result<Option<String>, OpError> {
+    let collection =
+        service.get_default_collection().map_err(|error| operation.service_failure("get_default", error))?;
     // Не вызываем диалог разблокировки, который мог бы надолго блокировать GUI.
-    collection.ensure_unlocked()?;
-    let items = collection.search_items(attributes(key))?;
+    collection.ensure_unlocked().map_err(|error| operation.service_failure("ensure_unlocked", error))?;
+    let items = collection
+        .search_items(attributes(key))
+        .map_err(|error| operation.service_failure("search", error))?;
     if items.len() > 1 {
-        return Err(OpError::Other(io::Error::other(
-            "Найдено несколько паролей профиля в Secret Service. Удалите дубликаты в менеджере паролей.",
-        )));
+        return Err(operation.local_failure(
+            "search",
+            "duplicate",
+            io::Error::other(
+                "Найдено несколько паролей профиля в Secret Service. Удалите дубликаты в менеджере паролей.",
+            ),
+        ));
     }
     match items.first() {
         None => Ok(None),
         Some(item) => {
-            item.ensure_unlocked()?;
-            let secret = item.get_secret()?;
+            item.ensure_unlocked().map_err(|error| operation.service_failure("ensure_unlocked", error))?;
+            let secret = item.get_secret().map_err(|error| operation.service_failure("read", error))?;
             match String::from_utf8(secret) {
                 Ok(text) => Ok(Some(text)),
-                Err(_) => Err(OpError::Other(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Пароль в хранилище имеет неверную кодировку UTF-8.",
-                ))),
+                Err(_) => Err(operation.local_failure(
+                    "read",
+                    "invalid_utf8",
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Пароль в хранилище имеет неверную кодировку UTF-8.",
+                    ),
+                )),
             }
         }
     }
 }
 
-fn create_secret(service: &SecretService<'static>, key: &str, secret: &str) -> Result<(), OpError> {
-    let collection = service.get_default_collection()?;
-    collection.ensure_unlocked()?;
-    collection.create_item(key, attributes(key), secret.as_bytes(), true, "text/plain; charset=utf-8")?;
+fn create_secret(
+    service: &SecretService<'static>,
+    key: &str,
+    secret: &str,
+    operation: &mut Operation,
+) -> Result<(), OpError> {
+    let collection =
+        service.get_default_collection().map_err(|error| operation.service_failure("get_default", error))?;
+    collection.ensure_unlocked().map_err(|error| operation.service_failure("ensure_unlocked", error))?;
+    collection
+        .create_item(key, attributes(key), secret.as_bytes(), true, "text/plain; charset=utf-8")
+        .map_err(|error| operation.service_failure("create_item", error))?;
     Ok(())
 }
 
-fn delete_secret(service: &SecretService<'static>, key: &str) -> Result<(), OpError> {
-    let collection = service.get_default_collection()?;
-    collection.ensure_unlocked()?;
-    for item in collection.search_items(attributes(key))? {
-        item.delete()?;
+fn delete_secret(
+    service: &SecretService<'static>,
+    key: &str,
+    operation: &mut Operation,
+) -> Result<(), OpError> {
+    let collection =
+        service.get_default_collection().map_err(|error| operation.service_failure("get_default", error))?;
+    collection.ensure_unlocked().map_err(|error| operation.service_failure("ensure_unlocked", error))?;
+    let items = collection
+        .search_items(attributes(key))
+        .map_err(|error| operation.service_failure("search", error))?;
+    for item in items {
+        item.delete().map_err(|error| operation.service_failure("delete", error))?;
     }
     Ok(())
 }
@@ -367,44 +457,301 @@ fn confirm_secret(
     service: &SecretService<'static>,
     key: &str,
     expected: &str,
+    operation: &mut Operation,
 ) -> Result<Option<()>, OpError> {
-    let collection = service.get_default_collection()?;
-    collection.ensure_unlocked()?;
-    let items = collection.search_items(attributes(key))?;
+    let collection =
+        service.get_default_collection().map_err(|error| operation.service_failure("get_default", error))?;
+    collection.ensure_unlocked().map_err(|error| operation.service_failure("ensure_unlocked", error))?;
+    let items = collection
+        .search_items(attributes(key))
+        .map_err(|error| operation.service_failure("search", error))?;
     if items.len() != 1 {
         return Ok(None);
     }
     let item = items.first().expect("ровно одна запись");
-    item.ensure_unlocked()?;
-    let secret = item.get_secret()?;
+    item.ensure_unlocked().map_err(|error| operation.service_failure("ensure_unlocked", error))?;
+    let secret = item.get_secret().map_err(|error| operation.service_failure("read", error))?;
     Ok((secret == expected.as_bytes()).then_some(()))
 }
 
 /// Контрольное чтение после неоднозначной ошибки удаления: успех
 /// подтверждается только отсутствием совпадений по атрибутам.
-fn confirm_deleted(service: &SecretService<'static>, key: &str) -> Result<Option<()>, OpError> {
-    let collection = service.get_default_collection()?;
-    collection.ensure_unlocked()?;
-    Ok(collection.search_items(attributes(key))?.is_empty().then_some(()))
+fn confirm_deleted(
+    service: &SecretService<'static>,
+    key: &str,
+    operation: &mut Operation,
+) -> Result<Option<()>, OpError> {
+    let collection =
+        service.get_default_collection().map_err(|error| operation.service_failure("get_default", error))?;
+    collection.ensure_unlocked().map_err(|error| operation.service_failure("ensure_unlocked", error))?;
+    Ok(collection
+        .search_items(attributes(key))
+        .map_err(|error| operation.service_failure("search", error))?
+        .is_empty()
+        .then_some(()))
 }
 
 impl SecretStore for SecretServiceStore {
     fn get(&self, key: &str) -> io::Result<Option<String>> {
-        self.with_service(|service| read_secret(service, key), None)
+        let mut operation = Operation::begin("get");
+        let result = self.with_service(
+            &mut operation,
+            |service, operation| read_secret(service, key, operation),
+            None,
+        );
+        match result {
+            Ok(value) => {
+                operation.success();
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn set(&self, key: &str, secret: &str) -> io::Result<()> {
-        let mut confirm = |service: &SecretService<'static>| confirm_secret(service, key, secret);
-        self.with_service(|service| create_secret(service, key, secret), Some(&mut confirm))
+        let mut operation = Operation::begin("set");
+        let mut confirm = |service: &SecretService<'static>, operation: &mut Operation| {
+            confirm_secret(service, key, secret, operation)
+        };
+        let result = self.with_service(
+            &mut operation,
+            |service, operation| create_secret(service, key, secret, operation),
+            Some(&mut confirm),
+        );
+        match result {
+            Ok(()) => {
+                operation.success();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn delete(&self, key: &str) -> io::Result<()> {
-        let mut confirm = |service: &SecretService<'static>| confirm_deleted(service, key);
-        self.with_service(|service| delete_secret(service, key), Some(&mut confirm))
+        let mut operation = Operation::begin("delete");
+        let mut confirm = |service: &SecretService<'static>, operation: &mut Operation| {
+            confirm_deleted(service, key, operation)
+        };
+        let result = self.with_service(
+            &mut operation,
+            |service, operation| delete_secret(service, key, operation),
+            Some(&mut confirm),
+        );
+        match result {
+            Ok(()) => {
+                operation.success();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn persistent(&self) -> bool {
         true
+    }
+}
+
+#[cfg(feature = "kwallet-diagnostics")]
+mod diagnostics {
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    use secret_service::Error;
+    use zbus::DBusError;
+
+    static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
+
+    pub(super) struct Failure {
+        pub(super) category: &'static str,
+        pub(super) dbus_code: &'static str,
+    }
+
+    pub(super) struct Event {
+        series: u64,
+        operation: u64,
+        phase: &'static str,
+        kind: &'static str,
+        started: Instant,
+        emitted: bool,
+    }
+
+    impl Event {
+        pub(super) fn start(kind: &'static str) -> Option<Self> {
+            if !enabled() {
+                return None;
+            }
+            Some(Self {
+                series: series(),
+                operation: NEXT_OPERATION.fetch_add(1, Ordering::Relaxed),
+                phase: phase(),
+                kind,
+                started: Instant::now(),
+                emitted: false,
+            })
+        }
+
+        pub(super) fn emit(&mut self, stage: &'static str, failure: Failure) {
+            // После первичной ошибки контрольное чтение записи/удаления и его
+            // итог должны попадать в отчёт отдельными этапами, а не теряться
+            // из-за первого события. Число событий на операцию ограничено
+            // переподключением и одной контрольной проверкой.
+            self.emitted = true;
+            self.write(stage, failure);
+        }
+
+        fn write(&self, stage: &'static str, failure: Failure) {
+            let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            // Ошибка записи диагностики не должна влиять на основную операцию.
+            let _ = writeln!(
+                io::stderr().lock(),
+                "event=secret_store series={} operation={} phase={} kind={} stage={} category={} dbus_code={} duration_ms={}",
+                self.series,
+                self.operation,
+                self.phase,
+                self.kind,
+                stage,
+                failure.category,
+                failure.dbus_code,
+                duration_ms
+            );
+        }
+    }
+
+    impl Drop for Event {
+        fn drop(&mut self) {
+            if !self.emitted {
+                self.write("unfinished", Failure { category: "other", dbus_code: "unknown" });
+            }
+        }
+    }
+
+    fn enabled() -> bool {
+        std::env::var_os("BRATSK_KWALLET_DIAGNOSTICS")
+            .and_then(|value| value.to_str().map(|value| value == "1"))
+            .unwrap_or(false)
+    }
+
+    fn phase() -> &'static str {
+        for name in
+            ["BRATSK_KWALLET_DIAGNOSTICS_PHASE", "BRATSK_SECRET_TEST_PHASE", "BRATSK_KWALLET_TEST_PHASE"]
+        {
+            if let Ok(value) = std::env::var(name) {
+                match value.as_str() {
+                    "write" => return "write",
+                    "replace" => return "replace",
+                    "write-stress" => return "write-stress",
+                    "verify-stress" => return "verify-stress",
+                    _ => {}
+                }
+            }
+        }
+        "unknown"
+    }
+
+    fn series() -> u64 {
+        for name in
+            ["BRATSK_KWALLET_DIAGNOSTICS_SERIES", "BRATSK_SECRET_TEST_SERIES", "BRATSK_KWALLET_SERIES"]
+        {
+            if let Ok(value) = std::env::var(name) {
+                if let Ok(parsed) = value.trim().parse::<u64>() {
+                    return parsed;
+                }
+            }
+        }
+        1
+    }
+
+    pub(super) fn classify(error: &Error) -> Failure {
+        match error {
+            Error::Locked => Failure { category: "locked", dbus_code: "unknown" },
+            Error::Prompt => Failure { category: "prompt", dbus_code: "unknown" },
+            Error::PromptDisconnected => Failure { category: "prompt_disconnected", dbus_code: "unknown" },
+            Error::NoResult => Failure { category: "not_found", dbus_code: "unknown" },
+            Error::Unavailable => Failure { category: "unavailable", dbus_code: "unknown" },
+            Error::Crypto(_) => Failure { category: "crypto", dbus_code: "unknown" },
+            Error::Zbus(error) => classify_zbus(error),
+            Error::ZbusFdo(error) => classify_fdo(error),
+            _ => Failure { category: "other", dbus_code: "unknown" },
+        }
+    }
+
+    fn classify_zbus(error: &zbus::Error) -> Failure {
+        match error {
+            zbus::Error::InputOutput(_) => Failure { category: "io", dbus_code: "unknown" },
+            zbus::Error::Connection(..) => Failure { category: "connection", dbus_code: "unknown" },
+            zbus::Error::Handshake(_) => Failure { category: "handshake", dbus_code: "unknown" },
+            zbus::Error::MethodError(name, _, _) => {
+                Failure { category: "dbus", dbus_code: dbus_code(name.as_str()) }
+            }
+            zbus::Error::FDO(error) => classify_fdo(error),
+            zbus::Error::DBus(error) => {
+                Failure { category: "dbus", dbus_code: dbus_code(error.name().as_str()) }
+            }
+            _ => Failure { category: "protocol", dbus_code: "unknown" },
+        }
+    }
+
+    fn classify_fdo(error: &zbus::fdo::Error) -> Failure {
+        match error {
+            zbus::fdo::Error::ZBus(error) => classify_zbus(error),
+            other => Failure { category: "dbus", dbus_code: dbus_code(DBusError::name(other).as_str()) },
+        }
+    }
+
+    fn dbus_code(name: &str) -> &'static str {
+        let name = name.strip_prefix("org.freedesktop.DBus.Error.").unwrap_or(name);
+        match name {
+            "Failed" => "failed",
+            "NoMemory" => "no_memory",
+            "ServiceUnknown" => "service_unknown",
+            "NameHasNoOwner" => "name_has_no_owner",
+            "NoReply" => "no_reply",
+            "IOError" => "io_error",
+            "BadAddress" => "bad_address",
+            "NotSupported" => "not_supported",
+            "LimitsExceeded" => "limits_exceeded",
+            "AccessDenied" => "access_denied",
+            "AuthFailed" => "auth_failed",
+            "NoServer" => "no_server",
+            "Timeout" => "timeout",
+            "NoNetwork" => "no_network",
+            "AddressInUse" => "address_in_use",
+            "Disconnected" => "disconnected",
+            "InvalidArgs" => "invalid_args",
+            "FileNotFound" => "file_not_found",
+            "FileExists" => "file_exists",
+            "UnknownMethod" => "unknown_method",
+            "UnknownObject" => "unknown_object",
+            "UnknownInterface" => "unknown_interface",
+            "UnknownProperty" => "unknown_property",
+            "PropertyReadOnly" => "property_read_only",
+            "TimedOut" => "timed_out",
+            "MatchRuleNotFound" => "match_rule_not_found",
+            "MatchRuleInvalid" => "match_rule_invalid",
+            "Spawn.ExecFailed" => "spawn_exec_failed",
+            "Spawn.ForkFailed" => "spawn_fork_failed",
+            "Spawn.ChildExited" => "spawn_child_exited",
+            "Spawn.ChildSignaled" => "spawn_child_signaled",
+            "Spawn.Failed" => "spawn_failed",
+            "Spawn.FailedToSetup" => "spawn_failed_to_setup",
+            "Spawn.ConfigInvalid" => "spawn_config_invalid",
+            "Spawn.ServiceNotValid" => "spawn_service_not_valid",
+            "Spawn.ServiceNotFound" => "spawn_service_not_found",
+            "Spawn.PermissionsInvalid" => "spawn_permissions_invalid",
+            "Spawn.FileInvalid" => "spawn_file_invalid",
+            "Spawn.NoMemory" => "spawn_no_memory",
+            "UnixProcessIdUnknown" => "unix_process_id_unknown",
+            "InvalidSignature" => "invalid_signature",
+            "InvalidFileContent" => "invalid_file_content",
+            "SELinuxSecurityContextUnknown" => "selinux_security_context_unknown",
+            "AdtAuditDataUnknown" => "adt_audit_data_unknown",
+            "ObjectPathInUse" => "object_path_in_use",
+            "InconsistentMessage" => "inconsistent_message",
+            "InteractiveAuthorizationRequired" => "interactive_authorization_required",
+            "NotContainer" => "not_container",
+            _ => "other",
+        }
     }
 }
 
@@ -528,5 +875,53 @@ mod tests {
 
         ttl_store.delete(ttl_key).unwrap();
         drop(bus);
+    }
+
+    #[cfg(feature = "kwallet-diagnostics")]
+    fn classified(error: &Error) -> (&'static str, &'static str) {
+        let failure = super::diagnostics::classify(error);
+        (failure.category, failure.dbus_code)
+    }
+
+    #[cfg(feature = "kwallet-diagnostics")]
+    #[test]
+    fn diagnostics_classification_uses_only_fixed_vocabulary() {
+        use std::sync::Arc;
+
+        assert_eq!(classified(&Error::Locked), ("locked", "unknown"));
+        assert_eq!(classified(&Error::Prompt), ("prompt", "unknown"));
+        assert_eq!(classified(&Error::PromptDisconnected), ("prompt_disconnected", "unknown"));
+        assert_eq!(classified(&Error::NoResult), ("not_found", "unknown"));
+        assert_eq!(classified(&Error::Unavailable), ("unavailable", "unknown"));
+        assert_eq!(classified(&Error::Crypto("SYNTHETIC_CRYPTO_MARKER")), ("crypto", "unknown"));
+        assert_eq!(
+            classified(&Error::Zbus(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "SYNTHETIC_IO_MARKER",
+            ))))),
+            ("io", "unknown")
+        );
+        assert_eq!(
+            classified(&Error::Zbus(zbus::Error::Handshake("SYNTHETIC_HANDSHAKE_MARKER".into()))),
+            ("handshake", "unknown")
+        );
+        assert_eq!(
+            classified(&Error::Zbus(zbus::Error::Failure("SYNTHETIC_FAILURE_MARKER".into()))),
+            ("protocol", "unknown")
+        );
+        assert_eq!(
+            classified(&Error::Zbus(zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
+                "SYNTHETIC_FDO_MARKER".into(),
+            ))))),
+            ("dbus", "service_unknown")
+        );
+        assert_eq!(
+            classified(&Error::ZbusFdo(zbus::fdo::Error::AccessDenied("SYNTHETIC_ACCESS_MARKER".into()))),
+            ("dbus", "access_denied")
+        );
+        assert_eq!(
+            classified(&Error::ZbusFdo(zbus::fdo::Error::Timeout("SYNTHETIC_TIMEOUT_MARKER".into()))),
+            ("dbus", "timeout")
+        );
     }
 }

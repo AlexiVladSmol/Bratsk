@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+kwallet-diagnostics = []
+
 [dependencies]
 bratsk-core = { path = "../bratsk-core" }
 bratsk-platform = { path = "../bratsk-platform" }
