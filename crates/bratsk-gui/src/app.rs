@@ -323,6 +323,46 @@ impl LogFilter {
     }
 }
 
+/// Признаки текущего списка строк журнала, по которым окно понимает, что кэш
+/// отфильтрованных индексов устарел. Штатные изменения списка — добавление в
+/// конец, удаление старых строк при переполнении и очистка — меняют хотя бы
+/// одно из этих значений; само содержимое строк при этом не просматривается.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogLinesStamp {
+    log_seq: u64,
+    len: usize,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+}
+
+impl LogLinesStamp {
+    fn new(lines: &[LogLine], log_seq: u64) -> Self {
+        Self {
+            log_seq,
+            len: lines.len(),
+            first_seq: lines.first().map(|line| line.seq),
+            last_seq: lines.last().map(|line| line.seq),
+        }
+    }
+}
+
+/// Кэш отфильтрованных индексов строк журнала для текущих фильтра, поиска и
+/// состояния списка. Хранится в данных egui, чтобы не пересчитывать строки и
+/// не понижать регистр сообщений на каждом кадре.
+#[derive(Clone)]
+struct LogViewCache {
+    stamp: LogLinesStamp,
+    filter: LogFilter,
+    search: String,
+    rows: Arc<Vec<usize>>,
+}
+
+impl LogViewCache {
+    fn matches(&self, stamp: LogLinesStamp, filter: LogFilter, search: &str) -> bool {
+        self.stamp == stamp && self.filter == filter && self.search == search
+    }
+}
+
 pub struct BratskApp {
     engine: Arc<Engine>,
     shutdown: Arc<ShutdownController>,
@@ -1435,21 +1475,42 @@ impl BratskApp {
         });
         ui.separator();
 
-        let search = self.log_search.to_lowercase();
-        let filter = self.log_filter;
-        let rows: Vec<&LogLine> = self
-            .log_lines
-            .iter()
-            .filter(|l| filter.shows(l.level))
-            .filter(|l| search.is_empty() || l.message.to_lowercase().contains(&search))
-            .collect();
+        let cache_id = egui::Id::unique("bratsk.log_panel.view_cache");
+        let stamp = LogLinesStamp::new(&self.log_lines, self.log_seq);
+        let cached = ui.ctx().data(|data| data.get_temp::<Arc<LogViewCache>>(cache_id));
+        let rows = match cached.filter(|cache| cache.matches(stamp, self.log_filter, &self.log_search)) {
+            Some(cache) => Arc::clone(&cache.rows),
+            None => {
+                let search = self.log_search.to_lowercase();
+                let filter = self.log_filter;
+                let rows = Arc::new(
+                    self.log_lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| filter.shows(l.level))
+                        .filter(|(_, l)| search.is_empty() || l.message.to_lowercase().contains(&search))
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>(),
+                );
+                let cache = Arc::new(LogViewCache {
+                    stamp,
+                    filter,
+                    search: self.log_search.clone(),
+                    rows: Arc::clone(&rows),
+                });
+                ui.ctx().data_mut(|data| data.insert_temp(cache_id, cache));
+                rows
+            }
+        };
+        let log_lines = &self.log_lines;
         let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show_rows(
             ui,
             row_h,
             rows.len(),
             |ui, range| {
-                for l in &rows[range] {
+                for &index in &rows[range] {
+                    let l = &log_lines[index];
                     let color = match l.level {
                         Level::ERROR => palette.error,
                         Level::WARN => palette.warning,
@@ -6741,5 +6802,401 @@ mod uri_import_tests {
         assert!(!path.exists(), "ошибочный импорт не должен писать settings.toml");
         assert!(app.existing_saver().is_none(), "ошибочный импорт не должен запускать сохранение");
         assert!(!app.form_dirty(), "при ошибке форма должна оставаться прежней");
+    }
+}
+
+#[cfg(test)]
+mod log_cache_tests {
+    //! #59: кэш отфильтрованных индексов журнала должен пересобираться при
+    //! добавлении и удалении строк, смене фильтра и поиска, а на большом
+    //! журнале — давать те же строки, что и полный независимый расчёт.
+
+    use super::test_support::{make_engine, prior_proxy, runtime, FakeOps, TempDir};
+    use super::*;
+    use bratsk_app::secrets::MemoryStore;
+
+    fn app_fixture(capacity: usize) -> (tokio::runtime::Runtime, TempDir, BratskApp) {
+        let rt = runtime();
+        let dir = TempDir::new("log-cache");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let app = BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings: Settings::default(),
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(MemoryStore::default()),
+            removed: Vec::new(),
+            selected: None,
+            form: None,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(capacity),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        };
+        (rt, dir, app)
+    }
+
+    fn cache_id() -> egui::Id {
+        egui::Id::unique("bratsk.log_panel.view_cache")
+    }
+
+    fn cached_cache(ctx: &egui::Context) -> Option<Arc<LogViewCache>> {
+        ctx.data(|data| data.get_temp::<Arc<LogViewCache>>(cache_id()))
+    }
+
+    fn cached_rows(ctx: &egui::Context) -> Vec<usize> {
+        cached_cache(ctx).expect("кэш журнала должен быть записан").rows.as_ref().clone()
+    }
+
+    fn render_log(app: &mut BratskApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.log_panel(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_text(output: &egui::FullOutput) -> String {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn click_text(app: &mut BratskApp, ctx: &egui::Context, label: &str) {
+        let output = render_log(app, ctx, Vec::new());
+        let center = find_text_center(&output.shapes, label)
+            .unwrap_or_else(|| panic!("кнопка «{label}» не найдена: {}", rendered_text(&output)));
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_log(app, ctx, vec![egui::Event::PointerMoved(center)]);
+        let _ = render_log(app, ctx, vec![pointer(true)]);
+        let _ = render_log(app, ctx, vec![pointer(false)]);
+    }
+
+    fn matches_filter(filter: LogFilter, level: Level) -> bool {
+        match filter {
+            LogFilter::Errors => level == Level::ERROR,
+            LogFilter::Warnings => matches!(level, Level::ERROR | Level::WARN),
+            LogFilter::Info => matches!(level, Level::ERROR | Level::WARN | Level::INFO),
+            LogFilter::Debug => {
+                matches!(level, Level::ERROR | Level::WARN | Level::INFO | Level::DEBUG | Level::TRACE)
+            }
+        }
+    }
+
+    fn expected_rows(lines: &[LogLine], filter: LogFilter, search: &str) -> Vec<usize> {
+        let needle = search.to_lowercase();
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches_filter(filter, line.level))
+            .filter(|(_, line)| needle.is_empty() || line.message.to_lowercase().contains(&needle))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    #[test]
+    fn cache_updates_on_add_clear_filter_and_search() {
+        let (_rt, _dir, mut app) = app_fixture(64);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        for (level, message) in [
+            (Level::ERROR, "Сбой сети Alpha"),
+            (Level::WARN, "Предупреждение beta"),
+            (Level::INFO, "Обычное сообщение Gamma"),
+            (Level::DEBUG, "Отладка delta"),
+            (Level::TRACE, "Трасса epsilon"),
+        ] {
+            app.log.push(level, message.to_owned());
+        }
+        app.poll();
+        assert_eq!(app.log_lines.len(), 5);
+        assert_eq!(app.log_seq, 5);
+
+        let output = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![0, 1, 2], "фильтр «Обычный» должен скрыть DEBUG/TRACE");
+        let first_cache = cached_cache(&ctx).expect("кэш должен быть записан после первого кадра");
+        assert_eq!(first_cache.stamp, LogLinesStamp::new(&app.log_lines, app.log_seq));
+        assert!(first_cache.filter == LogFilter::Info);
+        assert_eq!(first_cache.search, "");
+        let text = rendered_text(&output);
+        for expected in ["Сбой сети Alpha", "Предупреждение beta", "Обычное сообщение Gamma"]
+        {
+            assert!(text.contains(expected), "в кадре нет строки «{expected}»: {text}");
+        }
+        for hidden in ["Отладка delta", "Трасса epsilon"] {
+            assert!(!text.contains(hidden), "строка «{hidden}» не должна показываться: {text}");
+        }
+
+        // Кадр без изменений должен использовать тот же кэш, а не пересобирать его.
+        let same_output = render_log(&mut app, &ctx, Vec::new());
+        let same_cache = cached_cache(&ctx).unwrap();
+        assert!(
+            Arc::ptr_eq(&first_cache.rows, &same_cache.rows),
+            "неизменный кадр должен переиспользовать готовые индексы, а не пересчитывать их"
+        );
+        assert_eq!(cached_rows(&ctx), vec![0, 1, 2]);
+        assert!(rendered_text(&same_output).contains("Обычное сообщение Gamma"));
+
+        // Смена фильтра.
+        app.log_filter = LogFilter::Warnings;
+        let warnings_output = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![0, 1]);
+        let warnings_cache = cached_cache(&ctx).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first_cache.rows, &warnings_cache.rows),
+            "смена фильтра должна пересчитать индексы"
+        );
+        let warnings_text = rendered_text(&warnings_output);
+        assert!(warnings_text.contains("Сбой сети Alpha"));
+        assert!(warnings_text.contains("Предупреждение beta"));
+        assert!(!warnings_text.contains("Обычное сообщение Gamma"));
+
+        app.log_filter = LogFilter::Errors;
+        let _ = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![0]);
+
+        app.log_filter = LogFilter::Debug;
+        let debug_output = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![0, 1, 2, 3, 4]);
+        assert!(rendered_text(&debug_output).contains("Трасса epsilon"));
+
+        // Смена поиска: регистр не важен, в том числе для кириллицы.
+        app.log_filter = LogFilter::Info;
+        app.log_search = "СБОЙ СЕТИ".into();
+        let search_output = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![0]);
+        let search_cache = cached_cache(&ctx).unwrap();
+        assert_eq!(search_cache.search, "СБОЙ СЕТИ");
+        let search_text = rendered_text(&search_output);
+        assert!(search_text.contains("Сбой сети Alpha"));
+        assert!(!search_text.contains("Предупреждение beta"));
+        assert!(!search_text.contains("Обычное сообщение Gamma"));
+
+        app.log_search = "gamma".into();
+        let _ = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![2]);
+
+        app.log_search = "нет-такой-строки".into();
+        let empty_output = render_log(&mut app, &ctx, Vec::new());
+        assert!(cached_rows(&ctx).is_empty());
+        let empty_text = rendered_text(&empty_output);
+        for hidden in ["Сбой сети Alpha", "Предупреждение beta", "Обычное сообщение Gamma"]
+        {
+            assert!(
+                !empty_text.contains(hidden),
+                "при несовпавшем поиске видна строка «{hidden}»: {empty_text}"
+            );
+        }
+        app.log_search.clear();
+        let restored_output = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![0, 1, 2]);
+        assert!(rendered_text(&restored_output).contains("Обычное сообщение Gamma"));
+
+        // Добавление подходящей строки.
+        app.log.push(Level::INFO, "Новая строка Omega".into());
+        app.poll();
+        let added_output = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![0, 1, 2, 5]);
+        assert!(rendered_text(&added_output).contains("Новая строка Omega"));
+
+        // Добавление строки, скрытой фильтром, не должно менять выдачу.
+        app.log.push(Level::DEBUG, "Скрытая строка eta".into());
+        app.poll();
+        let hidden_output = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![0, 1, 2, 5], "DEBUG не должен попадать под фильтр «Обычный»");
+        assert!(!rendered_text(&hidden_output).contains("Скрытая строка eta"));
+
+        // Удаление строк кнопкой «Очистить»: log_seq не меняется, но кэш
+        // обязан сброситься, иначе останутся индексы за пределами списка.
+        click_text(&mut app, &ctx, "Очистить");
+        assert!(app.log_lines.is_empty(), "кнопка «Очистить» должна удалить строки журнала");
+        assert!(cached_rows(&ctx).is_empty(), "после очистки в кэше не должно остаться старых индексов");
+        assert_eq!(app.log_seq, 7, "очистка не сбрасывает сквозной номер");
+        let cleared_output = render_log(&mut app, &ctx, Vec::new());
+        assert!(!rendered_text(&cleared_output).contains("Новая строка Omega"));
+
+        // После очистки новые строки имеют следующие номера и снова попадают в кэш.
+        app.log.push(Level::WARN, "После очистки Zeta".into());
+        app.poll();
+        assert_eq!(app.log_lines.len(), 1);
+        assert_eq!(app.log_lines[0].seq, 8, "нумерация LogBuffer продолжается после очистки");
+        let after_clear_output = render_log(&mut app, &ctx, Vec::new());
+        assert_eq!(cached_rows(&ctx), vec![0]);
+        assert!(rendered_text(&after_clear_output).contains("После очистки Zeta"));
+    }
+
+    #[test]
+    fn large_journal_cache_matches_reference_and_tracks_rolling_deletion() {
+        let (_rt, _dir, mut app) = app_fixture(5000);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        for i in 1..=5000u64 {
+            let level = match i % 5 {
+                0 => Level::ERROR,
+                1 => Level::WARN,
+                2 => Level::INFO,
+                3 => Level::DEBUG,
+                _ => Level::TRACE,
+            };
+            let message = if i % 17 == 0 {
+                format!("Сбой Канал-{i}")
+            } else if i % 29 == 0 {
+                format!("Событие channel-{i}")
+            } else {
+                format!("Строка журнала {i}")
+            };
+            app.log.push(level, message);
+        }
+        app.poll();
+        assert_eq!(app.log_lines.len(), 5000);
+        assert_eq!(app.log_seq, 5000);
+        app.log_filter = LogFilter::Info;
+        app.log_search = "канал".into();
+
+        let output = render_log(&mut app, &ctx, Vec::new());
+        let expected = expected_rows(&app.log_lines, app.log_filter, &app.log_search);
+        assert!(
+            expected.len() > 100,
+            "ожидалось много совпадений на 5000 строках, получено {}",
+            expected.len()
+        );
+        assert_eq!(cached_rows(&ctx), expected, "кэш должен совпадать с независимым расчётом");
+        let first_cache = cached_cache(&ctx).unwrap();
+        let text = rendered_text(&output);
+        assert!(
+            expected.iter().any(|&index| text.contains(&app.log_lines[index].to_string())),
+            "ни одна совпавшая строка не отрисована: {text}"
+        );
+        for forbidden in ["Строка журнала", "channel", "Новая запись"] {
+            assert!(
+                !text.contains(forbidden),
+                "в кадр попала строка вне фильтра/поиска ({forbidden}): {text}"
+            );
+        }
+
+        // Повторный кадр на большом журнале не пересобирает кэш.
+        let second_output = render_log(&mut app, &ctx, Vec::new());
+        let second_cache = cached_cache(&ctx).unwrap();
+        assert!(
+            Arc::ptr_eq(&first_cache.rows, &second_cache.rows),
+            "неизменный большой журнал не должен пересчитывать индексы"
+        );
+        assert_eq!(cached_rows(&ctx), expected);
+        let second_text = rendered_text(&second_output);
+        assert!(second_text.lines().any(|line| line.contains("Сбой Канал-")), "{second_text}");
+
+        // Переполнение на 25 строк удаляет старые строки из начала окна.
+        for i in 5001..=5025u64 {
+            let level = if i == 5010 {
+                Level::WARN
+            } else if i == 5020 {
+                Level::ERROR
+            } else {
+                Level::INFO
+            };
+            let message = if i == 5010 {
+                format!("СБОЙ КАНАЛ-{i}")
+            } else if i == 5020 {
+                format!("Сбой Канал-{i}")
+            } else {
+                format!("Новая запись {i}")
+            };
+            app.log.push(level, message);
+        }
+        app.poll();
+        assert_eq!(app.log_lines.len(), 5000, "окно журнала ограничено 5000 строками");
+        assert_eq!(app.log_lines.first().unwrap().seq, 26);
+        assert_eq!(app.log_lines.last().unwrap().seq, 5025);
+        assert_eq!(app.log_seq, 5025);
+
+        let rolled_output = render_log(&mut app, &ctx, Vec::new());
+        let expected_after = expected_rows(&app.log_lines, app.log_filter, &app.log_search);
+        let rows_after = cached_rows(&ctx);
+        assert_eq!(rows_after, expected_after, "после удаления старых строк индексы должны пересчитаться");
+        assert_ne!(rows_after, expected, "старые индексы не должны остаться после сдвига журнала");
+        for &index in &rows_after {
+            assert!(index < app.log_lines.len());
+            assert!(app.log_lines[index].message.to_lowercase().contains("канал"));
+            assert!(matches!(app.log_lines[index].level, Level::ERROR | Level::WARN | Level::INFO));
+        }
+        let rolled_text = rendered_text(&rolled_output);
+        assert!(
+            expected_after.iter().any(|&index| rolled_text.contains(&app.log_lines[index].to_string())),
+            "после сдвига ни одна совпавшая строка не отрисована: {rolled_text}"
+        );
+        for forbidden in ["Строка журнала", "channel", "Новая запись"] {
+            assert!(
+                !rolled_text.contains(forbidden),
+                "после сдвига в кадр попала строка вне фильтра/поиска ({forbidden}): {rolled_text}"
+            );
+        }
+
+        // Другой регистр того же поиска даёт те же строки.
+        app.log_search = "КАНАЛ".into();
+        let _ = render_log(&mut app, &ctx, Vec::new());
+        let expected_upper = expected_rows(&app.log_lines, app.log_filter, &app.log_search);
+        assert_eq!(expected_upper, expected_after);
+        assert_eq!(cached_rows(&ctx), expected_upper);
+
+        // Подробный фильтр добавляет совпадения уровня DEBUG/TRACE.
+        app.log_filter = LogFilter::Debug;
+        let _ = render_log(&mut app, &ctx, Vec::new());
+        let expected_debug = expected_rows(&app.log_lines, app.log_filter, &app.log_search);
+        assert!(expected_debug.len() > expected_upper.len());
+        assert_eq!(cached_rows(&ctx), expected_debug);
     }
 }
