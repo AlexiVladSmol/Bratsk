@@ -9,9 +9,10 @@
 //!   `QueryFullProcessImageNameW`.
 //!
 //! Неизвестный процесс — явная ошибка с [`io::ErrorKind`] (`NotFound` для
-//! короткоживущего соединения, `PermissionDenied` при недостатке прав,
-//! `Unsupported` на неподдерживаемой платформе или при недоступных таблицах,
-//! `InvalidData` при некорректных данных/PID 0), а не выдуманный PID.
+//! короткоживущего соединения или неоднозначного UDP-сокета с равнозначными
+//! владельцами, `PermissionDenied` при недостатке прав, `Unsupported` на
+//! неподдерживаемой платформе или при недоступных таблицах, `InvalidData` при
+//! некорректных данных/PID 0), а не выдуманный PID.
 //!
 //! Синхронный [`ProcessResolver::resolve`] читает данные ОС и может
 //! блокировать поток. Для UI и асинхронного кода используйте
@@ -28,7 +29,8 @@
 //!   Если один inode унаследован несколькими процессами, возвращается
 //!   минимальный PID; наследование и идентичность — задача #86.
 //! * Windows для UDP использует таблицу владельцев без удалённого адреса,
-//!   поэтому UDP сопоставляется по локальному адресу и порту.
+//!   поэтому UDP сопоставляется по локальному адресу и порту; при равенстве
+//!   лучших кандидатов с разными владельцами принадлежность не предполагается.
 //! * Короткоживущее соединение может исчезнуть между приёмом и запросом;
 //!   это явный `NotFound`, а не догадка о PID.
 //! * PID — не вечная идентичность: процесс может завершиться и
@@ -265,18 +267,38 @@ pub(crate) struct RowCandidate {
     pub has_owner: bool,
 }
 
-/// Выбирает наиболее подходящую строку таблицы сокетов.
+/// Выбирает наиболее подходящую строку таблицы сокетов без проверки
+/// владельцев (совместимая вспомогательная функция для сопоставления строк).
 ///
 /// Строка с известным владельцем (inode/PID) важнее строки без владельца;
 /// при равенстве предпочтение у точного совпадения локального и удалённого
 /// адресов. Строки прослушивания TCP не считаются клиентским сокетом.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(all(any(target_os = "linux", windows), test))]
 pub(crate) fn choose_candidate<'a, T>(
     rows: impl IntoIterator<Item = &'a T>,
     query: &LocalSocket,
     candidate: impl Fn(&'a T) -> &'a RowCandidate,
 ) -> Option<&'a T> {
-    let mut best: Option<(&'a T, u8)> = None;
+    choose_candidate_with_owner(rows, query, candidate, |_| 0).ok().flatten()
+}
+
+/// Выбирает наиболее подходящую строку таблицы сокетов и отклоняет
+/// неоднозначный UDP-сокет, если лучший ранг делят кандидаты с разными
+/// владельцами (`inode` на Linux, `pid` на Windows).
+///
+/// Строка с известным владельцем важнее строки без владельца; при равенстве
+/// предпочтение у точного совпадения локального и удалённого адресов. Для
+/// UDP при совпадении максимального ранга у разных владельцев принадлежность
+/// не предполагается: возвращается явная ошибка неоднозначности.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn choose_candidate_with_owner<'a, T>(
+    rows: impl IntoIterator<Item = &'a T>,
+    query: &LocalSocket,
+    candidate: impl Fn(&'a T) -> &'a RowCandidate,
+    owner: impl Fn(&'a T) -> u64,
+) -> io::Result<Option<&'a T>> {
+    let mut best: Option<(&'a T, u8, u64)> = None;
+    let mut ambiguous = false;
     for row in rows {
         let view = candidate(row);
         let Some(score) = candidate_score(view, query) else {
@@ -285,11 +307,31 @@ pub(crate) fn choose_candidate<'a, T>(
         // Владелец важнее степени совпадения адресов, но внутри группы —
         // точное совпадение 5-tuple.
         let rank = ((view.has_owner as u8) << 4) | score;
-        if best.is_none_or(|(_, best_rank)| rank > best_rank) {
-            best = Some((row, rank));
+        let row_owner = owner(row);
+        match best {
+            None => best = Some((row, rank, row_owner)),
+            Some((_, best_rank, _)) if rank > best_rank => {
+                best = Some((row, rank, row_owner));
+                ambiguous = false;
+            }
+            Some((_, best_rank, best_owner)) if rank == best_rank => {
+                if query.protocol == SocketProtocol::Udp && view.has_owner && row_owner != best_owner {
+                    ambiguous = true;
+                }
+            }
+            Some(_) => {}
         }
     }
-    best.map(|(row, _)| row)
+    if ambiguous {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "неоднозначный UDP-сокет {}: несколько процессов с одинаковым приоритетом владеют сокетом; принадлежность не предполагается",
+                socket_label(query)
+            ),
+        ));
+    }
+    Ok(best.map(|(row, _, _)| row))
 }
 
 #[cfg(any(target_os = "linux", windows))]

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{
-    choose_candidate, is_wildcard_endpoint, resolve_process_async, socket_label, LocalSocket, ProcessInfo,
-    ProcessResolver, RowCandidate, SocketProtocol,
+    choose_candidate_with_owner, is_wildcard_endpoint, resolve_process_async, socket_label, LocalSocket,
+    ProcessInfo, ProcessResolver, RowCandidate, SocketProtocol,
 };
 
 /// Linux: определение процесса по таблицам `/proc/net/*` и inode сокета.
@@ -60,16 +60,11 @@ struct SocketRow {
 }
 
 fn resolve_linux(proc_root: &Path, socket: &LocalSocket) -> io::Result<ProcessInfo> {
-    let rows = read_proc_tables(proc_root, socket.protocol)?;
-    let Some(row) = choose_candidate(rows.iter(), socket, |row| &row.candidate) else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "сокет {} не найден в таблице {} (соединение закрыто или короткоживущее?)",
-                socket_label(socket),
-                socket.protocol.label()
-            ),
-        ));
+    let scan = read_proc_tables(proc_root, socket.protocol);
+    let Some(row) =
+        choose_candidate_with_owner(scan.rows.iter(), socket, |row| &row.candidate, |row| row.inode)?
+    else {
+        return Err(scan.no_candidate_error(proc_root, socket));
     };
     if row.inode == 0 {
         return Err(io::Error::new(
@@ -83,46 +78,67 @@ fn resolve_linux(proc_root: &Path, socket: &LocalSocket) -> io::Result<ProcessIn
     find_process(proc_root, row, socket)
 }
 
-fn read_proc_tables(proc_root: &Path, protocol: SocketProtocol) -> io::Result<Vec<SocketRow>> {
+struct ProcTableScan {
+    rows: Vec<SocketRow>,
+    readable: usize,
+    permission_denied: Option<String>,
+    errors: Vec<String>,
+}
+
+impl ProcTableScan {
+    fn no_candidate_error(&self, proc_root: &Path, socket: &LocalSocket) -> io::Error {
+        if let Some(message) = &self.permission_denied {
+            return io::Error::new(io::ErrorKind::PermissionDenied, message.clone());
+        }
+        if let Some(error) = self.errors.first() {
+            return io::Error::other(format!("чтение таблицы сокетов: {error}"));
+        }
+        if self.readable == 0 {
+            return io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "таблицы сокетов {} не найдены в {} (procfs недоступен?)",
+                    socket.protocol.label(),
+                    proc_root.join("net").display()
+                ),
+            );
+        }
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "сокет {} не найден в таблице {} (соединение закрыто или короткоживущее?)",
+                socket_label(socket),
+                socket.protocol.label()
+            ),
+        )
+    }
+}
+
+fn read_proc_tables(proc_root: &Path, protocol: SocketProtocol) -> ProcTableScan {
     let files: [(&str, bool); 2] = match protocol {
         SocketProtocol::Tcp => [("tcp", false), ("tcp6", true)],
         SocketProtocol::Udp => [("udp", false), ("udp6", true)],
     };
     let net_dir = proc_root.join("net");
-    let mut rows = Vec::new();
-    let mut readable = 0usize;
-    let mut errors = Vec::new();
+    let mut scan =
+        ProcTableScan { rows: Vec::new(), readable: 0, permission_denied: None, errors: Vec::new() };
     for (name, v6) in files {
         let path = net_dir.join(name);
         match fs::read_to_string(&path) {
             Ok(text) => {
-                readable += 1;
-                parse_proc_socket_table(&text, v6, protocol, &mut rows);
+                scan.readable += 1;
+                parse_proc_socket_table(&text, v6, protocol, &mut scan.rows);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("чтение {}: {error}", path.display()),
-                ));
+                if scan.permission_denied.is_none() {
+                    scan.permission_denied = Some(format!("чтение {}: {error}", path.display()));
+                }
             }
-            Err(error) => errors.push(format!("{}: {error}", path.display())),
+            Err(error) => scan.errors.push(format!("{}: {error}", path.display())),
         }
     }
-    if let Some(error) = errors.into_iter().next() {
-        return Err(io::Error::other(format!("чтение таблицы сокетов: {error}")));
-    }
-    if readable == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "таблицы сокетов {} не найдены в {} (procfs недоступен?)",
-                protocol.label(),
-                net_dir.display()
-            ),
-        ));
-    }
-    Ok(rows)
+    scan
 }
 
 fn parse_proc_socket_table(text: &str, v6: bool, protocol: SocketProtocol, out: &mut Vec<SocketRow>) {
@@ -284,12 +300,7 @@ fn find_process(proc_root: &Path, row: &SocketRow, socket: &LocalSocket) -> io::
                         format!("нет прав на чтение {} (PID {pid}): {error}", exe.display()),
                     ));
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("процесс PID {pid} завершился до чтения пути: {error}"),
-                    ));
-                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     return Err(io::Error::other(format!("чтение {}: {error}", exe.display())));
                 }

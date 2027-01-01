@@ -23,8 +23,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{
-    choose_candidate, is_wildcard_endpoint, resolve_process_async, socket_label, LocalSocket, ProcessInfo,
-    ProcessResolver, RowCandidate, SocketProtocol,
+    choose_candidate_with_owner, is_wildcard_endpoint, resolve_process_async, socket_label, LocalSocket,
+    ProcessInfo, ProcessResolver, RowCandidate, SocketProtocol,
 };
 
 const MAX_TABLE_BYTES: usize = 64 * 1024 * 1024;
@@ -102,7 +102,9 @@ fn resolve_windows(socket: &LocalSocket) -> io::Result<ProcessInfo> {
         }
     }
 
-    if let Some(row) = choose_candidate(rows.iter(), socket, |row| &row.candidate) {
+    if let Some(row) =
+        choose_candidate_with_owner(rows.iter(), socket, |row| &row.candidate, |row| u64::from(row.pid))?
+    {
         if row.pid == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -143,6 +145,12 @@ fn get_table(name: &str, call: impl Fn(*mut c_void, *mut u32) -> u32) -> io::Res
         return Err(win32_error(rc, name));
     }
     if size == 0 {
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name}: API вернул ERROR_INSUFFICIENT_BUFFER с нулевым размером таблицы"),
+            ));
+        }
         return Ok(TableBuffer { words: Vec::new(), bytes: 0 });
     }
     let mut attempts = 0;
@@ -169,6 +177,12 @@ fn get_table(name: &str, call: impl Fn(*mut c_void, *mut u32) -> u32) -> io::Res
             return Ok(TableBuffer { words: buf, bytes: returned as usize });
         }
         if rc == ERROR_INSUFFICIENT_BUFFER && attempts < 4 {
+            if returned == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{name}: API вернул ERROR_INSUFFICIENT_BUFFER с нулевым размером таблицы"),
+                ));
+            }
             size = returned.max(size);
             attempts += 1;
             continue;
