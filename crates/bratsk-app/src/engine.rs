@@ -13,8 +13,9 @@
 //! ожидания завершения задачи вместе с откатом; по истечении срока задача
 //! продолжает работу, статус остаётся `Stopping`, и ожидание можно повторить.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +54,22 @@ impl Status {
     }
 }
 
+/// Бюджет ожидания повтора восстановления системного прокси в интерфейсе.
+pub const RECOVERY_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Событие фоновой попытки восстановления системного прокси для интерфейса.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryEvent {
+    /// Восстановление успешно завершено, журнал изменений закрыт.
+    Recovered { undone: Vec<String> },
+    /// Восстановление не удалось; журнал сохранён для повторной попытки.
+    Failed(String),
+    /// Операция восстановления сейчас недоступна.
+    Unavailable(String),
+    /// За отведённый бюджет восстановление не завершилось; задача продолжается.
+    TimedOut(String),
+}
+
 /// Исход ожидания [`Engine::shutdown`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownOutcome {
@@ -83,8 +100,43 @@ struct State {
     active: Option<ActiveRun>,
 }
 
+/// Состояние восстановления системного прокси и фоновых повторов отката.
+#[derive(Default)]
+struct RecoveryState {
+    /// Последняя неразрешённая ошибка восстановления (текст для пользователя).
+    failure: Option<String>,
+    retry_running: bool,
+    retry_started: Option<Instant>,
+    retry_timeout_reported: bool,
+    /// События для интерфейса; очередь ограничена, чтобы не расти без предела.
+    events: VecDeque<RecoveryEvent>,
+}
+
+impl RecoveryState {
+    fn push_event(&mut self, event: RecoveryEvent) {
+        const MAX_EVENTS: usize = 8;
+        if self.events.len() >= MAX_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
+    recovery: Mutex<RecoveryState>,
+}
+
+impl Shared {
+    fn lock_recovery(&self) -> std::sync::MutexGuard<'_, RecoveryState> {
+        self.recovery.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn publish_recovery_failure(&self, message: String) {
+        let mut recovery = self.lock_recovery();
+        recovery.failure = Some(message.clone());
+        recovery.push_event(RecoveryEvent::Failed(message));
+    }
 }
 
 pub struct Engine {
@@ -108,6 +160,7 @@ impl Engine {
                     next_id: 0,
                     active: None,
                 }),
+                recovery: Mutex::new(RecoveryState::default()),
             }),
             state_dir,
             ops,
@@ -148,9 +201,125 @@ impl Engine {
 
     /// Откат изменений, оставшихся после аварийного завершения (вызывать при старте приложения).
     pub fn recover(&self) -> Result<Option<RecoveryReport>, JournalError> {
-        let (changes, report) = SystemChanges::begin(&self.state_dir, self.ops.clone())?;
-        changes.keep_journal_for_recovery();
-        Ok(report)
+        let result = recover_system_proxy(&self.state_dir, self.ops.clone());
+        self.record_sync_recovery(&result);
+        result
+    }
+
+    fn record_sync_recovery(&self, result: &Result<Option<RecoveryReport>, JournalError>) {
+        let mut recovered_clean = false;
+        {
+            let mut recovery = self.shared.lock_recovery();
+            match result {
+                Ok(Some(report)) if report.is_clean() => {
+                    let had_failure = recovery.failure.take().is_some();
+                    if had_failure {
+                        recovery.push_event(RecoveryEvent::Recovered { undone: report.undone.clone() });
+                    }
+                    recovered_clean = true;
+                }
+                Ok(Some(report)) => {
+                    let message = recovery_report_error(report);
+                    recovery.failure = Some(message.clone());
+                    recovery.push_event(RecoveryEvent::Failed(message));
+                }
+                Ok(None) => {
+                    recovery.failure = None;
+                }
+                Err(e) => {
+                    let message = recovery_journal_error(e);
+                    recovery.failure = Some(message.clone());
+                    recovery.push_event(RecoveryEvent::Unavailable(message));
+                }
+            }
+        }
+        if recovered_clean {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active.is_none() && matches!(state.status, Status::Failed(_)) {
+                state.status = Status::Stopped;
+            }
+        }
+    }
+
+    /// Текст последней неразрешённой ошибки восстановления системного прокси.
+    pub fn recovery_failure(&self) -> Option<String> {
+        self.shared.lock_recovery().failure.clone()
+    }
+
+    /// Выполняется ли сейчас фоновая попытка восстановления системного прокси.
+    pub fn recovery_retry_running(&self) -> bool {
+        self.shared.lock_recovery().retry_running
+    }
+
+    /// Забирает события восстановления для интерфейса, проверяя истечение
+    /// бюджета текущей попытки. Очередь событий ограничена внутри движка.
+    pub fn take_recovery_events(&self) -> Vec<RecoveryEvent> {
+        let mut events = Vec::new();
+        {
+            let mut recovery = self.shared.lock_recovery();
+            if recovery.retry_running && !recovery.retry_timeout_reported {
+                let timed_out =
+                    recovery.retry_started.is_some_and(|started| started.elapsed() >= RECOVERY_RETRY_TIMEOUT);
+                if timed_out {
+                    recovery.retry_timeout_reported = true;
+                    let message = format!(
+                        "Повтор восстановления системного прокси не завершился за {:?} (таймаут); \
+                         операция продолжается, журнал сохранён для повтора",
+                        RECOVERY_RETRY_TIMEOUT
+                    );
+                    recovery.failure = Some(message.clone());
+                    recovery.push_event(RecoveryEvent::TimedOut(message));
+                }
+            }
+            events.extend(recovery.events.drain(..));
+        }
+        events
+    }
+
+    /// Запускает однократную фоновую попытку восстановления системного прокси.
+    ///
+    /// Повторный вызов во время уже идущей попытки не создаёт вторую задачу.
+    /// Если движок активен, операция недоступна и возвращается причина.
+    pub fn start_recovery_retry(&self) -> Result<(), String> {
+        {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.status.is_active() || state.active.is_some() {
+                return Err("Повтор отката недоступен: Bratsk ещё запущен или останавливается".into());
+            }
+        }
+        {
+            let mut recovery = self.shared.lock_recovery();
+            if recovery.retry_running {
+                return Ok(());
+            }
+            if recovery.failure.is_none() {
+                let message: String =
+                    "Восстановление системного прокси недоступно: журнал изменений не найден".into();
+                recovery.push_event(RecoveryEvent::Unavailable(message));
+                return Ok(());
+            }
+            recovery.retry_running = true;
+            recovery.retry_started = Some(Instant::now());
+            recovery.retry_timeout_reported = false;
+        }
+        let shared = self.shared.clone();
+        let state_dir = self.state_dir.clone();
+        let ops = self.ops.clone();
+        let spawned = std::thread::Builder::new().name("bratsk-recover".into()).spawn(move || {
+            let result = recover_system_proxy(&state_dir, ops);
+            apply_recovery_retry_result(&shared, result);
+        });
+        if let Err(e) = spawned {
+            let mut recovery = self.shared.lock_recovery();
+            recovery.retry_running = false;
+            recovery.retry_started = None;
+            recovery.retry_timeout_reported = false;
+            let message = format!("Не удалось запустить повтор отката: {e}");
+            recovery.failure = Some(message.clone());
+            recovery.push_event(RecoveryEvent::Unavailable(message.clone()));
+            return Err(message);
+        }
+        Ok(())
     }
 
     /// Запуск с профилем `settings.active()`.
@@ -176,6 +345,9 @@ impl Engine {
         profile.validate().map_err(|e| e.to_string())?;
         if !settings.mode.available() {
             return Err(format!("режим «{}» появится на следующих этапах", settings.mode.label()));
+        }
+        if self.shared.lock_recovery().retry_running {
+            return Err("идёт восстановление системного прокси — повторите запуск после завершения".into());
         }
         let token = CancellationToken::new();
         let (done_tx, _) = watch::channel(false);
@@ -319,6 +491,72 @@ pub async fn make_dialer(protect: bool, profiles: &[&ProxyProfile]) -> Arc<dyn D
     Arc::new(DirectDialer::default())
 }
 
+fn recover_system_proxy(
+    state_dir: &Path,
+    ops: Arc<dyn SystemOps>,
+) -> Result<Option<RecoveryReport>, JournalError> {
+    let (changes, report) = SystemChanges::begin(state_dir, ops)?;
+    changes.keep_journal_for_recovery();
+    Ok(report)
+}
+
+fn recovery_report_error(report: &RecoveryReport) -> String {
+    let joined = report.failed.join("; ");
+    let unavailable = report
+        .failed
+        .iter()
+        .any(|failure| failure.contains("не поддерживается") || failure.to_lowercase().contains("недоступ"));
+    if unavailable {
+        format!("Восстановление системного прокси недоступно: {joined}")
+    } else {
+        format!("не всё удалось откатить (повтор при следующем запуске): {joined}")
+    }
+}
+
+fn recovery_journal_error(error: &JournalError) -> String {
+    format!("Восстановление системного прокси недоступно: {error}")
+}
+
+fn apply_recovery_retry_result(shared: &Shared, result: Result<Option<RecoveryReport>, JournalError>) {
+    let (failure, event, restored) = match result {
+        Ok(Some(report)) if report.is_clean() => {
+            let undone = report.undone.clone();
+            info!("системные настройки восстановлены повтором отката: {}", undone.join("; "));
+            (None, RecoveryEvent::Recovered { undone }, true)
+        }
+        Ok(Some(report)) => {
+            let message = recovery_report_error(&report);
+            warn!("{message}");
+            (Some(message.clone()), RecoveryEvent::Failed(message), false)
+        }
+        Ok(None) => {
+            let message: String =
+                "Восстановление системного прокси недоступно: журнал изменений не найден".into();
+            warn!("{message}");
+            (Some(message.clone()), RecoveryEvent::Unavailable(message), false)
+        }
+        Err(error) => {
+            let message = recovery_journal_error(&error);
+            warn!("{message}");
+            (Some(message.clone()), RecoveryEvent::Unavailable(message), false)
+        }
+    };
+    {
+        let mut recovery = shared.lock_recovery();
+        recovery.retry_running = false;
+        recovery.retry_started = None;
+        recovery.retry_timeout_reported = false;
+        recovery.failure = failure;
+        recovery.push_event(event);
+    }
+    if restored {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.status.is_active() && state.active.is_none() && matches!(state.status, Status::Failed(_)) {
+            state.status = Status::Stopped;
+        }
+    }
+}
+
 struct Job {
     shared: Arc<Shared>,
     id: u64,
@@ -388,13 +626,33 @@ impl Job {
         let mut changes = None;
         let mut published = false;
         let result = self.run_steps(&token, &mut changes, &mut published).await;
+        let mut cleanup_failure = None;
         let cleanup = match changes {
             Some(ch) => match rollback_changes(ch).await {
-                Ok(report) => rollback_warning(&report),
-                Err(e) => Some(e),
+                Ok(report) => {
+                    if report.is_clean() {
+                        let mut recovery = self.shared.lock_recovery();
+                        if recovery.failure.take().is_some() {
+                            recovery.push_event(RecoveryEvent::Recovered { undone: report.undone.clone() });
+                        }
+                    } else {
+                        cleanup_failure = Some(format!(
+                            "не всё удалось откатить (повтор при следующем запуске): {}",
+                            report.failed.join("; ")
+                        ));
+                    }
+                    rollback_warning(&report)
+                }
+                Err(e) => {
+                    cleanup_failure = Some(e.clone());
+                    Some(e)
+                }
             },
             None => None,
         };
+        if let Some(message) = cleanup_failure {
+            self.shared.publish_recovery_failure(message);
+        }
         let outcome = match (result, cleanup) {
             (Ok(()), None) => Ok(()),
             (Ok(()), Some(e)) => Err(e),
@@ -459,7 +717,17 @@ impl Job {
                     Err(e) => return Err(format!("не удалось открыть журнал изменений: {e}")),
                 };
             if let Some(r) = rec {
-                warn!("откатаны изменения прошлого сеанса: {:?}; ошибки: {:?}", r.undone, r.failed);
+                if r.is_clean() {
+                    warn!("откатаны изменения прошлого сеанса: {:?}; ошибки: {:?}", r.undone, r.failed);
+                    let mut recovery = self.shared.lock_recovery();
+                    if recovery.failure.take().is_some() {
+                        recovery.push_event(RecoveryEvent::Recovered { undone: r.undone });
+                    }
+                } else {
+                    let message = recovery_report_error(&r);
+                    warn!("{message}");
+                    self.shared.publish_recovery_failure(message);
+                }
             }
             if token.is_cancelled() {
                 *changes = Some(ch);

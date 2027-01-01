@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use bratsk_app::engine::ShutdownOutcome;
+use bratsk_app::engine::{RecoveryEvent, ShutdownOutcome};
 use bratsk_app::settings::{SaveEvents, SettingsSaver};
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
 use bratsk_core::inbound::check_listen_policy;
@@ -412,7 +412,7 @@ impl BratskApp {
             .and_then(|n| settings.profiles.iter().position(|p| &p.name == n))
             .or(if settings.profiles.is_empty() { None } else { Some(0) });
         let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
-        Self {
+        let mut app = Self {
             engine,
             shutdown,
             close_sent: false,
@@ -431,11 +431,81 @@ impl BratskApp {
             log_search: String::new(),
             notice: None,
             pending_external_start: None,
+        };
+        app.process_recovery_events();
+        app
+    }
+
+    /// Скрывает в тексте уведомления известные секреты текущих профилей и формы.
+    fn redact_notice_text(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for profile in &self.settings.profiles {
+            out = profile.redact_secrets(&out);
         }
+        if let Some(form) = &self.form {
+            let mut secrets: Vec<String> = Vec::new();
+            if !form.username.is_empty() {
+                secrets.push(form.username.clone());
+            }
+            if !form.password.is_empty() {
+                secrets.push(form.password.clone());
+            }
+            if !form.username.is_empty() || !form.password.is_empty() {
+                secrets.push(format!("{}:{}", form.username, form.password));
+            }
+            secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+            for secret in secrets {
+                if !secret.is_empty() {
+                    out = out.replace(&secret, "***");
+                }
+            }
+        }
+        out
     }
 
     fn notify(&mut self, text: impl Into<String>, is_error: bool) {
-        self.notice = Some((text.into(), is_error, Instant::now()));
+        let text = text.into();
+        let text = self.redact_notice_text(&text);
+        self.notice = Some((text, is_error, Instant::now()));
+    }
+
+    /// Переносит в уведомления события восстановления системного прокси.
+    fn process_recovery_events(&mut self) {
+        for event in self.engine.take_recovery_events() {
+            match event {
+                RecoveryEvent::Recovered { undone } => {
+                    if undone.is_empty() {
+                        info!("системный прокси восстановлен");
+                    } else {
+                        info!("системный прокси восстановлен: {}", undone.join("; "));
+                    }
+                    self.notice = None;
+                }
+                RecoveryEvent::Failed(message) | RecoveryEvent::Unavailable(message) => {
+                    let message = self.redact_notice_text(&message);
+                    error!("{message}");
+                    self.notify(message, true);
+                }
+                RecoveryEvent::TimedOut(message) => {
+                    let message = self.redact_notice_text(&message);
+                    error!("{message}");
+                    self.notify(message, true);
+                }
+            }
+        }
+    }
+
+    fn request_recovery_retry(&mut self) {
+        if self.shutdown.close_requested() {
+            self.notify("Приложение завершает работу — повтор отката отменён", true);
+            return;
+        }
+        if let Err(message) = self.engine.start_recovery_retry() {
+            error!("{message}");
+            self.notify(message, true);
+        }
+        // Синхронный отказ (например, журнал отсутствует) виден сразу в этом же кадре.
+        self.process_recovery_events();
     }
 
     fn existing_saver(&self) -> Option<Arc<SettingsSaver>> {
@@ -642,6 +712,7 @@ impl BratskApp {
 
     fn poll(&mut self) {
         self.poll_save_results();
+        self.process_recovery_events();
         let new = self.log.since(self.log_seq);
         if let Some(last) = new.last() {
             self.log_seq = last.seq;
@@ -661,8 +732,9 @@ impl BratskApp {
                 }
             }
         }
-        if let Some((_, _, t)) = &self.notice {
-            if t.elapsed() > Duration::from_secs(8) {
+        if let Some((_, is_error, t)) = &self.notice {
+            // Ошибки остаются до ручного закрытия; обычные сообщения исчезают через 8 секунд.
+            if !*is_error && t.elapsed() > Duration::from_secs(8) {
                 self.notice = None;
             }
         }
@@ -671,6 +743,7 @@ impl BratskApp {
     // ---------- верхняя панель ----------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        self.process_recovery_events();
         let palette = palette::current(ui);
         let status = self.engine.status();
         ui.add_space(4.0);
@@ -705,7 +778,9 @@ impl BratskApp {
                     .active_profile
                     .as_ref()
                     .and_then(|name| self.settings.secret_load_errors.get(name));
+                let recovery_running = self.engine.recovery_retry_running();
                 let can_start = !active
+                    && !recovery_running
                     && !self.shutdown.close_requested()
                     && self.settings.active().is_some()
                     && mode_error.is_none()
@@ -718,7 +793,9 @@ impl BratskApp {
                     )
                     .on_disabled_hover_text(mode_error.or(secret_error.map(String::as_str)).unwrap_or_else(
                         || {
-                            if self.shutdown.close_requested() {
+                            if recovery_running {
+                                "Идёт восстановление системного прокси — дождитесь завершения"
+                            } else if self.shutdown.close_requested() {
                                 "Приложение завершает работу"
                             } else {
                                 "Выберите профиль подключения"
@@ -810,8 +887,52 @@ impl BratskApp {
         if let Some(reason) = self.settings.mode.platform_unavailable_reason() {
             ui.colored_label(palette.warning, reason);
         }
-        if let Some((text, is_error, _)) = &self.notice {
-            ui.colored_label(if *is_error { palette.error } else { palette.warning }, text);
+        if let Some((text, is_error, _)) = self.notice.clone() {
+            let color = if is_error { palette.error } else { palette.warning };
+            let display = self.redact_notice_text(&text);
+            let mut copy = false;
+            let mut dismiss = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(color, &display);
+                if ui.button("Скопировать").on_hover_text("Скопировать текст сообщения").clicked()
+                {
+                    copy = true;
+                }
+                if ui.button("Закрыть").on_hover_text("Скрыть сообщение").clicked() {
+                    dismiss = true;
+                }
+            });
+            if copy {
+                ui.ctx().copy_text(display);
+            }
+            if dismiss {
+                self.notice = None;
+            }
+        }
+        let retry_running = self.engine.recovery_retry_running();
+        let has_recovery_failure = self.engine.recovery_failure().is_some();
+        if !status.is_active()
+            && (has_recovery_failure || retry_running || matches!(&status, Status::Failed(_)))
+        {
+            let mut retry_clicked = false;
+            ui.horizontal_wrapped(|ui| {
+                if has_recovery_failure || retry_running {
+                    ui.colored_label(palette.error, "Системный прокси не восстановлен.");
+                }
+                let retry = ui.add_enabled(!retry_running, egui::Button::new("Повторить откат"));
+                let retry = retry
+                    .on_hover_text("Повторить восстановление системного прокси из журнала изменений")
+                    .on_disabled_hover_text("Повтор отката уже выполняется");
+                if retry_running {
+                    ui.spinner();
+                }
+                if retry.clicked() {
+                    retry_clicked = true;
+                }
+            });
+            if retry_clicked {
+                self.request_recovery_retry();
+            }
         }
         ui.add_space(4.0);
     }
