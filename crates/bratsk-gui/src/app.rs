@@ -8626,6 +8626,145 @@ mod error_notice_recovery_tests {
     }
 
     #[test]
+    fn informational_notice_does_not_overwrite_persistent_error() {
+        let rt = runtime();
+        let dir = TempDir::new("info-keeps-error");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let mut app = build_app(engine, &dir, settings_with_credentials(Mode::LocalOnly));
+
+        app.notify("Постоянная ошибка: сбой сохранения настроек", true);
+        let (error_text, is_error, error_time) = app.notice.clone().expect("ошибка показана");
+        assert!(is_error);
+
+        for info in [
+            "Журнал сохранён: synthetic.log",
+            "Адрес локального прокси скопирован",
+            "Несохранённые изменения профиля отменены",
+        ] {
+            app.notify(info, false);
+            assert_eq!(
+                app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+                Some((error_text.clone(), true)),
+                "информационное уведомление «{info}» затёрло постоянную ошибку"
+            );
+            assert_eq!(
+                app.notice.as_ref().map(|(_, _, timestamp)| *timestamp),
+                Some(error_time),
+                "информационное уведомление не должно обновлять время постоянной ошибки"
+            );
+        }
+        app.poll();
+        assert_eq!(
+            app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+            Some((error_text, true)),
+            "постоянная ошибка не должна исчезать после poll"
+        );
+
+        // Информационные сообщения по-прежнему заменяют друг друга и истекают.
+        app.notice = None;
+        app.notify("Информация 1", false);
+        app.notify("Информация 2", false);
+        assert_eq!(
+            app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+            Some(("Информация 2".into(), false))
+        );
+        if let Some((_, _, timestamp)) = app.notice.as_mut() {
+            *timestamp = Instant::now() - Duration::from_secs(30);
+        }
+        app.poll();
+        assert!(app.notice.is_none(), "информационное сообщение всё ещё исчезает по таймеру");
+
+        // Новая ошибка заменяет прежнюю постоянную ошибку.
+        app.notify("Постоянная ошибка 1", true);
+        app.notify("Постоянная ошибка 2", true);
+        assert_eq!(
+            app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+            Some(("Постоянная ошибка 2".into(), true))
+        );
+    }
+
+    #[test]
+    fn recovered_event_clears_only_its_own_recovery_error() {
+        let rt = runtime();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let prior = prior_proxy();
+
+        // Своё уведомление успешный повтор снимает.
+        let own_dir = TempDir::new("recovered-own-error");
+        let own_ops = FakeOps::new(prior.clone());
+        let own_engine = make_engine(&rt, own_dir.path(), own_ops.clone());
+        let own_settings = settings_with_credentials(Mode::SystemProxy);
+        own_engine.start(&own_settings).unwrap();
+        wait_for(&own_engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        {
+            let prior = prior.clone();
+            own_ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                "синтетический отказ своего восстановления",
+            );
+        }
+        assert_eq!(own_engine.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        let mut own_app = build_app(own_engine.clone(), &own_dir, own_settings);
+        own_app.poll();
+        let own_notice = own_app.notice.clone().expect("ошибка восстановления показана");
+        assert!(own_notice.1, "{own_notice:?}");
+        let _ = click_top_bar(&mut own_app, &ctx, "Повторить откат");
+        wait_until(|| !own_engine.recovery_retry_running(), "успешный повтор не завершился");
+        own_app.poll();
+        assert_eq!(own_engine.recovery_failure(), None);
+        assert_eq!(own_engine.status(), Status::Stopped);
+        assert!(
+            own_app.notice.is_none(),
+            "успешное восстановление снимает своё уведомление: {:?}",
+            own_app.notice
+        );
+
+        // Чужая постоянная ошибка: событие Recovered не должно её снимать.
+        let foreign_dir = TempDir::new("recovered-foreign-error");
+        let foreign_ops = FakeOps::new(prior.clone());
+        let foreign_engine = make_engine(&rt, foreign_dir.path(), foreign_ops.clone());
+        let foreign_settings = settings_with_credentials(Mode::SystemProxy);
+        foreign_engine.start(&foreign_settings).unwrap();
+        wait_for(&foreign_engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        {
+            let prior = prior.clone();
+            foreign_ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                "синтетический отказ восстановления перед чужой ошибкой",
+            );
+        }
+        assert_eq!(foreign_engine.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        let mut foreign_app = build_app(foreign_engine.clone(), &foreign_dir, foreign_settings);
+        foreign_app.poll();
+        assert!(foreign_app.notice.as_ref().is_some_and(|(_, is_error, _)| *is_error));
+        foreign_app.notify("Не удалось сохранить настройки: посторонний постоянный сбой", true);
+        let foreign_notice = foreign_app.notice.clone().expect("чужая ошибка показана");
+        assert!(foreign_notice.1, "{foreign_notice:?}");
+
+        foreign_app.request_recovery_retry();
+        wait_until(|| !foreign_engine.recovery_retry_running(), "повтор после чужой ошибки не завершился");
+        foreign_app.poll();
+        assert_eq!(foreign_engine.recovery_failure(), None, "восстановление завершено");
+        assert_eq!(foreign_engine.status(), Status::Stopped);
+        assert!(!journal_exists(foreign_dir.path()), "журнал восстановления закрыт");
+        assert_eq!(
+            foreign_app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+            Some((foreign_notice.0.clone(), true)),
+            "Recovered не должен снимать чужую постоянную ошибку"
+        );
+        let rendered = rendered_text(&render_top_bar(&mut foreign_app, &ctx, Vec::new()));
+        assert!(rendered.contains("посторонний постоянный сбой"), "{rendered}");
+        assert!(rendered.contains("Остановлено"), "{rendered}");
+
+        // Ручное закрытие чужой ошибки по-прежнему работает.
+        let _ = click_top_bar(&mut foreign_app, &ctx, "Закрыть");
+        assert!(foreign_app.notice.is_none());
+    }
+
+    #[test]
     fn failed_rollback_notice_copy_redacts_secrets_and_retry_clears_ui() {
         let rt = runtime();
         let dir = TempDir::new("error-retry-success");

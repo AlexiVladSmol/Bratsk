@@ -7,7 +7,7 @@ mod support;
 
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use bratsk_app::engine::{RecoveryEvent, ShutdownOutcome};
@@ -217,6 +217,103 @@ fn retry_is_rejected_while_engine_is_active() {
     assert_eq!(e.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
     assert_eq!(e.status(), Status::Stopped);
     assert!(e.recovery_failure().is_none());
+}
+
+/// Одновременные `start()` и `start_recovery_retry()` не могут быть приняты
+/// оба: порядок замков state → recovery даёт ровно одного победителя, а
+/// проигравший получает отказ без запуска второй операции.
+#[test]
+fn concurrent_start_and_recovery_retry_are_mutually_exclusive() {
+    const STARTERS: usize = 6;
+    const RETRIERS: usize = 6;
+    const ITERATIONS: usize = 20;
+
+    for iteration in 0..ITERATIONS {
+        let rt = runtime(4);
+        let dir = tempfile::tempdir().unwrap();
+        let prior = original_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let installed = leave_recovery_journal(dir.path(), ops.clone());
+        let e = Arc::new(engine(&rt, dir.path(), ops.clone()));
+        fail_restore(&ops, &prior, "синтетический отказ перед гонкой");
+        assert!(!e.recover().unwrap().expect("журнал найден").is_clean());
+        let _ = take_events(&e);
+        assert!(e.recovery_failure().is_some());
+
+        let gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |state| state == &prior, gate.clone());
+        }
+        let barrier = Arc::new(Barrier::new(STARTERS + RETRIERS));
+        let start_settings = settings(Mode::LocalOnly);
+        let mut handles = Vec::with_capacity(STARTERS + RETRIERS);
+        for _ in 0..RETRIERS {
+            let engine = e.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                engine.start_recovery_retry()
+            }));
+        }
+        for _ in 0..STARTERS {
+            let engine = e.clone();
+            let barrier = barrier.clone();
+            let start_settings = start_settings.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                engine.start(&start_settings)
+            }));
+        }
+        let results: Vec<Result<(), String>> =
+            handles.into_iter().map(|handle| handle.join().expect("поток")).collect();
+        let retry_ok = results[..RETRIERS].iter().filter(|result| result.is_ok()).count();
+        let start_ok = results[RETRIERS..].iter().filter(|result| result.is_ok()).count();
+
+        assert!(
+            start_ok == 0 || retry_ok == 0,
+            "итерация {iteration}: запуск и повтор одновременно приняты: {results:?}"
+        );
+        if start_ok > 0 {
+            assert_eq!(retry_ok, 0, "итерация {iteration}: {results:?}");
+            assert!(
+                !e.recovery_retry_running(),
+                "итерация {iteration}: повтор не должен идти параллельно запуску"
+            );
+            let status = e.status();
+            assert!(
+                status.is_active(),
+                "итерация {iteration}: принятый запуск должен оставаться активным: {status:?}"
+            );
+            assert_eq!(ops.current(), installed, "LocalOnly-запуск не трогает системный прокси");
+            assert_eq!(e.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+            assert_eq!(e.status(), Status::Stopped);
+            assert!(e.recovery_failure().is_some(), "неразрешённая ошибка остаётся после LocalOnly");
+        } else {
+            assert_eq!(
+                retry_ok, RETRIERS,
+                "итерация {iteration}: без принятого запуска все повторы идемпотентны: {results:?}"
+            );
+            for result in &results[RETRIERS..] {
+                let message = result.as_ref().expect_err("запуск обязан быть отклонён");
+                assert!(
+                    message.contains("восстановление"),
+                    "итерация {iteration}: неожиданная причина отказа запуска: {message}"
+                );
+            }
+            assert!(
+                gate.wait_reached(Duration::from_secs(5)),
+                "итерация {iteration}: повтор не дошёл до восстановления"
+            );
+            assert!(e.recovery_retry_running(), "итерация {iteration}: повтор должен выполняться");
+            gate.release();
+            wait_until(|| !e.recovery_retry_running(), "повтор после гонки не завершился");
+            assert_eq!(e.recovery_failure(), None);
+            assert_eq!(ops.current(), prior);
+            assert!(!journal_exists(dir.path()));
+            assert_eq!(e.status(), Status::Stopped);
+        }
+    }
 }
 
 /// Ошибка блокировки журнала при recover() становится событием Unavailable

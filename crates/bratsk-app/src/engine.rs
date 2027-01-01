@@ -1438,6 +1438,7 @@ mod tests {
         {
             let mut recovery = e.shared.lock_recovery();
             recovery.failure = Some(payload.clone());
+            recovery.last_failure = Some(payload.clone());
             recovery.push_event(RecoveryEvent::Failed(payload.clone()));
             recovery.push_event(RecoveryEvent::Unavailable(payload.clone()));
             recovery.push_event(RecoveryEvent::TimedOut(payload.clone()));
@@ -1478,6 +1479,8 @@ mod tests {
 
         let failure = e.recovery_failure().expect("сохранённая ошибка должна остаться");
         assert_redacted(&failure, "recovery_failure");
+        let last_failure = e.last_recovery_failure().expect("последняя ошибка должна сохраниться");
+        assert_redacted(&last_failure, "last_recovery_failure");
         let events = e.take_recovery_events();
         assert_eq!(events.len(), 4, "ожидались все варианты событий: {events:?}");
         for event in &events {
@@ -1497,5 +1500,42 @@ mod tests {
             other => panic!("неожиданный набор событий: {other:?}"),
         }
         assert_redacted(&e.redact_text(&payload), "Engine::redact_text");
+    }
+
+    /// После успешного восстановления неразрешённая ошибка очищается, но её
+    /// последний текст остаётся для сопоставления события `Recovered` в GUI.
+    #[test]
+    fn last_recovery_failure_retained_after_successful_recovery() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prior = full_prior_proxy();
+        let ops = RecordingOps::new(prior.clone());
+        {
+            let (mut changes, rec) = SystemChanges::begin(dir.path(), ops.clone()).unwrap();
+            assert!(rec.is_none());
+            changes.set_system_proxy(&installed_proxy()).unwrap();
+            changes.keep_journal_for_recovery();
+        }
+        let mut e = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops.clone());
+        e.protect = false;
+        ops.fail_next_write(prior.clone());
+
+        let failed = e.recover().unwrap().expect("журнал прошлого сеанса должен быть найден");
+        assert!(!failed.is_clean());
+        let failure = e.recovery_failure().expect("неразрешённая ошибка сохраняется");
+        assert_eq!(e.last_recovery_failure().as_deref(), Some(failure.as_str()));
+        let events = e.take_recovery_events();
+        assert!(matches!(&events[..], [RecoveryEvent::Failed(message)] if message == &failure), "{events:?}");
+
+        let clean = e.recover().unwrap().expect("журнал остаётся для успешного повтора");
+        assert!(clean.is_clean(), "{:?}", clean.failed);
+        assert_eq!(e.recovery_failure(), None, "после успеха неразрешённой ошибки нет");
+        assert_eq!(
+            e.last_recovery_failure().as_deref(),
+            Some(failure.as_str()),
+            "последний текст ошибки нужен GUI для отличия своего уведомления от чужого"
+        );
+        let events = e.take_recovery_events();
+        assert!(matches!(&events[..], [RecoveryEvent::Recovered { .. }]), "{events:?}");
     }
 }

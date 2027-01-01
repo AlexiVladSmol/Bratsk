@@ -2303,6 +2303,82 @@ mod recovery_tests {
         let home = reopened.profiles.iter().find(|p| p.name == "home").unwrap();
         assert_eq!(home.password.as_deref(), Some(OLD_HOME));
     }
+
+    /// Отчёт стартового восстановления и ошибка журнала могут содержать
+    /// секреты (имя адаптера, путь с секретом); `Engine::redact_text` обязан
+    /// их маскировать до записи в журнал приложения.
+    #[test]
+    fn startup_recovery_report_and_journal_error_are_redacted_by_engine() {
+        const SECRET_PASS: &str = "synthetic-main-startup-secret";
+        let rt = runtime();
+        let dir = TempDir::new("startup-report-redaction");
+        let ops = FakeOps::new(prior_proxy());
+        let (mut changes, report) =
+            bratsk_platform::SystemChanges::begin(dir.path(), ops.clone()).expect("начало журнала");
+        assert!(report.is_none());
+        changes.register_tun_adapter(&format!("адаптер-{SECRET_PASS}")).expect("запись адаптера в журнал");
+        changes.keep_journal_for_recovery();
+
+        let redaction_profile = profile("redaction", Some(SECRET_PASS));
+        let engine = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops);
+        engine.set_redaction_profiles(std::slice::from_ref(&redaction_profile));
+        let recovered = engine.recover().expect("recover не падает").expect("журнал должен быть найден");
+        assert!(recovered.is_clean(), "{:?}", recovered.failed);
+        assert_eq!(recovered.undone.len(), 1, "{:?}", recovered.undone);
+        assert!(
+            recovered.undone[0].contains(SECRET_PASS),
+            "отчёт движка хранит исходный текст undone: {:?}",
+            recovered.undone
+        );
+        let masked_undone = engine.redact_text(&recovered.undone[0]);
+        assert!(!masked_undone.contains(SECRET_PASS), "undone не замаскирован: {masked_undone}");
+        assert!(masked_undone.contains("***"), "в undone нет маскировки: {masked_undone}");
+
+        let blocked_parent = dir.path().join(SECRET_PASS);
+        std::fs::create_dir_all(&blocked_parent).unwrap();
+        let blocked_state = blocked_parent.join("state");
+        std::fs::write(&blocked_state, b"not a directory").unwrap();
+        let err_engine = Engine::new(rt.handle().clone(), blocked_state, FakeOps::new(prior_proxy()));
+        err_engine.set_redaction_profiles(std::slice::from_ref(&redaction_profile));
+        let error = err_engine.recover().expect_err("файл вместо каталога журнала должен дать ошибку");
+        let raw = error.to_string();
+        assert!(raw.contains(SECRET_PASS), "ошибка журнала содержит путь с секретом: {raw}");
+        let masked_error = err_engine.redact_text(&raw);
+        assert!(!masked_error.contains(SECRET_PASS), "ошибка журнала не замаскирована: {masked_error}");
+        assert!(masked_error.contains("***"), "в ошибке журнала нет маскировки: {masked_error}");
+    }
+
+    /// `main()` монолитен, поэтому регрессия проверяет его production-часть:
+    /// стартовые warn! получают только замаскированные `undone`, `failed` и
+    /// ошибку журнала.
+    #[test]
+    fn startup_recovery_log_sites_redact_undone_failed_and_journal_error() {
+        let source = include_str!("main.rs");
+        let marker = "mod recovery_tests";
+        let production = &source[..source.find(marker).expect("модуль recovery_tests")];
+        let undone_redaction = "r.undone.iter().map(|item| engine.redact_text(item)).collect()";
+        assert_eq!(
+            production.matches(undone_redaction).count(),
+            2,
+            "обе ветки стартового отчёта обязаны маскировать r.undone"
+        );
+        assert!(
+            production.contains(
+                "let failed: Vec<String> = r.failed.iter().map(|message| engine.redact_text(message)).collect();"
+            ),
+            "ошибки стартового отчёта должны маскироваться"
+        );
+        assert!(
+            production.contains("let error = engine.redact_text(&e.to_string());"),
+            "ошибка чтения журнала на старте должна маскироваться"
+        );
+        assert!(!production.contains("r.undone.join(\"; \")"), "сырой r.undone не должен попадать в лог");
+        assert!(!production.contains("r.undone, failed"), "сырой r.undone не должен попадать в лог");
+        assert!(
+            !production.contains("warn!(\"проверка журнала изменений: {e}\")"),
+            "сырая ошибка журнала не должна попадать в лог"
+        );
+    }
 }
 
 #[cfg(unix)]
