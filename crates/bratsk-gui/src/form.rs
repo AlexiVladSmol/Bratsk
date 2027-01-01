@@ -330,7 +330,7 @@ pub(crate) fn apply_ca_selection(form: &mut ProfileForm, choice: Option<PathBuf>
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct ProfileForm {
     /// Имя профиля до редактирования (`None` — новый профиль).
     pub original_name: Option<String>,
@@ -347,6 +347,26 @@ pub struct ProfileForm {
     pub tls_server_name: String,
     pub tls_ca_file: String,
     pub tls_split: bool,
+}
+
+impl PartialEq for ProfileForm {
+    fn eq(&self, other: &Self) -> bool {
+        // `port_manual` — только признак того, что порт меняли вручную; он не
+        // входит в сохраняемый профиль, поэтому не должен делать форму
+        // «грязной» после возврата порта к значению по умолчанию.
+        self.original_name == other.original_name
+            && self.name == other.name
+            && self.kind == other.kind
+            && self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.password == other.password
+            && self.show_password == other.show_password
+            && self.tls == other.tls
+            && self.tls_server_name == other.tls_server_name
+            && self.tls_ca_file == other.tls_ca_file
+            && self.tls_split == other.tls_split
+    }
 }
 
 impl fmt::Debug for ProfileForm {

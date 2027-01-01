@@ -1556,6 +1556,9 @@ impl BratskApp {
         let Some(index) = self.selected else { return false };
         let Some(source) = self.settings.profiles.get(index) else { return false };
         let form = ProfileForm::duplicate(source, &self.settings.profiles);
+        if self.form_dirty() {
+            self.notify("Несохранённые изменения профиля отменены", false);
+        }
         self.selected = None;
         self.form = Some(form);
         self.form_error = None;
