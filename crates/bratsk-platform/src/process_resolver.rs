@@ -240,6 +240,15 @@ fn endpoint_eq(left: SocketAddr, right: SocketAddr) -> bool {
     normalize_ip(left.ip()) == normalize_ip(right.ip()) && left.port() == right.port()
 }
 
+/// Семейство адреса с учётом приведения IPv4-mapped IPv6 к IPv4.
+#[cfg(any(target_os = "linux", windows))]
+fn same_address_family(left: IpAddr, right: IpAddr) -> bool {
+    matches!(
+        (normalize_ip(left), normalize_ip(right)),
+        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
+    )
+}
+
 #[cfg(any(target_os = "linux", windows))]
 fn is_wildcard_endpoint(addr: SocketAddr) -> bool {
     normalize_ip(addr.ip()).is_unspecified() && addr.port() == 0
@@ -286,9 +295,15 @@ pub(crate) fn choose_candidate<'a, T>(
 #[cfg(any(target_os = "linux", windows))]
 fn candidate_score(row: &RowCandidate, query: &LocalSocket) -> Option<u8> {
     let local_exact = endpoint_eq(row.local, query.local);
+    // UDP wildcard-сокет принимает трафик только своего семейства: IPv4-only
+    // wildcard (0.0.0.0) не может владеть IPv6-запросом, а IPv6 wildcard (::)
+    // может быть как v6only, так и dual-stack. Последнее нельзя определить по
+    // таблице сокетов, поэтому IPv6 wildcard не сопоставляется с IPv4-запросом:
+    // процесс не приписывается без достоверного подтверждения.
     let local_wildcard = query.protocol == SocketProtocol::Udp
         && row.local.port() == query.local.port()
-        && normalize_ip(row.local.ip()).is_unspecified();
+        && normalize_ip(row.local.ip()).is_unspecified()
+        && same_address_family(row.local.ip(), query.local.ip());
     if !local_exact && !local_wildcard {
         return None;
     }
