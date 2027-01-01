@@ -7,7 +7,7 @@ pub mod logbuf;
 pub mod secrets;
 pub mod settings;
 
-pub use engine::{Engine, Status};
+pub use engine::{Engine, RecoveryEvent, Status};
 pub use logbuf::{LogBuffer, LogLine};
 pub use secrets::{default_secret_store, SecretStore};
 pub use settings::{Mode, Settings};

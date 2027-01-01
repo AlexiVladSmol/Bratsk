@@ -216,6 +216,17 @@ impl RecoveryReport {
     }
 }
 
+/// Маскирует секреты (логин, пароль и заголовок авторизации) в тексте ошибок
+/// перед выводом в журнал, не меняя сам отчёт об откате.
+pub type Redactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+fn redact_text(redactor: &Option<Redactor>, text: &str) -> String {
+    match redactor {
+        Some(redact) => redact(text),
+        None => text.to_string(),
+    }
+}
+
 /// Сеанс изменений системы. Пока объект жив — держит блокировку экземпляра.
 /// При `rollback()` или уничтожении (в т.ч. при панике) всё откатывается.
 pub struct SystemChanges {
@@ -227,6 +238,7 @@ pub struct SystemChanges {
     unconfirmed_routes: Vec<RouteSpec>,
     created_unix: u64,
     ops: Arc<dyn SystemOps>,
+    redactor: Option<Redactor>,
     finished: bool,
 }
 
@@ -236,6 +248,25 @@ impl SystemChanges {
     pub fn begin(
         dir: &Path,
         ops: Arc<dyn SystemOps>,
+    ) -> Result<(Self, Option<RecoveryReport>), JournalError> {
+        Self::begin_inner(dir, ops, None)
+    }
+
+    /// То же, что [`Self::begin`], но тексты ошибок в журнале маскируются
+    /// переданным редактором секретов. Отчёт об откате сохраняет исходный
+    /// текст ошибок для вызывающего кода.
+    pub fn begin_with_redactor(
+        dir: &Path,
+        ops: Arc<dyn SystemOps>,
+        redactor: Redactor,
+    ) -> Result<(Self, Option<RecoveryReport>), JournalError> {
+        Self::begin_inner(dir, ops, Some(redactor))
+    }
+
+    fn begin_inner(
+        dir: &Path,
+        ops: Arc<dyn SystemOps>,
+        redactor: Option<Redactor>,
     ) -> Result<(Self, Option<RecoveryReport>), JournalError> {
         let io_err = |source| JournalError::Io { path: dir.to_path_buf(), source };
         private_fs::ensure_dir(dir).map_err(io_err)?;
@@ -255,6 +286,7 @@ impl SystemChanges {
             unconfirmed_routes: Vec::new(),
             created_unix: now_unix(),
             ops,
+            redactor,
             finished: false,
         };
         let report = me.recover_previous()?;
@@ -266,6 +298,7 @@ impl SystemChanges {
     }
 
     fn recover_previous(&mut self) -> Result<Option<RecoveryReport>, JournalError> {
+        let redactor = self.redactor.clone();
         let path = self.journal_path();
         let data = match private_fs::read_file(&path) {
             Ok(d) => d,
@@ -277,7 +310,8 @@ impl SystemChanges {
             Err(e) => {
                 // Повреждённый журнал не должен блокировать запуск навсегда.
                 let bad = path.with_extension("json.bad");
-                warn!("журнал {} повреждён ({e}), сохранён как {}", path.display(), bad.display());
+                let detail = redact_text(&redactor, &e.to_string());
+                warn!("журнал {} повреждён ({detail}), сохранён как {}", path.display(), bad.display());
                 if fs::rename(&path, &bad).is_ok() {
                     let _ = private_fs::tighten_file(&bad);
                 }
@@ -307,7 +341,8 @@ impl SystemChanges {
             self.undo_last();
             return Err(e);
         }
-        info!("системный прокси: {}", new.server.as_deref().unwrap_or("-"));
+        let server = redact_text(&self.redactor, new.server.as_deref().unwrap_or("-"));
+        info!("системный прокси: {server}");
         Ok(())
     }
 
@@ -320,11 +355,13 @@ impl SystemChanges {
     /// Если после создания не удалось сохранить журнал, собственный маршрут
     /// сразу удаляется; неоднозначный случай возвращается как ошибка.
     pub fn add_route(&mut self, r: RouteSpec) -> io::Result<bool> {
+        let redactor = self.redactor.clone();
         match self.ops.add_route(&r) {
             Ok(()) => {
                 self.changes.push(Change::Route { route: r.clone() });
                 if let Err(save_err) = self.save() {
-                    warn!("не удалось сохранить добавленный маршрут {r} в журнале: {save_err}");
+                    let save_detail = redact_text(&redactor, &save_err.to_string());
+                    warn!("не удалось сохранить добавленный маршрут {r} в журнале: {save_detail}");
                     // ОС подтвердила создание, но журнал не записан. Пытаемся
                     // сразу убрать собственный маршрут, чтобы не оставлять его
                     // без подтверждённой записи.
@@ -336,7 +373,10 @@ impl SystemChanges {
                             // Владение подтверждено ответом ОС: оставляем запись
                             // в памяти, чтобы штатный откат мог повторить удаление.
                             self.changes.push(Change::Route { route: r.clone() });
-                            warn!("не удалось удалить собственный маршрут {r} после сбоя журнала: {del_err}");
+                            let del_detail = redact_text(&redactor, &del_err.to_string());
+                            warn!(
+                                "не удалось удалить собственный маршрут {r} после сбоя журнала: {del_detail}"
+                            );
                             return Err(io::Error::new(
                                 save_err.kind(),
                                 format!(
@@ -396,9 +436,11 @@ impl SystemChanges {
     }
 
     fn undo_last(&mut self) {
+        let redactor = self.redactor.clone();
         if let Some(c) = self.changes.pop() {
             if let Err(e) = undo(self.ops.as_ref(), &c) {
-                warn!("не удалось отменить «{c}»: {e}");
+                let detail = redact_text(&redactor, &e.to_string());
+                warn!("не удалось отменить «{c}»: {detail}");
                 self.changes.push(c);
             }
         }
@@ -422,6 +464,7 @@ impl SystemChanges {
     }
 
     fn undo_changes(&mut self, mut entries: Vec<JournalChange>) -> RecoveryReport {
+        let redactor = self.redactor.clone();
         let mut report = RecoveryReport::default();
         let mut remaining = Vec::new();
         let mut unconfirmed_routes = Vec::new();
@@ -433,7 +476,8 @@ impl SystemChanges {
                         report.undone.push(c.to_string());
                     }
                     Err(e) => {
-                        warn!("откат «{c}» не удался: {e}");
+                        let detail = redact_text(&redactor, &e.to_string());
+                        warn!("откат «{c}» не удался: {detail}");
                         report.failed.push(format!("{c}: {e}"));
                         remaining.push(c);
                     }
@@ -495,10 +539,13 @@ impl SystemChanges {
 impl Drop for SystemChanges {
     fn drop(&mut self) {
         if !self.finished && !self.changes.is_empty() {
+            let redactor = self.redactor.clone();
             warn!("сеанс завершается без штатной остановки — откатываю изменения");
             let r = self.undo_all();
             if !r.is_clean() {
-                warn!("часть изменений не откатилась, повтор при следующем запуске: {:?}", r.failed);
+                let failed: Vec<String> =
+                    r.failed.iter().map(|message| redact_text(&redactor, message)).collect();
+                warn!("часть изменений не откатилась, повтор при следующем запуске: {:?}", failed);
             }
         }
     }

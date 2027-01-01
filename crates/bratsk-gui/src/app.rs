@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use bratsk_app::engine::ShutdownOutcome;
+use bratsk_app::engine::{RecoveryEvent, ShutdownOutcome};
 use bratsk_app::settings::{SaveEvents, SettingsSaver};
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
 use bratsk_core::inbound::check_listen_policy;
-use bratsk_core::ProxyKind;
+use bratsk_core::{credential_redaction_secrets, redact_secrets_in_text, ProxyKind, ProxyProfile};
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemOps};
 use eframe::egui::{self, RichText};
@@ -215,12 +215,23 @@ struct ListenEdit {
 /// Создаёт движок и до показа окна откатывает изменения аварийного сеанса.
 /// Каталог состояния и `SystemOps` передаются параметрами, чтобы запуск можно
 /// было проверить с подменными каталогом и операциями, не запуская окно.
+#[cfg(test)]
 pub(crate) fn engine_with_recovery(
     rt: tokio::runtime::Handle,
     state_dir: PathBuf,
     ops: Arc<dyn SystemOps>,
 ) -> (Arc<Engine>, Result<Option<RecoveryReport>, JournalError>) {
+    engine_with_recovery_and_profiles(rt, state_dir, ops, &[])
+}
+
+pub(crate) fn engine_with_recovery_and_profiles(
+    rt: tokio::runtime::Handle,
+    state_dir: PathBuf,
+    ops: Arc<dyn SystemOps>,
+    profiles: &[ProxyProfile],
+) -> (Arc<Engine>, Result<Option<RecoveryReport>, JournalError>) {
     let engine = Arc::new(Engine::new(rt, state_dir, ops));
+    engine.set_redaction_profiles(profiles);
     let recovered = engine.recover();
     (engine, recovered)
 }
@@ -378,7 +389,10 @@ impl ShutdownController {
                 ),
                 ShutdownOutcome::Completed => match self.engine.status() {
                     Status::Stopped => info!("Bratsk остановлен"),
-                    Status::Failed(e) => error!("Bratsk остановлен с ошибкой: {e}"),
+                    Status::Failed(e) => {
+                        let message = self.engine.redact_text(&e);
+                        error!("Bratsk остановлен с ошибкой: {message}");
+                    }
                     other => warn!("остановка Bratsk завершилась в состоянии {other:?}"),
                 },
             }
@@ -566,7 +580,7 @@ impl BratskApp {
             .and_then(|n| settings.profiles.iter().position(|p| &p.name == n))
             .or(if settings.profiles.is_empty() { None } else { Some(0) });
         let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
-        Self {
+        let mut app = Self {
             engine,
             shutdown,
             close_sent: false,
@@ -585,11 +599,115 @@ impl BratskApp {
             log_search: String::new(),
             notice: None,
             pending_external_start: None,
+        };
+        app.sync_redaction_to_engine();
+        app.process_recovery_events();
+        app
+    }
+
+    /// Секреты несохранённой формы: логин, пароль, пара и Basic-токен.
+    fn form_redaction_secrets(&self) -> Vec<String> {
+        let Some(form) = &self.form else { return Vec::new() };
+        let username = (!form.username.is_empty()).then_some(form.username.as_str());
+        let password = (!form.password.is_empty()).then_some(form.password.as_str());
+        let mut secrets = credential_redaction_secrets(username, password);
+        // Прежнее поведение: пара с пустым логином тоже скрывалась формой.
+        if form.username.is_empty() && !form.password.is_empty() {
+            secrets.push(format!("{}:{}", form.username, form.password));
         }
+        let trimmed = form.username.trim();
+        if !trimmed.is_empty() && trimmed != form.username {
+            secrets.extend(credential_redaction_secrets(Some(trimmed), password));
+        }
+        secrets
+    }
+
+    /// Общий список редактирования: секреты всех сохранённых профилей и
+    /// несохранённой формы, включая пары и Basic-токены.
+    fn redaction_secrets(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        for profile in &self.settings.profiles {
+            secrets.extend(profile.redaction_secrets());
+        }
+        secrets.extend(self.form_redaction_secrets());
+        secrets
+    }
+
+    /// Скрывает в тексте уведомления известные секреты текущих профилей и формы.
+    fn redact_notice_text(&self, text: &str) -> String {
+        redact_secrets_in_text(text, &self.redaction_secrets())
+    }
+
+    /// Передаёт движку общий список секретов профилей и несохранённой формы,
+    /// чтобы статусы, ошибки восстановления и журнал не раскрывали их.
+    fn sync_redaction_to_engine(&self) {
+        let extra = self.form_redaction_secrets();
+        self.engine.set_redaction_profiles_and_extra_secrets(&self.settings.profiles, &extra);
     }
 
     fn notify(&mut self, text: impl Into<String>, is_error: bool) {
-        self.notice = Some((text.into(), is_error, Instant::now()));
+        self.sync_redaction_to_engine();
+        // Информационное сообщение не затирает постоянную ошибку: она
+        // закрывается только вручную или снимается своим событием восстановления.
+        if !is_error && self.notice.as_ref().is_some_and(|(_, is_error, _)| *is_error) {
+            return;
+        }
+        let text = text.into();
+        let text = self.redact_notice_text(&text);
+        self.notice = Some((text, is_error, Instant::now()));
+    }
+
+    /// Переносит в уведомления события восстановления системного прокси.
+    fn process_recovery_events(&mut self) {
+        self.sync_redaction_to_engine();
+        for event in self.engine.take_recovery_events() {
+            match event {
+                RecoveryEvent::Recovered { undone } => {
+                    if undone.is_empty() {
+                        info!("системный прокси восстановлен");
+                    } else {
+                        let undone: Vec<String> =
+                            undone.iter().map(|item| self.redact_notice_text(item)).collect();
+                        info!("системный прокси восстановлен: {}", undone.join("; "));
+                    }
+                    // Успешное восстановление снимает только уведомление о
+                    // своей ошибке, сохраняя постороннюю постоянную ошибку
+                    // (например, сбой сохранения настроек).
+                    let recovery_notice = match (&self.notice, self.engine.last_recovery_failure()) {
+                        (Some((text, true, _)), Some(last)) => self.redact_notice_text(text) == last,
+                        _ => false,
+                    };
+                    if recovery_notice {
+                        self.notice = None;
+                    }
+                }
+                RecoveryEvent::Failed(message) | RecoveryEvent::Unavailable(message) => {
+                    let message = self.redact_notice_text(&message);
+                    error!("{message}");
+                    self.notify(message, true);
+                }
+                RecoveryEvent::TimedOut(message) => {
+                    let message = self.redact_notice_text(&message);
+                    error!("{message}");
+                    self.notify(message, true);
+                }
+            }
+        }
+    }
+
+    fn request_recovery_retry(&mut self) {
+        if self.shutdown.close_requested() {
+            self.notify("Приложение завершает работу — повтор отката отменён", true);
+            return;
+        }
+        self.sync_redaction_to_engine();
+        if let Err(message) = self.engine.start_recovery_retry() {
+            let message = self.redact_notice_text(&message);
+            error!("{message}");
+            self.notify(message, true);
+        }
+        // Синхронный отказ (например, журнал отсутствует) виден сразу в этом же кадре.
+        self.process_recovery_events();
     }
 
     fn existing_saver(&self) -> Option<Arc<SettingsSaver>> {
@@ -607,6 +725,7 @@ impl BratskApp {
     /// очередь сохранения. Возвращает `true`, если задание принято; ошибка
     /// записи появится позже через уведомление после [`Self::poll`].
     fn save_settings(&mut self) -> bool {
+        self.sync_redaction_to_engine();
         let saver = self.saver();
         match saver.enqueue(&self.settings, &self.removed) {
             Some(_) => true,
@@ -628,8 +747,9 @@ impl BratskApp {
         if let Some(failure) = failure {
             if !stale_failure {
                 had_failure = true;
-                error!("не удалось сохранить настройки: {}", failure.message);
-                self.notify(format!("Не удалось сохранить настройки: {}", failure.message), true);
+                let message = self.redact_notice_text(&failure.message);
+                error!("не удалось сохранить настройки: {message}");
+                self.notify(format!("Не удалось сохранить настройки: {message}"), true);
             }
         }
         if let Some(success) = success {
@@ -658,8 +778,9 @@ impl BratskApp {
             Ok(()) => true,
             Err(e) => {
                 if !had_failure {
-                    error!("не удалось сохранить настройки: {e}");
-                    self.notify(format!("Не удалось сохранить настройки: {e}"), true);
+                    let message = self.redact_notice_text(&e.to_string());
+                    error!("не удалось сохранить настройки: {message}");
+                    self.notify(format!("Не удалось сохранить настройки: {message}"), true);
                 }
                 false
             }
@@ -700,8 +821,19 @@ impl BratskApp {
             self.notify("Приложение завершает работу — сохранение журнала отменено", true);
             return false;
         }
+        self.sync_redaction_to_engine();
+        let secrets = self.redaction_secrets();
+        let lines = self
+            .log_lines
+            .iter()
+            .map(|line| {
+                let mut line = line.clone();
+                line.message = redact_secrets_in_text(&line.message, &secrets);
+                line
+            })
+            .collect();
         let exporter = self.log_exporter();
-        if exporter.enqueue(self.log_lines.clone(), path) {
+        if exporter.enqueue(lines, path) {
             true
         } else {
             let message = "фоновое сохранение журнала остановлено";
@@ -757,6 +889,7 @@ impl BratskApp {
     }
 
     fn request_start(&mut self) {
+        self.sync_redaction_to_engine();
         if self.shutdown.close_requested() {
             self.pending_external_start = None;
             self.notify("Приложение завершает работу — запуск отменён", true);
@@ -786,6 +919,7 @@ impl BratskApp {
 
     fn external_consent_modal(&mut self, ctx: &egui::Context) {
         let Some(req) = self.pending_external_start.clone() else { return };
+        self.sync_redaction_to_engine();
         if self.shutdown.close_requested() {
             self.pending_external_start = None;
             self.notify("Приложение завершает работу — запуск отменён", true);
@@ -877,13 +1011,18 @@ impl BratskApp {
     }
 
     fn poll(&mut self) {
+        self.sync_redaction_to_engine();
         self.poll_save_results();
+        self.process_recovery_events();
         self.poll_log_export();
         let new = self.log.since(self.log_seq);
         if let Some(last) = new.last() {
             self.log_seq = last.seq;
         }
-        self.log_lines.extend(new);
+        for mut line in new {
+            line.message = self.redact_notice_text(&line.message);
+            self.log_lines.push(line);
+        }
         let excess = self.log_lines.len().saturating_sub(5000);
         self.log_lines.drain(..excess);
 
@@ -898,8 +1037,9 @@ impl BratskApp {
                 }
             }
         }
-        if let Some((_, _, t)) = &self.notice {
-            if t.elapsed() > Duration::from_secs(8) {
+        if let Some((_, is_error, t)) = &self.notice {
+            // Ошибки остаются до ручного закрытия; обычные сообщения исчезают через 8 секунд.
+            if !*is_error && t.elapsed() > Duration::from_secs(8) {
                 self.notice = None;
             }
         }
@@ -908,6 +1048,8 @@ impl BratskApp {
     // ---------- верхняя панель ----------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        self.sync_redaction_to_engine();
+        self.process_recovery_events();
         let palette = palette::current(ui);
         let status = self.engine.status();
         ui.add_space(4.0);
@@ -921,7 +1063,7 @@ impl BratskApp {
                 Status::Running { profile, listen, mode, .. } => {
                     (palette.success, format!("Работает · «{profile}» · {} · {listen}", mode.label()))
                 }
-                Status::Failed(e) => (palette.error, format!("Ошибка: {e}")),
+                Status::Failed(e) => (palette.error, format!("Ошибка: {}", self.redact_notice_text(e))),
             };
             let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
             ui.painter().circle_filled(rect.center(), 6.0, color);
@@ -942,7 +1084,9 @@ impl BratskApp {
                     .active_profile
                     .as_ref()
                     .and_then(|name| self.settings.secret_load_errors.get(name));
+                let recovery_running = self.engine.recovery_retry_running();
                 let can_start = !active
+                    && !recovery_running
                     && !self.shutdown.close_requested()
                     && self.settings.active().is_some()
                     && mode_error.is_none()
@@ -955,7 +1099,9 @@ impl BratskApp {
                     )
                     .on_disabled_hover_text(mode_error.or(secret_error.map(String::as_str)).unwrap_or_else(
                         || {
-                            if self.shutdown.close_requested() {
+                            if recovery_running {
+                                "Идёт восстановление системного прокси — дождитесь завершения"
+                            } else if self.shutdown.close_requested() {
                                 "Приложение завершает работу"
                             } else {
                                 "Выберите профиль подключения"
@@ -1047,8 +1193,52 @@ impl BratskApp {
         if let Some(reason) = self.settings.mode.platform_unavailable_reason() {
             ui.colored_label(palette.warning, reason);
         }
-        if let Some((text, is_error, _)) = &self.notice {
-            ui.colored_label(if *is_error { palette.error } else { palette.warning }, text);
+        if let Some((text, is_error, _)) = self.notice.clone() {
+            let color = if is_error { palette.error } else { palette.warning };
+            let display = self.redact_notice_text(&text);
+            let mut copy = false;
+            let mut dismiss = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(color, &display);
+                if ui.button("Скопировать").on_hover_text("Скопировать текст сообщения").clicked()
+                {
+                    copy = true;
+                }
+                if ui.button("Закрыть").on_hover_text("Скрыть сообщение").clicked() {
+                    dismiss = true;
+                }
+            });
+            if copy {
+                ui.ctx().copy_text(display);
+            }
+            if dismiss {
+                self.notice = None;
+            }
+        }
+        let retry_running = self.engine.recovery_retry_running();
+        let has_recovery_failure = self.engine.recovery_failure().is_some();
+        if !status.is_active()
+            && (has_recovery_failure || retry_running || matches!(&status, Status::Failed(_)))
+        {
+            let mut retry_clicked = false;
+            ui.horizontal_wrapped(|ui| {
+                if has_recovery_failure || retry_running {
+                    ui.colored_label(palette.error, "Системный прокси не восстановлен.");
+                }
+                let retry = ui.add_enabled(!retry_running, egui::Button::new("Повторить откат"));
+                let retry = retry
+                    .on_hover_text("Повторить восстановление системного прокси из журнала изменений")
+                    .on_disabled_hover_text("Повтор отката уже выполняется");
+                if retry_running {
+                    ui.spinner();
+                }
+                if retry.clicked() {
+                    retry_clicked = true;
+                }
+            });
+            if retry_clicked {
+                self.request_recovery_retry();
+            }
         }
         ui.add_space(4.0);
     }
@@ -1070,7 +1260,10 @@ impl BratskApp {
                     let (mark, mark_color) = match self.checks.get(&p.name) {
                         Some(Check::Running(_)) => (" — проверка…".to_string(), palette.muted),
                         Some(Check::Done(Ok(d))) => (format!(" — {} мс", d.as_millis()), palette.success),
-                        Some(Check::Done(Err(e))) => (format!(" — ошибка: {}", error_kind(e)), palette.error),
+                        Some(Check::Done(Err(e))) => {
+                            let message = self.redact_notice_text(e);
+                            (format!(" — ошибка: {}", error_kind(&message)), palette.error)
+                        }
                         None => (String::new(), palette.muted),
                     };
                     let fmt = |color| egui::TextFormat { color, ..Default::default() };
@@ -1475,7 +1668,8 @@ impl BratskApp {
             self.pick_ca_file();
         }
         if let Some(e) = &self.form_error {
-            ui.colored_label(palette.error, e);
+            let text = self.redact_notice_text(e);
+            ui.colored_label(palette.error, text);
         }
 
         ui.add_space(6.0);
@@ -1497,7 +1691,8 @@ impl BratskApp {
                         ui.colored_label(palette.success, format!("прокси работает, {} мс", d.as_millis()));
                     }
                     Check::Done(Err(e)) => {
-                        ui.colored_label(palette.error, format!("ошибка: {e}"));
+                        let message = self.redact_notice_text(e);
+                        ui.colored_label(palette.error, format!("ошибка: {message}"));
                     }
                 }
             }
@@ -1600,7 +1795,8 @@ impl BratskApp {
         self.pending_external_start = None;
         self.form = self.selected.map(|i| ProfileForm::from_profile(&self.settings.profiles[i]));
         if self.save_settings() {
-            info!("профиль «{name}» сохранён");
+            let safe_name = self.redact_notice_text(&name);
+            info!("профиль «{safe_name}» сохранён");
             if let Status::Running { profile, .. } = self.engine.status() {
                 if profile == name {
                     self.notify("Изменения профиля вступят в силу после перезапуска (Стоп → Старт)", false);
@@ -1846,8 +2042,10 @@ impl BratskApp {
     // ---------- окно лога ----------
 
     fn log_panel(&mut self, ui: &mut egui::Ui) {
+        self.sync_redaction_to_engine();
         self.poll_log_export();
         let palette = palette::current(ui);
+        let secrets = self.redaction_secrets();
         let exporting = self.log_export_busy();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1922,7 +2120,9 @@ impl BratskApp {
                         Level::INFO => ui.visuals().text_color(),
                         _ => palette.muted,
                     };
-                    ui.label(RichText::new(l.to_string()).monospace().color(color));
+                    let message = redact_secrets_in_text(&l.message, &secrets);
+                    let shown = format!("{} {:<7} {}", l.time, l.level_label(), message);
+                    ui.label(RichText::new(shown).monospace().color(color));
                 }
             },
         );
@@ -1966,11 +2166,13 @@ impl eframe::App for BratskApp {
                 self.advanced_section(ui);
             });
         });
+        self.sync_redaction_to_engine();
         self.external_consent_modal(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Закрытие окна: единый путь остановки с ограниченным ожиданием отката.
+        self.sync_redaction_to_engine();
         let _ = self.shutdown.stop_and_wait();
         // Последнее корректное состояние настроек не теряется при выходе.
         let _ = self.flush_settings();
@@ -8053,6 +8255,1466 @@ mod log_cache_tests {
 }
 
 #[cfg(test)]
+mod error_notice_recovery_tests {
+    //! #78: ошибки не исчезают сами, закрываются вручную и копируются без
+    //! секретов; повтор восстановления системного прокси доступен из
+    //! интерфейса, учитывает таймаут и недоступность операции. Только
+    //! синтетические данные и подменные `SystemOps`.
+
+    use super::test_support::{
+        journal_exists, make_engine, prior_proxy, runtime, wait_for, FakeOps, Gate, TempDir,
+    };
+    use super::*;
+    use bratsk_app::engine::RECOVERY_RETRY_TIMEOUT;
+    use bratsk_app::secrets::MemoryStore;
+    use bratsk_core::ProxyProfile;
+
+    const SAVED_USER: &str = "synthetic-78-saved-user";
+    const SAVED_PASS: &str = "synthetic-78-saved-password";
+    const SAVED_BASIC: &str = "c3ludGhldGljLTc4LXNhdmVkLXVzZXI6c3ludGhldGljLTc4LXNhdmVkLXBhc3N3b3Jk";
+    const FORM_USER: &str = "synthetic-78-form-user";
+    const FORM_PASS: &str = "synthetic-78-form-password";
+
+    const ACTIVE_USER: &str = "synthetic-78-active-user";
+    const ACTIVE_PASS: &str = "synthetic-78-active-password";
+    const ACTIVE_BASIC: &str = "c3ludGhldGljLTc4LWFjdGl2ZS11c2VyOnN5bnRoZXRpYy03OC1hY3RpdmUtcGFzc3dvcmQ=";
+    const SECOND_USER: &str = "synthetic-78-second-user";
+    const SECOND_PASS: &str = "synthetic-78-second-password";
+    const SECOND_BASIC: &str = "c3ludGhldGljLTc4LXNlY29uZC11c2VyOnN5bnRoZXRpYy03OC1zZWNvbmQtcGFzc3dvcmQ=";
+    const NEW_FORM_USER: &str = "synthetic-78-form-user-new";
+    const NEW_FORM_PASS: &str = "synthetic-78-form-password-new";
+    const NEW_FORM_BASIC: &str =
+        "c3ludGhldGljLTc4LWZvcm0tdXNlci1uZXc6c3ludGhldGljLTc4LWZvcm0tcGFzc3dvcmQtbmV3";
+
+    fn settings_with_credentials(mode: Mode) -> Settings {
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode,
+            active_profile: Some("профиль-78".into()),
+            profiles: vec![ProxyProfile {
+                name: "профиль-78".into(),
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1080,
+                username: Some(SAVED_USER.into()),
+                password: Some(SAVED_PASS.into()),
+                tls: false,
+                tls_server_name: None,
+                tls_ca_file: None,
+                tls_split: true,
+            }],
+            ..Settings::default()
+        }
+    }
+
+    fn build_app(engine: Arc<Engine>, dir: &TempDir, settings: Settings) -> BratskApp {
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|name| settings.profiles.iter().position(|profile| &profile.name == name));
+        let form = selected.map(|index| ProfileForm::from_profile(&settings.profiles[index]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(MemoryStore::default()),
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(128),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn render_top_bar(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.top_bar(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn rendered_text(output: &egui::FullOutput) -> String {
+        rendered_texts(output).join("\n")
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn click_top_bar(app: &mut BratskApp, ctx: &egui::Context, label: &str) -> Vec<egui::OutputCommand> {
+        let output = render_top_bar(app, ctx, Vec::new());
+        let center = find_text_center(&output.shapes, label).unwrap_or_else(|| {
+            panic!("кнопка «{label}» не найдена; отрисовано:\n{}", rendered_text(&output))
+        });
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut commands = Vec::new();
+        for event in [egui::Event::PointerMoved(center), pointer(true), pointer(false)] {
+            let out = render_top_bar(app, ctx, vec![event]);
+            commands.extend(out.platform_output.commands);
+        }
+        commands
+    }
+
+    fn copied_text(commands: Vec<egui::OutputCommand>) -> String {
+        let texts: Vec<String> = commands
+            .into_iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 1, "ожидался ровно один текст в буфере обмена: {texts:?}");
+        texts.into_iter().next().unwrap()
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if predicate() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "не дождались: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn assert_no_secrets(text: &str, place: &str) {
+        for (name, secret) in [
+            ("логин профиля", SAVED_USER),
+            ("пароль профиля", SAVED_PASS),
+            ("Basic-токен профиля", SAVED_BASIC),
+            ("логин формы", FORM_USER),
+            ("пароль формы", FORM_PASS),
+        ] {
+            assert!(!text.contains(secret), "в {place} попал {name}: {text}");
+        }
+    }
+
+    fn profile_with_credentials(name: &str, user: &str, pass: &str) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some(user.into()),
+            password: Some(pass.into()),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        }
+    }
+
+    fn settings_with_active_and_second(mode: Mode) -> Settings {
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode,
+            active_profile: Some("профиль-78-активный".into()),
+            profiles: vec![
+                profile_with_credentials("профиль-78-активный", ACTIVE_USER, ACTIVE_PASS),
+                profile_with_credentials("профиль-78-второй", SECOND_USER, SECOND_PASS),
+            ],
+            ..Settings::default()
+        }
+    }
+
+    fn unsaved_form(settings: &Settings) -> ProfileForm {
+        let mut form = ProfileForm::new_profile(&settings.profiles);
+        form.name = "профиль-78-несохранённый".into();
+        form.kind = ProxyKind::Socks5;
+        form.host = "127.0.0.1".into();
+        form.port = "1090".into();
+        form.username = NEW_FORM_USER.into();
+        form.password = NEW_FORM_PASS.into();
+        form
+    }
+
+    fn build_app_with_unsaved_form(engine: Arc<Engine>, dir: &TempDir, settings: Settings) -> BratskApp {
+        let mut app = build_app(engine, dir, settings);
+        app.form = Some(unsaved_form(&app.settings));
+        app
+    }
+
+    fn assert_no_all_profile_secrets(text: &str, place: &str) {
+        let pairs = [
+            ("логин активного профиля", ACTIVE_USER),
+            ("пароль активного профиля", ACTIVE_PASS),
+            ("Basic-токен активного профиля", ACTIVE_BASIC),
+            ("логин второго профиля", SECOND_USER),
+            ("пароль второго профиля", SECOND_PASS),
+            ("Basic-токен второго профиля", SECOND_BASIC),
+            ("логин несохранённого профиля", NEW_FORM_USER),
+            ("пароль несохранённого профиля", NEW_FORM_PASS),
+            ("Basic-токен несохранённого профиля", NEW_FORM_BASIC),
+        ];
+        for (name, secret) in pairs {
+            assert!(!text.contains(secret), "в {place} попал {name}: {text}");
+        }
+        for (name, pair) in [
+            ("пара активного профиля", format!("{ACTIVE_USER}:{ACTIVE_PASS}")),
+            ("пара второго профиля", format!("{SECOND_USER}:{SECOND_PASS}")),
+            ("пара несохранённого профиля", format!("{NEW_FORM_USER}:{NEW_FORM_PASS}")),
+        ] {
+            assert!(!text.contains(&pair), "в {place} попала {name}: {text}");
+        }
+    }
+
+    fn all_profile_secrets_payload(marker: &str) -> String {
+        format!(
+            "{marker}: active={ACTIVE_USER}/{ACTIVE_PASS}/{ACTIVE_USER}:{ACTIVE_PASS}/\
+             Basic {ACTIVE_BASIC}/{ACTIVE_BASIC}; second={SECOND_USER}/{SECOND_PASS}/\
+             {SECOND_USER}:{SECOND_PASS}/Basic {SECOND_BASIC}/{SECOND_BASIC}; \
+             form={NEW_FORM_USER}/{NEW_FORM_PASS}/{NEW_FORM_USER}:{NEW_FORM_PASS}/\
+             Basic {NEW_FORM_BASIC}/{NEW_FORM_BASIC}; end"
+        )
+    }
+
+    fn assert_redacted_all_profiles(text: &str, marker: &str, place: &str) {
+        assert!(text.contains(marker), "в {place} потерян маркер «{marker}»: {text}");
+        assert!(text.contains("***"), "в {place} нет маскировки секретов: {text}");
+        assert_no_all_profile_secrets(text, place);
+    }
+
+    #[test]
+    fn error_notice_survives_copies_redacted_and_closes_manually() {
+        let rt = runtime();
+        let dir = TempDir::new("error-notice");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let mut app = build_app(engine, &dir, settings_with_credentials(Mode::LocalOnly));
+        {
+            let form = app.form.as_mut().expect("форма выбранного профиля");
+            form.username = FORM_USER.into();
+            form.password = FORM_PASS.into();
+        }
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        let raw = format!(
+            "Сбой: логин={SAVED_USER}; пароль={SAVED_PASS}; пара={SAVED_USER}:{SAVED_PASS}; \
+             заголовок=Basic {SAVED_BASIC}; форма={FORM_USER}/{FORM_PASS}; \
+             пара_формы={FORM_USER}:{FORM_PASS}; конец"
+        );
+        app.notify(raw, true);
+        let (stored, is_error, _) = app.notice.clone().expect("ошибка должна быть показана");
+        assert!(is_error);
+        assert_no_secrets(&stored, "сохранённое уведомление");
+        for expected in [
+            "Сбой:",
+            "логин=***",
+            "пароль=***",
+            "пара=***",
+            "заголовок=***",
+            "форма=***/***",
+            "пара_формы=***",
+            "конец",
+        ] {
+            assert!(stored.contains(expected), "в уведомлении потерян фрагмент «{expected}»: {stored}");
+        }
+
+        if let Some((_, _, timestamp)) = app.notice.as_mut() {
+            *timestamp = Instant::now() - Duration::from_secs(30);
+        }
+        app.poll();
+        assert_eq!(
+            app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+            Some((stored.clone(), true)),
+            "ошибка не должна исчезать по таймеру"
+        );
+
+        let output = render_top_bar(&mut app, &ctx, Vec::new());
+        let text = rendered_text(&output);
+        assert!(text.contains(&stored), "редактированное уведомление не отрисовано: {text}");
+        assert!(text.contains("Скопировать"), "нет кнопки копирования: {text}");
+        assert!(text.contains("Закрыть"), "нет кнопки закрытия: {text}");
+        assert_no_secrets(&text, "верхняя панель с ошибкой");
+
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, stored, "копируется ровно показанный редактированный текст");
+        assert_no_secrets(&copied, "скопированный текст ошибки");
+        for expected in ["логин=***", "заголовок=***", "форма=***/***", "конец"] {
+            assert!(copied.contains(expected), "в копии нет «{expected}»: {copied}");
+        }
+        assert!(app.notice.is_some(), "копирование не должно закрывать сообщение");
+
+        let _ = click_top_bar(&mut app, &ctx, "Закрыть");
+        assert!(app.notice.is_none(), "кнопка «Закрыть» должна скрыть ошибку");
+        let after_close = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(!after_close.contains(&stored), "закрытая ошибка осталась на экране: {after_close}");
+        assert!(!after_close.contains("Скопировать"), "{after_close}");
+        assert!(!after_close.contains("Закрыть"), "{after_close}");
+
+        // Даже если неочищенный текст попал в notice в обход notify(), показ и
+        // копирование обязаны скрыть известные секреты.
+        let raw_direct = format!("Сырой сбой: {SAVED_USER}:{SAVED_PASS} и {FORM_USER}:{FORM_PASS}");
+        app.notice = Some((raw_direct, true, Instant::now()));
+        let direct_text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert_no_secrets(&direct_text, "верхняя панель с сырым уведомлением");
+        assert!(direct_text.contains("***"), "сырой текст должен редактироваться: {direct_text}");
+        let direct_copy = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_no_secrets(&direct_copy, "копия сырого уведомления");
+        assert!(direct_copy.contains("***"), "{direct_copy}");
+        let _ = click_top_bar(&mut app, &ctx, "Закрыть");
+        assert!(app.notice.is_none());
+
+        app.notify("обычное сообщение", false);
+        assert!(app.notice.is_some());
+        if let Some((_, _, timestamp)) = app.notice.as_mut() {
+            *timestamp = Instant::now() - Duration::from_secs(30);
+        }
+        app.poll();
+        assert!(app.notice.is_none(), "обычное сообщение по-прежнему исчезает по таймеру");
+    }
+
+    #[test]
+    fn informational_notice_does_not_overwrite_persistent_error() {
+        let rt = runtime();
+        let dir = TempDir::new("info-keeps-error");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let mut app = build_app(engine, &dir, settings_with_credentials(Mode::LocalOnly));
+
+        app.notify("Постоянная ошибка: сбой сохранения настроек", true);
+        let (error_text, is_error, error_time) = app.notice.clone().expect("ошибка показана");
+        assert!(is_error);
+
+        for info in [
+            "Журнал сохранён: synthetic.log",
+            "Адрес локального прокси скопирован",
+            "Несохранённые изменения профиля отменены",
+        ] {
+            app.notify(info, false);
+            assert_eq!(
+                app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+                Some((error_text.clone(), true)),
+                "информационное уведомление «{info}» затёрло постоянную ошибку"
+            );
+            assert_eq!(
+                app.notice.as_ref().map(|(_, _, timestamp)| *timestamp),
+                Some(error_time),
+                "информационное уведомление не должно обновлять время постоянной ошибки"
+            );
+        }
+        app.poll();
+        assert_eq!(
+            app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+            Some((error_text, true)),
+            "постоянная ошибка не должна исчезать после poll"
+        );
+
+        // Информационные сообщения по-прежнему заменяют друг друга и истекают.
+        app.notice = None;
+        app.notify("Информация 1", false);
+        app.notify("Информация 2", false);
+        assert_eq!(
+            app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+            Some(("Информация 2".into(), false))
+        );
+        if let Some((_, _, timestamp)) = app.notice.as_mut() {
+            *timestamp = Instant::now() - Duration::from_secs(30);
+        }
+        app.poll();
+        assert!(app.notice.is_none(), "информационное сообщение всё ещё исчезает по таймеру");
+
+        // Новая ошибка заменяет прежнюю постоянную ошибку.
+        app.notify("Постоянная ошибка 1", true);
+        app.notify("Постоянная ошибка 2", true);
+        assert_eq!(
+            app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+            Some(("Постоянная ошибка 2".into(), true))
+        );
+    }
+
+    #[test]
+    fn recovered_event_clears_only_its_own_recovery_error() {
+        let rt = runtime();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let prior = prior_proxy();
+
+        // Своё уведомление успешный повтор снимает.
+        let own_dir = TempDir::new("recovered-own-error");
+        let own_ops = FakeOps::new(prior.clone());
+        let own_engine = make_engine(&rt, own_dir.path(), own_ops.clone());
+        let own_settings = settings_with_credentials(Mode::SystemProxy);
+        own_engine.start(&own_settings).unwrap();
+        wait_for(&own_engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        {
+            let prior = prior.clone();
+            own_ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                "синтетический отказ своего восстановления",
+            );
+        }
+        assert_eq!(own_engine.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        let mut own_app = build_app(own_engine.clone(), &own_dir, own_settings);
+        own_app.poll();
+        let own_notice = own_app.notice.clone().expect("ошибка восстановления показана");
+        assert!(own_notice.1, "{own_notice:?}");
+        let _ = click_top_bar(&mut own_app, &ctx, "Повторить откат");
+        wait_until(|| !own_engine.recovery_retry_running(), "успешный повтор не завершился");
+        own_app.poll();
+        assert_eq!(own_engine.recovery_failure(), None);
+        assert_eq!(own_engine.status(), Status::Stopped);
+        assert!(
+            own_app.notice.is_none(),
+            "успешное восстановление снимает своё уведомление: {:?}",
+            own_app.notice
+        );
+
+        // Чужая постоянная ошибка: событие Recovered не должно её снимать.
+        let foreign_dir = TempDir::new("recovered-foreign-error");
+        let foreign_ops = FakeOps::new(prior.clone());
+        let foreign_engine = make_engine(&rt, foreign_dir.path(), foreign_ops.clone());
+        let foreign_settings = settings_with_credentials(Mode::SystemProxy);
+        foreign_engine.start(&foreign_settings).unwrap();
+        wait_for(&foreign_engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        {
+            let prior = prior.clone();
+            foreign_ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                "синтетический отказ восстановления перед чужой ошибкой",
+            );
+        }
+        assert_eq!(foreign_engine.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        let mut foreign_app = build_app(foreign_engine.clone(), &foreign_dir, foreign_settings);
+        foreign_app.poll();
+        assert!(foreign_app.notice.as_ref().is_some_and(|(_, is_error, _)| *is_error));
+        foreign_app.notify("Не удалось сохранить настройки: посторонний постоянный сбой", true);
+        let foreign_notice = foreign_app.notice.clone().expect("чужая ошибка показана");
+        assert!(foreign_notice.1, "{foreign_notice:?}");
+
+        foreign_app.request_recovery_retry();
+        wait_until(|| !foreign_engine.recovery_retry_running(), "повтор после чужой ошибки не завершился");
+        foreign_app.poll();
+        assert_eq!(foreign_engine.recovery_failure(), None, "восстановление завершено");
+        assert_eq!(foreign_engine.status(), Status::Stopped);
+        assert!(!journal_exists(foreign_dir.path()), "журнал восстановления закрыт");
+        assert_eq!(
+            foreign_app.notice.as_ref().map(|(text, is_error, _)| (text.clone(), *is_error)),
+            Some((foreign_notice.0.clone(), true)),
+            "Recovered не должен снимать чужую постоянную ошибку"
+        );
+        let rendered = rendered_text(&render_top_bar(&mut foreign_app, &ctx, Vec::new()));
+        assert!(rendered.contains("посторонний постоянный сбой"), "{rendered}");
+        assert!(rendered.contains("Остановлено"), "{rendered}");
+
+        // Ручное закрытие чужой ошибки по-прежнему работает.
+        let _ = click_top_bar(&mut foreign_app, &ctx, "Закрыть");
+        assert!(foreign_app.notice.is_none());
+    }
+
+    #[test]
+    fn failed_rollback_notice_copy_redacts_secrets_and_retry_clears_ui() {
+        let rt = runtime();
+        let dir = TempDir::new("error-retry-success");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let settings = settings_with_credentials(Mode::SystemProxy);
+        engine.start(&settings).unwrap();
+        wait_for(&engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(journal_exists(dir.path()));
+
+        let fail_message = format!("синтетический отказ {SAVED_USER}:{SAVED_PASS} Basic {SAVED_BASIC}");
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                &fail_message,
+            );
+        }
+        assert_eq!(engine.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        assert!(
+            matches!(engine.status(), Status::Failed(_)),
+            "ошибка отката должна быть видна: {:?}",
+            engine.status()
+        );
+        assert!(engine.recovery_failure().is_some());
+        assert!(journal_exists(dir.path()), "журнал должен остаться для повтора");
+        assert_eq!(ops.current(), installed, "неудачный откат не меняет систему");
+
+        let mut app = build_app(engine.clone(), &dir, settings);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.poll();
+        let (notice, is_error, _) =
+            app.notice.clone().expect("событие ошибки отката должно стать уведомлением");
+        assert!(is_error);
+        assert!(notice.contains("не всё удалось откатить"), "{notice}");
+        assert_no_secrets(&notice, "уведомление об ошибке отката");
+
+        let output = render_top_bar(&mut app, &ctx, Vec::new());
+        let text = rendered_text(&output);
+        assert!(text.contains("Системный прокси не восстановлен."), "{text}");
+        assert!(text.contains("Повторить откат"), "{text}");
+        assert!(
+            rendered_texts(&output).iter().any(|rendered| rendered == &notice),
+            "редактированный текст уведомления должен быть отрисован: {text}"
+        );
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice, "копируется показанное редактированное уведомление");
+        assert_no_secrets(&copied, "копия уведомления об ошибке отката");
+
+        let _ = click_top_bar(&mut app, &ctx, "Повторить откат");
+        wait_until(|| !engine.recovery_retry_running(), "повтор отката не завершился");
+        app.poll();
+        assert_eq!(engine.status(), Status::Stopped, "успешный повтор снимает Status::Failed");
+        assert_eq!(engine.recovery_failure(), None);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()), "успешный повтор закрывает журнал");
+        assert!(app.notice.is_none(), "успешный повтор снимает уведомление об ошибке: {:?}", app.notice);
+        let text_after = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(!text_after.contains("Повторить откат"), "{text_after}");
+        assert!(!text_after.contains("Системный прокси не восстановлен."), "{text_after}");
+        assert!(text_after.contains("Остановлено"), "{text_after}");
+    }
+
+    #[test]
+    fn recovery_retry_timeout_is_reported_once_and_later_success_clears_it() {
+        let rt = runtime();
+        let dir = TempDir::new("error-retry-timeout");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let settings = settings_with_credentials(Mode::SystemProxy);
+        engine.start(&settings).unwrap();
+        wait_for(&engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                "синтетический отказ восстановления",
+            );
+        }
+        assert_eq!(engine.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        assert!(matches!(engine.status(), Status::Failed(_)));
+        assert!(journal_exists(dir.path()));
+
+        let mut app = build_app(engine.clone(), &dir, settings);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.poll();
+        assert!(app.notice.as_ref().is_some_and(|(_, is_error, _)| *is_error));
+
+        let gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |state| state == &prior, gate.clone());
+        }
+        let started = Instant::now();
+        app.request_recovery_retry();
+        assert!(gate.wait_reached(Duration::from_secs(5)), "повтор должен дойти до записи прокси");
+        assert!(engine.recovery_retry_running(), "признак выполнения должен быть установлен");
+        let before_timeout = app.notice.clone().expect("прежняя ошибка остаётся до таймаута").0;
+        app.poll();
+        assert_eq!(
+            app.notice.as_ref().map(|(text, _, _)| text.clone()),
+            Some(before_timeout),
+            "до истечения бюджета сообщение не меняется"
+        );
+
+        let deadline = started + RECOVERY_RETRY_TIMEOUT + Duration::from_secs(2);
+        let mut timed_out = false;
+        while Instant::now() < deadline {
+            app.poll();
+            if let Some((text, is_error, _)) = &app.notice {
+                if *is_error && text.contains("таймаут") {
+                    timed_out = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(timed_out, "уведомление о таймауте не появилось: {:?}", app.notice);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= RECOVERY_RETRY_TIMEOUT - Duration::from_millis(250),
+            "таймаут наступил слишком рано: {elapsed:?}"
+        );
+        assert!(
+            elapsed < RECOVERY_RETRY_TIMEOUT + Duration::from_secs(2),
+            "таймаут наступил слишком поздно: {elapsed:?}"
+        );
+        let timeout_text = app.notice.as_ref().expect("уведомление о таймауте").0.clone();
+        assert!(
+            timeout_text.contains("не завершился") && timeout_text.contains("журнал сохранён"),
+            "неожиданный текст таймаута: {timeout_text}"
+        );
+        assert!(engine.recovery_retry_running(), "после таймаута операция продолжается");
+        assert!(
+            engine
+                .recovery_failure()
+                .is_some_and(|text| text.contains("таймаут") || text.contains("не завершился")),
+            "таймаут должен сохраняться в ошибке восстановления: {:?}",
+            engine.recovery_failure()
+        );
+        assert!(journal_exists(dir.path()));
+        assert_eq!(ops.current(), installed);
+        assert!(engine.take_recovery_events().is_empty(), "таймаут должен сообщаться один раз");
+
+        gate.release();
+        wait_until(|| !engine.recovery_retry_running(), "повтор после таймаута не завершился");
+        app.poll();
+        assert_eq!(engine.recovery_failure(), None);
+        assert_eq!(engine.status(), Status::Stopped);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+        assert!(app.notice.is_none(), "успешный повтор после таймаута снимает уведомление: {:?}", app.notice);
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(!text.contains("Повторить откат"), "{text}");
+        assert!(text.contains("Остановлено"), "{text}");
+    }
+
+    #[test]
+    fn startup_recovery_failure_is_shown_and_retry_button_restores() {
+        let rt = runtime();
+        let dir = TempDir::new("error-startup-recovery");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let installed = bratsk_platform::SystemProxyState {
+            enabled: true,
+            server: Some("127.0.0.1:18080".into()),
+            bypass: Some("<local>".into()),
+            ..Default::default()
+        };
+        {
+            let (mut changes, report) = bratsk_platform::SystemChanges::begin(dir.path(), ops.clone())
+                .expect("начало журнала прошлого сеанса");
+            assert!(report.is_none());
+            changes.set_system_proxy(&installed).expect("установка прокси в журнал");
+            changes.keep_journal_for_recovery();
+        }
+        {
+            let prior = prior.clone();
+            let message = format!("стартовый отказ {SAVED_USER}:{SAVED_PASS} Basic {SAVED_BASIC}");
+            ops.fail_next_write(move |state| state == &prior, std::io::ErrorKind::PermissionDenied, &message);
+        }
+        let settings = settings_with_credentials(Mode::LocalOnly);
+        let (engine, recovered) = engine_with_recovery_and_profiles(
+            rt.handle().clone(),
+            dir.path().to_path_buf(),
+            ops.clone(),
+            &settings.profiles,
+        );
+        let report = recovered.expect("recover не падает").expect("журнал должен быть найден");
+        assert!(!report.is_clean());
+        assert!(engine.recovery_failure().is_some());
+        assert!(journal_exists(dir.path()));
+        assert_eq!(ops.current(), installed);
+
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = BratskApp::new(
+            &cc,
+            engine.clone(),
+            shutdown,
+            settings,
+            dir.path().join("settings.toml"),
+            Arc::new(MemoryStore::default()),
+            LogBuffer::new(128),
+        );
+        let (notice, is_error, _) =
+            app.notice.clone().expect("ошибка стартового восстановления должна быть видна сразу");
+        assert!(is_error);
+        assert!(notice.contains("не всё удалось откатить"), "{notice}");
+        assert_no_secrets(&notice, "стартовое уведомление об ошибке восстановления");
+        let ctx = cc.egui_ctx;
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(text.contains("Системный прокси не восстановлен."), "{text}");
+        assert!(text.contains("Повторить откат"), "{text}");
+
+        let _ = click_top_bar(&mut app, &ctx, "Повторить откат");
+        wait_until(|| !engine.recovery_retry_running(), "стартовый повтор отката не завершился");
+        app.poll();
+        assert_eq!(engine.recovery_failure(), None);
+        assert_eq!(engine.status(), Status::Stopped);
+        assert_eq!(ops.current(), prior);
+        assert!(!journal_exists(dir.path()));
+        assert!(app.notice.is_none(), "успешный повтор снимает стартовое уведомление: {:?}", app.notice);
+        let text_after = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(!text_after.contains("Повторить откат"), "{text_after}");
+        assert!(text_after.contains("Остановлено"), "{text_after}");
+    }
+
+    #[test]
+    fn unavailable_retry_offers_reason_without_side_effects() {
+        let rt = runtime();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        // Без ошибки и журнала повтор сообщает о недоступности и не показывается кнопкой.
+        let fresh_dir = TempDir::new("error-retry-fresh");
+        let fresh_ops = FakeOps::new(prior_proxy());
+        let fresh = make_engine(&rt, fresh_dir.path(), fresh_ops.clone());
+        let mut app = build_app(fresh.clone(), &fresh_dir, settings_with_credentials(Mode::LocalOnly));
+        app.request_recovery_retry();
+        let (message, is_error, _) = app.notice.clone().expect("недоступность должна быть сообщена");
+        assert!(is_error);
+        assert!(message.contains("недоступно"), "{message}");
+        assert!(message.contains("журнал изменений не найден"), "{message}");
+        assert_eq!(fresh.recovery_failure(), None);
+        assert!(!fresh.recovery_retry_running());
+        assert!(fresh_ops.writes().is_empty());
+        assert!(!journal_exists(fresh_dir.path()));
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(!text.contains("Повторить откат"), "без сбоя кнопка повтора не нужна: {text}");
+
+        // Во время работы движка повтор недоступен и кнопка не показывается.
+        let active_dir = TempDir::new("error-retry-active");
+        let active_ops = FakeOps::new(prior_proxy());
+        let active = make_engine(&rt, active_dir.path(), active_ops.clone());
+        let active_settings = settings_with_credentials(Mode::LocalOnly);
+        active.start(&active_settings).unwrap();
+        wait_for(&active, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        let mut active_app = build_app(active.clone(), &active_dir, active_settings);
+        let active_text = rendered_text(&render_top_bar(&mut active_app, &ctx, Vec::new()));
+        assert!(
+            !active_text.contains("Повторить откат"),
+            "во время работы повтор не предлагается: {active_text}"
+        );
+        active_app.request_recovery_retry();
+        let (message, is_error, _) =
+            active_app.notice.clone().expect("недоступность во время работы должна быть сообщена");
+        assert!(is_error);
+        assert!(message.contains("недоступен") && message.contains("запущен"), "{message}");
+        assert!(!active.recovery_retry_running());
+        assert!(active.status().is_active());
+        assert!(active_ops.writes().is_empty());
+        assert_eq!(active.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        assert_eq!(active.status(), Status::Stopped);
+
+        // Status::Failed без известной ошибки восстановления всё равно предлагает
+        // повтор; при отсутствии журнала он сообщает о недоступности.
+        let failed_dir = TempDir::new("error-retry-failed-status");
+        let prior = prior_proxy();
+        let failed_ops = FakeOps::new(prior.clone());
+        let failed_engine = make_engine(&rt, failed_dir.path(), failed_ops.clone());
+        let failed_settings = settings_with_credentials(Mode::SystemProxy);
+        {
+            let prior = prior.clone();
+            failed_ops.fail_next_write(
+                move |state| state != &prior,
+                std::io::ErrorKind::PermissionDenied,
+                "синтетический отказ включения прокси",
+            );
+        }
+        failed_engine.start(&failed_settings).unwrap();
+        wait_for(&failed_engine, |status| matches!(status, Status::Failed(_)), Duration::from_secs(5));
+        assert!(failed_engine.recovery_failure().is_none());
+        assert!(!journal_exists(failed_dir.path()));
+        let mut failed_app = build_app(failed_engine.clone(), &failed_dir, failed_settings);
+        failed_app.poll();
+        let failed_text = rendered_text(&render_top_bar(&mut failed_app, &ctx, Vec::new()));
+        assert!(
+            failed_text.contains("Повторить откат"),
+            "при Status::Failed повтор должен предлагаться: {failed_text}"
+        );
+        let _ = click_top_bar(&mut failed_app, &ctx, "Повторить откат");
+        let (message, is_error, _) =
+            failed_app.notice.clone().expect("недоступность повтора должна быть сообщена");
+        assert!(is_error);
+        assert!(message.contains("недоступно"), "{message}");
+        assert!(message.contains("журнал изменений не найден"), "{message}");
+        assert!(failed_engine.recovery_failure().is_none());
+        assert!(!failed_engine.recovery_retry_running());
+        assert!(matches!(failed_engine.status(), Status::Failed(_)));
+        assert_eq!(failed_ops.current(), prior, "неудачная попытка включения не меняет прокси");
+    }
+
+    static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_logs() -> std::sync::MutexGuard<'static, ()> {
+        LOG_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn global_test_logs() -> &'static LogBuffer {
+        use tracing_subscriber::prelude::*;
+        static LOGS: OnceLock<LogBuffer> = OnceLock::new();
+        LOGS.get_or_init(|| {
+            let buffer = LogBuffer::new(100_000);
+            let subscriber = tracing_subscriber::registry()
+                .with(tracing_subscriber::filter::LevelFilter::TRACE)
+                .with(buffer.layer());
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            buffer
+        })
+    }
+
+    fn render_log_panel(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.log_panel(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn marked_logs(logs: &LogBuffer, marker: &str) -> Vec<LogLine> {
+        logs.since(0).into_iter().filter(|line| line.message.contains(marker)).collect()
+    }
+
+    fn marked_text(lines: &[LogLine]) -> String {
+        lines.iter().map(|line| line.message.clone()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn wait_for_marked_logs(logs: &LogBuffer, marker: &str) -> Vec<LogLine> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let lines = marked_logs(logs, marker);
+            if !lines.is_empty() {
+                return lines;
+            }
+            let all: String =
+                logs.since(0).into_iter().map(|line| line.message).collect::<Vec<_>>().join("\n");
+            assert!(Instant::now() < deadline, "в журнале не появилось «{marker}»: {all}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn app_log_lines(app: &BratskApp) -> String {
+        app.log_lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Наполняет журнал окна только строками текущего сценария (по маркеру),
+    /// чтобы параллельные тесты общего процесса не влияли на проверку.
+    fn sync_window_log(app: &mut BratskApp, lines: &[LogLine]) -> String {
+        let buffer = LogBuffer::new(lines.len().max(16));
+        for line in lines {
+            buffer.push(line.level, line.message.clone());
+        }
+        app.log = buffer;
+        app.log_seq = 0;
+        app.log_lines.clear();
+        app.poll();
+        app_log_lines(app)
+    }
+
+    /// Ошибка отката при остановке: синтетические секреты профиля не должны
+    /// попасть в Status::Failed, recovery_failure, уведомление, буфер обмена,
+    /// журнал tracing, строки журнала окна и отрисовку панели журнала.
+    #[test]
+    fn rollback_failure_redacts_status_notice_copy_and_log() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("error-redaction-rollback");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let settings = settings_with_credentials(Mode::SystemProxy);
+        engine.start(&settings).unwrap();
+        wait_for(&engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+
+        logs.clear();
+        let marker = "78-rollback-log-marker";
+        let fail_message = format!("{marker}: {SAVED_USER}:{SAVED_PASS} Basic {SAVED_BASIC}");
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                &fail_message,
+            );
+        }
+        assert_eq!(engine.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        assert_eq!(ops.current(), installed, "неудачный откат не меняет систему");
+
+        let status_text = match engine.status() {
+            Status::Failed(message) => message,
+            other => panic!("ожидался Status::Failed после ошибки отката: {other:?}"),
+        };
+        assert!(status_text.contains(marker), "статус потерял текст ошибки: {status_text}");
+        assert!(status_text.contains("***"), "статус должен маскировать секреты: {status_text}");
+        assert_no_secrets(&status_text, "Status::Failed после ошибки отката");
+        let failure = engine.recovery_failure().expect("ошибка восстановления должна сохраниться");
+        assert!(failure.contains(marker), "{failure}");
+        assert_no_secrets(&failure, "engine.recovery_failure после ошибки отката");
+        let mut app = build_app(engine.clone(), &dir, settings);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.poll();
+        let (notice, is_error, _) =
+            app.notice.clone().expect("событие ошибки отката должно стать уведомлением");
+        assert!(is_error);
+        assert!(notice.contains(marker), "уведомление потеряло текст ошибки: {notice}");
+        assert!(notice.contains("***"), "уведомление должно маскировать секреты: {notice}");
+        assert_no_secrets(&notice, "уведомление об ошибке отката");
+
+        let log_lines = wait_for_marked_logs(logs, marker);
+        let logs_text = marked_text(&log_lines);
+        assert_no_secrets(&logs_text, "журнал tracing после ошибки отката");
+        let window_logs = sync_window_log(&mut app, &log_lines);
+        assert!(window_logs.contains(marker), "окно журнала не получило ошибку: {window_logs}");
+        assert_no_secrets(&window_logs, "строки журнала окна после ошибки отката");
+
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(rendered.contains("Ошибка:"), "{rendered}");
+        assert!(rendered.contains(marker), "{rendered}");
+        assert_no_secrets(&rendered, "верхняя панель со статусом и уведомлением");
+
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice, "копируется показанное редактированное уведомление");
+        assert!(copied.contains("***"), "{copied}");
+        assert_no_secrets(&copied, "копия уведомления об ошибке отката");
+
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert!(panel.contains(marker), "панель журнала не показывает ошибку: {panel}");
+        assert_no_secrets(&panel, "панель журнала после ошибки отката");
+        assert!(journal_exists(dir.path()), "журнал изменений остаётся для повтора");
+    }
+
+    /// Ошибка стартового восстановления и неудачный повтор не раскрывают
+    /// секреты ни в журнале tracing/окна, ни в уведомлении, статусе и копии.
+    #[test]
+    fn startup_and_retry_recovery_failures_redact_notice_copy_and_log() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("error-redaction-startup");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let settings = settings_with_credentials(Mode::LocalOnly);
+        let installed = bratsk_platform::SystemProxyState {
+            enabled: true,
+            server: Some("127.0.0.1:18080".into()),
+            bypass: Some("<local>".into()),
+            ..Default::default()
+        };
+        {
+            let (mut changes, report) = bratsk_platform::SystemChanges::begin(dir.path(), ops.clone())
+                .expect("начало журнала прошлого сеанса");
+            assert!(report.is_none());
+            changes.set_system_proxy(&installed).expect("установка прокси в журнал");
+            changes.keep_journal_for_recovery();
+        }
+        logs.clear();
+        let startup_marker = "78-startup-log-marker";
+        let startup_message = format!("{startup_marker}: {SAVED_USER}:{SAVED_PASS} Basic {SAVED_BASIC}");
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                &startup_message,
+            );
+        }
+        let (engine, recovered) = engine_with_recovery_and_profiles(
+            rt.handle().clone(),
+            dir.path().to_path_buf(),
+            ops.clone(),
+            &settings.profiles,
+        );
+        let report = recovered.expect("recover не падает").expect("журнал должен быть найден");
+        assert!(!report.is_clean());
+        let failure = engine.recovery_failure().expect("ошибка стартового восстановления");
+        assert!(failure.contains(startup_marker), "{failure}");
+        assert!(failure.contains("***"), "{failure}");
+        assert_no_secrets(&failure, "engine.recovery_failure после стартового восстановления");
+
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = BratskApp::new(
+            &cc,
+            engine.clone(),
+            shutdown,
+            settings.clone(),
+            dir.path().join("settings.toml"),
+            Arc::new(MemoryStore::default()),
+            LogBuffer::new(128),
+        );
+        let ctx = cc.egui_ctx;
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let (notice, is_error, _) =
+            app.notice.clone().expect("ошибка стартового восстановления должна быть видна сразу");
+        assert!(is_error);
+        assert!(notice.contains(startup_marker), "{notice}");
+        assert_no_secrets(&notice, "стартовое уведомление об ошибке восстановления");
+        app.poll();
+        let startup_lines = wait_for_marked_logs(logs, startup_marker);
+        assert_no_secrets(&marked_text(&startup_lines), "журнал стартового восстановления");
+        let startup_window_logs = sync_window_log(&mut app, &startup_lines);
+        assert!(startup_window_logs.contains(startup_marker), "{startup_window_logs}");
+        assert_no_secrets(&startup_window_logs, "строки журнала окна после старта");
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(rendered.contains(startup_marker), "{rendered}");
+        assert_no_secrets(&rendered, "верхняя панель после стартового восстановления");
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice);
+        assert_no_secrets(&copied, "копия стартового уведомления об ошибке");
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert_no_secrets(&panel, "панель журнала после стартового восстановления");
+
+        // Неудачный повтор: фоновая ошибка тоже не должна утечь в журнал,
+        // уведомление и копию.
+        logs.clear();
+        let retry_marker = "78-retry-log-marker";
+        let retry_message = format!("{retry_marker}: {SAVED_USER}:{SAVED_PASS} Basic {SAVED_BASIC}");
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                &retry_message,
+            );
+        }
+        let _ = click_top_bar(&mut app, &ctx, "Повторить откат");
+        wait_until(|| !engine.recovery_retry_running(), "повтор отката не завершился");
+        let failure = engine.recovery_failure().expect("ошибка повтора сохраняется");
+        assert!(failure.contains(retry_marker), "{failure}");
+        assert_no_secrets(&failure, "engine.recovery_failure после неудачного повтора");
+        app.poll();
+        let (notice, is_error, _) = app.notice.clone().expect("ошибка повтора должна быть видна");
+        assert!(is_error);
+        assert!(notice.contains(retry_marker), "{notice}");
+        assert_no_secrets(&notice, "уведомление о неудачном повторе");
+        let retry_lines = wait_for_marked_logs(logs, retry_marker);
+        assert_no_secrets(&marked_text(&retry_lines), "журнал tracing после неудачного повтора");
+        let retry_window_logs = sync_window_log(&mut app, &retry_lines);
+        assert!(retry_window_logs.contains(retry_marker), "{retry_window_logs}");
+        assert_no_secrets(&retry_window_logs, "строки журнала окна после неудачного повтора");
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(rendered.contains(retry_marker), "{rendered}");
+        assert_no_secrets(&rendered, "верхняя панель после неудачного повтора");
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice);
+        assert_no_secrets(&copied, "копия уведомления о неудачном повторе");
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert_no_secrets(&panel, "панель журнала после неудачного повтора");
+        assert!(journal_exists(dir.path()), "журнал изменений остаётся для следующего повтора");
+    }
+
+    /// Ошибка разбора повреждённого журнала может содержать фрагмент секрета
+    /// (например, unknown variant); в журнал, статус, уведомление и копию он
+    /// попадать не должен.
+    #[test]
+    fn corrupted_journal_error_redacts_secret_in_notice_copy_and_log() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("error-redaction-corrupt");
+        let ops = FakeOps::new(prior_proxy());
+        let settings = settings_with_credentials(Mode::LocalOnly);
+        let marker = "78-corrupt-log-marker";
+        let kind = format!("{marker}-{SAVED_PASS}");
+        let json = format!(r#"{{"version":1,"pid":1,"created_unix":0,"changes":[{{"kind":"{kind}"}}]}}"#);
+        std::fs::write(dir.path().join("journal.json"), json).unwrap();
+        logs.clear();
+        let (engine, recovered) = engine_with_recovery_and_profiles(
+            rt.handle().clone(),
+            dir.path().to_path_buf(),
+            ops,
+            &settings.profiles,
+        );
+        let report = recovered.expect("повреждённый журнал не должен ломать recover").expect("отчёт есть");
+        assert!(!report.is_clean());
+        let failure = engine.recovery_failure().expect("ошибка повреждённого журнала сохраняется");
+        assert!(failure.contains("повреждён"), "{failure}");
+        assert!(failure.contains(marker), "{failure}");
+        assert!(failure.contains("***"), "{failure}");
+        assert_no_secrets(&failure, "engine.recovery_failure при повреждённом журнале");
+        assert_eq!(engine.status(), Status::Stopped);
+
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = BratskApp::new(
+            &cc,
+            engine.clone(),
+            shutdown,
+            settings,
+            dir.path().join("settings.toml"),
+            Arc::new(MemoryStore::default()),
+            LogBuffer::new(128),
+        );
+        let ctx = cc.egui_ctx;
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let (notice, is_error, _) = app.notice.clone().expect("ошибка повреждённого журнала видна");
+        assert!(is_error);
+        assert!(notice.contains("повреждён"), "{notice}");
+        assert!(notice.contains(marker), "{notice}");
+        assert_no_secrets(&notice, "уведомление о повреждённом журнале");
+        app.poll();
+        let corrupt_lines = wait_for_marked_logs(logs, marker);
+        assert_no_secrets(&marked_text(&corrupt_lines), "журнал при повреждённом журнале изменений");
+        let window_logs = sync_window_log(&mut app, &corrupt_lines);
+        assert!(window_logs.contains("повреждён"), "{window_logs}");
+        assert!(window_logs.contains(marker), "{window_logs}");
+        assert_no_secrets(&window_logs, "строки журнала окна при повреждённом журнале");
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert_no_secrets(&rendered, "верхняя панель при повреждённом журнале");
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice);
+        assert_no_secrets(&copied, "копия уведомления о повреждённом журнале");
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert_no_secrets(&panel, "панель журнала при повреждённом журнале");
+    }
+
+    /// Все прочие состояния движка (Stopped, Starting, Running, Stopping)
+    /// не раскрывают секреты активного, второго и несохранённого профилей в
+    /// Debug-выводе статуса, верхней панели и журнале tracing.
+    #[test]
+    fn all_engine_statuses_hide_active_second_and_unsaved_form_secrets() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("all-statuses-secrets");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let settings = settings_with_active_and_second(Mode::SystemProxy);
+        let mut app = build_app_with_unsaved_form(engine.clone(), &dir, settings);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.poll();
+        logs.clear();
+
+        // Stopped
+        let status = engine.status();
+        assert_eq!(status, Status::Stopped);
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Status::Stopped");
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(text.contains("Остановлено"), "нет статуса Stopped: {text}");
+        assert_no_all_profile_secrets(&text, "верхняя панель Stopped");
+
+        // Starting: запуск задерживается на чтении системного прокси.
+        let read_gate = Gate::new();
+        ops.block_next_read(read_gate.clone());
+        app.request_start();
+        assert!(read_gate.wait_reached(Duration::from_secs(5)), "запуск не дошёл до чтения прокси");
+        let status = engine.status();
+        assert_eq!(status, Status::Starting, "пока чтение прокси заблокировано, статус Starting");
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Status::Starting");
+        app.poll();
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(text.contains("Запуск"), "нет статуса Starting: {text}");
+        assert_no_all_profile_secrets(&text, "верхняя панель Starting");
+        read_gate.release();
+
+        // Running
+        wait_for(&engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        app.poll();
+        let status = engine.status();
+        match &status {
+            Status::Running { profile, .. } => {
+                assert_eq!(profile, "профиль-78-активный", "запущен должен быть активный профиль");
+            }
+            other => panic!("ожидался Status::Running: {other:?}"),
+        }
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Status::Running");
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(text.contains("Работает"), "нет статуса Running: {text}");
+        assert!(text.contains("профиль-78-активный"), "в статусе нет имени активного профиля: {text}");
+        assert_no_all_profile_secrets(&text, "верхняя панель Running");
+
+        // Stopping: откат задерживается на записи прежнего системного прокси.
+        let restore_gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |state| state == &prior, restore_gate.clone());
+        }
+        engine.stop();
+        assert!(restore_gate.wait_reached(Duration::from_secs(5)), "остановка не дошла до отката");
+        let status = engine.status();
+        assert_eq!(status, Status::Stopping, "пока откат заблокирован, статус Stopping");
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Status::Stopping");
+        app.poll();
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(text.contains("Остановка"), "нет статуса Stopping: {text}");
+        assert_no_all_profile_secrets(&text, "верхняя панель Stopping");
+        restore_gate.release();
+        wait_for(&engine, |status| matches!(status, Status::Stopped), Duration::from_secs(5));
+
+        let logs_text = logs.since(0).into_iter().map(|line| line.message).collect::<Vec<_>>().join("\n");
+        assert_no_all_profile_secrets(&logs_text, "журнал tracing смен статусов");
+    }
+
+    /// Ошибка отката при остановке: Status::Failed, recovery_failure,
+    /// уведомление, копия, верхняя панель, журнал окна и tracing не раскрывают
+    /// секреты активного, второго и несохранённого профилей, включая Basic.
+    #[test]
+    fn failed_rollback_hides_active_second_and_unsaved_form_secrets_in_status_notice_and_tracing() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("all-profiles-failure");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let settings = settings_with_active_and_second(Mode::SystemProxy);
+        let mut app = build_app_with_unsaved_form(engine.clone(), &dir, settings);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.poll();
+        app.request_start();
+        wait_for(&engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(journal_exists(dir.path()));
+
+        logs.clear();
+        let marker = "78-all-profiles-gui-marker";
+        let message = all_profile_secrets_payload(marker);
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(move |state| state == &prior, std::io::ErrorKind::PermissionDenied, &message);
+        }
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(ops.current(), installed, "неудачный откат не меняет систему");
+
+        let status = engine.status();
+        let status_text = match &status {
+            Status::Failed(message) => message.clone(),
+            other => panic!("ожидался Status::Failed после ошибки отката: {other:?}"),
+        };
+        assert_redacted_all_profiles(&status_text, marker, "Status::Failed после ошибки отката");
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Debug Status::Failed");
+        let failure = engine.recovery_failure().expect("ошибка восстановления должна сохраниться");
+        assert_redacted_all_profiles(&failure, marker, "recovery_failure после ошибки отката");
+
+        app.poll();
+        let (notice, is_error, _) =
+            app.notice.clone().expect("событие ошибки отката должно стать уведомлением");
+        assert!(is_error);
+        assert_redacted_all_profiles(&notice, marker, "уведомление об ошибке отката");
+        assert_no_all_profile_secrets(&format!("{notice:?}"), "Debug уведомления");
+
+        let log_lines = wait_for_marked_logs(logs, marker);
+        let logs_text = marked_text(&log_lines);
+        assert_redacted_all_profiles(&logs_text, marker, "журнал tracing после ошибки отката");
+        let window_logs = sync_window_log(&mut app, &log_lines);
+        assert_redacted_all_profiles(&window_logs, marker, "строки журнала окна после ошибки отката");
+
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(rendered.contains("Ошибка:"), "нет текста ошибки в статусе: {rendered}");
+        assert!(rendered.contains("Системный прокси не восстановлен."), "{rendered}");
+        assert!(rendered.contains("Повторить откат"), "{rendered}");
+        assert_redacted_all_profiles(&rendered, marker, "верхняя панель со статусом и уведомлением");
+
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice, "копируется показанное редактированное уведомление");
+        assert_redacted_all_profiles(&copied, marker, "копия уведомления об ошибке отката");
+
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert!(panel.contains(marker), "панель журнала не показывает ошибку: {panel}");
+        assert_no_all_profile_secrets(&panel, "панель журнала после ошибки отката");
+        assert!(journal_exists(dir.path()), "журнал изменений остаётся для повтора");
+    }
+
+    const DUP_USER: &str = "synthetic-78-dup-user";
+    const DUP_PASS: &str = "synthetic-78-dup-password";
+
+    fn basic_header(user: &str, pass: &str) -> String {
+        bratsk_core::credential_redaction_secrets(Some(user), Some(pass))
+            .into_iter()
+            .find(|secret| secret.starts_with("Basic "))
+            .expect("в секретах должен быть Basic-заголовок")
+    }
+
+    /// Интеграция #76 и #78: несохранённая копия профиля и затем сохранённый
+    /// третий профиль не раскрывают свои логин, пароль, пару и Basic-токен в
+    /// уведомлении, копии, журнале окна, Engine и экспортируемом файле журнала.
+    #[test]
+    fn duplicate_profile_and_unsaved_form_secrets_masked_in_notice_copy_log_and_export() {
+        let rt = runtime();
+        let dir = TempDir::new("dup-secrets-integration");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let settings = settings_with_active_and_second(Mode::LocalOnly);
+        let mut app = build_app(engine.clone(), &dir, settings);
+        assert!(app.duplicate_selected_profile(), "копия профиля должна открыться");
+        let copy_basic = basic_header(DUP_USER, DUP_PASS);
+        let copy_token = copy_basic.strip_prefix("Basic ").unwrap().to_string();
+        let copy_pair = format!("{DUP_USER}:{DUP_PASS}");
+        {
+            let form = app.form.as_mut().expect("форма копии");
+            assert_eq!(form.name, "профиль-78-активный (2)");
+            assert_eq!(form.password, ACTIVE_PASS, "пароль исходника копируется");
+            assert!(!form.show_password, "пароль копии должен быть скрыт");
+            form.username = DUP_USER.into();
+            form.password = DUP_PASS.into();
+            let debug = format!("{form:?}");
+            assert!(!debug.contains(DUP_PASS), "Debug формы раскрыл пароль копии: {debug}");
+        }
+
+        let assert_masked = |text: &str, place: &str| {
+            for (name, secret) in [
+                ("логин активного профиля", ACTIVE_USER),
+                ("пароль активного профиля", ACTIVE_PASS),
+                ("Basic-токен активного профиля", ACTIVE_BASIC),
+                ("логин второго профиля", SECOND_USER),
+                ("пароль второго профиля", SECOND_PASS),
+                ("Basic-токен второго профиля", SECOND_BASIC),
+                ("логин копии", DUP_USER),
+                ("пароль копии", DUP_PASS),
+                ("пара копии", copy_pair.as_str()),
+                ("Basic-заголовок копии", copy_basic.as_str()),
+                ("Basic-токен копии", copy_token.as_str()),
+            ] {
+                assert!(!text.contains(secret), "в {place} попал {name}: {text}");
+            }
+            for (name, pair) in [
+                ("пара активного профиля", format!("{ACTIVE_USER}:{ACTIVE_PASS}")),
+                ("пара второго профиля", format!("{SECOND_USER}:{SECOND_PASS}")),
+            ] {
+                assert!(!text.contains(&pair), "в {place} попала {name}: {text}");
+            }
+        };
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let marker = "78-dup-unsaved-marker";
+        let payload = format!(
+            "{marker}: active={ACTIVE_USER}/{ACTIVE_PASS}/{ACTIVE_USER}:{ACTIVE_PASS}/\
+             Basic {ACTIVE_BASIC}/{ACTIVE_BASIC}; second={SECOND_USER}/{SECOND_PASS}/\
+             {SECOND_USER}:{SECOND_PASS}/Basic {SECOND_BASIC}/{SECOND_BASIC}; \
+             copy={DUP_USER}/{DUP_PASS}/{copy_pair}/{copy_basic}/{copy_token}; end"
+        );
+        app.notify(payload.clone(), true);
+        let (notice, is_error, _) = app.notice.clone().expect("уведомление должно быть показано");
+        assert!(is_error);
+        assert!(notice.contains(marker), "{notice}");
+        assert!(notice.contains("***"), "{notice}");
+        assert_masked(&notice, "уведомление с секретами копии");
+
+        let top = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(top.contains(marker), "{top}");
+        assert_masked(&top, "верхняя панель с секретами копии");
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice);
+        assert_masked(&copied, "копия уведомления с секретами копии");
+        let _ = click_top_bar(&mut app, &ctx, "Закрыть");
+        assert!(app.notice.is_none(), "ошибка должна закрываться вручную");
+
+        app.log.push(Level::ERROR, payload.clone());
+        app.poll();
+        let window_logs = app_log_lines(&app);
+        assert!(window_logs.contains(marker), "{window_logs}");
+        assert_masked(&window_logs, "журнал окна с секретами копии");
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert!(panel.contains(marker), "{panel}");
+        assert_masked(&panel, "панель журнала с секретами копии");
+        assert_masked(&engine.redact_text(&payload), "Engine::redact_text");
+
+        let export_path = dir.path().join("logs").join("dup-unsaved.log");
+        assert!(app.start_log_export_to(export_path.clone()), "экспорт должен быть принят");
+        assert!(app.wait_log_export_idle(Duration::from_secs(5)), "экспорт не завершился");
+        app.poll();
+        let exported = std::fs::read_to_string(&export_path).expect("файл экспорта должен существовать");
+        assert!(exported.contains(marker), "экспорт потерял строку с ошибкой: {exported}");
+        assert!(exported.contains("***"), "экспорт должен маскировать секреты: {exported}");
+        assert_masked(&exported, "файл экспорта с секретами копии");
+
+        // После подтверждения копия становится третьим сохранённым профилем;
+        // маскировка должна работать и без открытой формы.
+        app.commit_form();
+        assert!(app.form_error.is_none(), "ошибка сохранения копии: {:?}", app.form_error);
+        assert!(app.flush_settings(), "сохранение копии не завершилось");
+        assert_eq!(app.settings.profiles.len(), 3);
+        assert_eq!(app.settings.profiles[2].name, "профиль-78-активный (2)");
+        assert_eq!(app.settings.profiles[2].username.as_deref(), Some(DUP_USER));
+        assert_eq!(app.settings.profiles[2].password.as_deref(), Some(DUP_PASS));
+        app.selected = None;
+        app.form = None;
+
+        let saved_marker = "78-dup-saved-marker";
+        let saved_payload = format!(
+            "{saved_marker}: active={ACTIVE_USER}/{ACTIVE_PASS}/{ACTIVE_USER}:{ACTIVE_PASS}/\
+             Basic {ACTIVE_BASIC}/{ACTIVE_BASIC}; second={SECOND_USER}/{SECOND_PASS}/\
+             {SECOND_USER}:{SECOND_PASS}/Basic {SECOND_BASIC}/{SECOND_BASIC}; \
+             copy={DUP_USER}/{DUP_PASS}/{copy_pair}/{copy_basic}/{copy_token}; end"
+        );
+        app.notify(saved_payload.clone(), true);
+        let (notice, is_error, _) = app.notice.clone().expect("уведомление сохранённой копии");
+        assert!(is_error);
+        assert!(notice.contains(saved_marker), "{notice}");
+        assert_masked(&notice, "уведомление после сохранения копии");
+        assert_masked(&engine.redact_text(&saved_payload), "Engine после сохранения копии");
+        app.log.push(Level::ERROR, saved_payload);
+        app.poll();
+        let saved_export = dir.path().join("logs").join("dup-saved.log");
+        assert!(app.start_log_export_to(saved_export.clone()), "экспорт сохранённой копии");
+        assert!(app.wait_log_export_idle(Duration::from_secs(5)), "экспорт сохранённой копии не завершился");
+        app.poll();
+        let exported_saved = std::fs::read_to_string(&saved_export).expect("файл экспорта сохранённой копии");
+        assert!(exported_saved.contains(saved_marker), "{exported_saved}");
+        assert_masked(&exported_saved, "файл экспорта сохранённой копии");
+    }
+}
+
+#[cfg(test)]
 mod profile_duplicate_ui_tests {
     //! #76: дублирование выбранного профиля без побочных эффектов до
     //! подтверждения и подстановка порта по умолчанию при смене типа, пока
@@ -9243,5 +10905,112 @@ mod log_export_tests {
         drop(app);
         let content = reader.release();
         assert_eq!(content, expected, "начатый экспорт должен полностью записаться после освобождения");
+    }
+
+    /// Интеграция #64 и #78: снимок журнала очищается от секретов всех
+    /// сохранённых профилей и несохранённой формы прямо при постановке в
+    /// очередь, даже если строки попали в буфер окна без предварительной
+    /// очистки. В файле остаётся маркер ошибки и маскировка, а не учётные данные.
+    #[test]
+    fn export_redacts_all_profiles_and_form_secrets_in_snapshot() {
+        let (_rt, dir, mut app) = app_fixture(64);
+        const ACTIVE_USER: &str = "synthetic-107-export-active-user";
+        const ACTIVE_PASS: &str = "synthetic-107-export-active-pass";
+        const SECOND_USER: &str = "synthetic-107-export-second-user";
+        const SECOND_PASS: &str = "synthetic-107-export-second-pass";
+        const FORM_USER: &str = "synthetic-107-export-form-user";
+        const FORM_PASS: &str = "synthetic-107-export-form-pass";
+
+        let profile = |name: &str, user: &str, pass: &str| ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".into(),
+            port: 3128,
+            username: Some(user.into()),
+            password: Some(pass.into()),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        };
+        app.settings = Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::LocalOnly,
+            active_profile: Some("export-active".into()),
+            profiles: vec![
+                profile("export-active", ACTIVE_USER, ACTIVE_PASS),
+                profile("export-second", SECOND_USER, SECOND_PASS),
+            ],
+            ..Settings::default()
+        };
+        let mut form = ProfileForm::new_profile(&app.settings.profiles);
+        form.name = "export-form".into();
+        form.kind = ProxyKind::Socks5;
+        form.username = FORM_USER.into();
+        form.password = FORM_PASS.into();
+        app.form = Some(form);
+        app.selected = None;
+
+        let basic_header = |user: &str, pass: &str| {
+            bratsk_core::credential_redaction_secrets(Some(user), Some(pass))
+                .into_iter()
+                .find(|secret| secret.starts_with("Basic "))
+                .expect("в секретах должен быть Basic-заголовок")
+        };
+        let active_basic = basic_header(ACTIVE_USER, ACTIVE_PASS);
+        let active_token = active_basic.strip_prefix("Basic ").unwrap();
+        let second_basic = basic_header(SECOND_USER, SECOND_PASS);
+        let second_token = second_basic.strip_prefix("Basic ").unwrap();
+        let form_basic = basic_header(FORM_USER, FORM_PASS);
+        let form_token = form_basic.strip_prefix("Basic ").unwrap();
+        let marker = "107-export-secrets-marker";
+        let payload = format!(
+            "{marker}: active={ACTIVE_USER}/{ACTIVE_PASS}/{ACTIVE_USER}:{ACTIVE_PASS}/\
+             Basic {active_token}/{active_token}; second={SECOND_USER}/{SECOND_PASS}/\
+             {SECOND_USER}:{SECOND_PASS}/Basic {second_token}/{second_token}; \
+             form={FORM_USER}/{FORM_PASS}/{FORM_USER}:{FORM_PASS}/\
+             Basic {form_token}/{form_token}; end"
+        );
+
+        // Строка попадает в буфер окна напрямую, без redaction в poll():
+        // проверяется именно очистка снимка в start_log_export_to().
+        app.log_lines.push(LogLine {
+            seq: 1,
+            time: "00:00:00".into(),
+            level: Level::ERROR,
+            message: payload,
+        });
+        app.log_seq = 1;
+        let path = dir.path().join("logs").join("redacted-all-profiles.log");
+        assert!(app.start_log_export_to(path.clone()), "экспорт должен быть принят");
+        wait_export_idle(&app, "экспорт с маскировкой секретов");
+        app.poll();
+        let text = std::fs::read_to_string(&path).expect("файл экспорта должен быть создан");
+        assert!(text.contains(marker), "экспорт потерял маркер: {text}");
+        assert!(text.contains("***"), "в экспорте нет маскировки секретов: {text}");
+        assert!(text.contains("ОШИБКА"), "формат строки экспорта изменился: {text}");
+        for (name, secret) in [
+            ("логин активного профиля", ACTIVE_USER),
+            ("пароль активного профиля", ACTIVE_PASS),
+            ("Basic-токен активного профиля", active_token),
+            ("логин второго профиля", SECOND_USER),
+            ("пароль второго профиля", SECOND_PASS),
+            ("Basic-токен второго профиля", second_token),
+            ("логин формы", FORM_USER),
+            ("пароль формы", FORM_PASS),
+            ("Basic-токен формы", form_token),
+        ] {
+            assert!(!text.contains(secret), "в экспорт попал {name}: {text}");
+        }
+        for (name, pair) in [
+            ("пара активного профиля", format!("{ACTIVE_USER}:{ACTIVE_PASS}")),
+            ("пара второго профиля", format!("{SECOND_USER}:{SECOND_PASS}")),
+            ("пара формы", format!("{FORM_USER}:{FORM_PASS}")),
+        ] {
+            assert!(!text.contains(&pair), "в экспорт попала {name}: {text}");
+        }
+        assert!(!text.contains(&active_basic), "в экспорт попал Basic-заголовок активного профиля: {text}");
+        assert!(!text.contains(&second_basic), "в экспорт попал Basic-заголовок второго профиля: {text}");
+        assert!(!text.contains(&form_basic), "в экспорт попал Basic-заголовок формы: {text}");
     }
 }
