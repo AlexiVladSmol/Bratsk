@@ -8079,6 +8079,7 @@ mod log_export_tests {
         );
     }
 
+    #[cfg(unix)]
     fn wait_export_running(app: &BratskApp, context: &str) {
         let exporter = app.existing_log_exporter().expect("фоновый экспортёр должен существовать");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -8091,6 +8092,7 @@ mod log_export_tests {
         }
     }
 
+    #[cfg(unix)]
     fn render_log_panel(
         app: &mut BratskApp,
         ctx: &egui::Context,
@@ -8108,6 +8110,7 @@ mod log_export_tests {
         output
     }
 
+    #[cfg(unix)]
     fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
@@ -8120,6 +8123,7 @@ mod log_export_tests {
         }
     }
 
+    #[cfg(unix)]
     fn rendered_text(output: &egui::FullOutput) -> String {
         let mut texts = Vec::new();
         for clipped in &output.shapes {
