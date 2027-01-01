@@ -8016,3 +8016,445 @@ mod log_cache_tests {
         assert_eq!(cached_rows(&ctx), expected_debug);
     }
 }
+
+#[cfg(test)]
+mod log_export_tests {
+    //! #64: экспорт журнала выполняется вне UI-потока, результат и ошибки
+    //! видны в интерфейсе и журнале, медленный диск не блокирует кадры, а
+    //! завершение приложения ограничено по времени.
+
+    use super::test_support::{make_engine, prior_proxy, runtime, FakeOps, TempDir};
+    use super::*;
+    use bratsk_app::secrets::MemoryStore;
+    use tracing_subscriber::prelude::*;
+
+    fn app_fixture(capacity: usize) -> (tokio::runtime::Runtime, TempDir, BratskApp) {
+        let rt = runtime();
+        let dir = TempDir::new("log-export");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let app = BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings: Settings::default(),
+            settings_path: dir.path().join("settings.toml"),
+            secrets: Arc::new(MemoryStore::default()),
+            removed: Vec::new(),
+            selected: None,
+            form: None,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(capacity),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        };
+        (rt, dir, app)
+    }
+
+    fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<LogLine>) {
+        let buffer = LogBuffer::new(256);
+        let subscriber = tracing_subscriber::registry().with(buffer.layer());
+        let result = tracing::subscriber::with_default(subscriber, f);
+        (result, buffer.since(0))
+    }
+
+    fn expected_export(lines: &[LogLine]) -> String {
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(&line.to_string());
+            text.push('\n');
+        }
+        text
+    }
+
+    fn wait_export_idle(app: &BratskApp, context: &str) {
+        assert!(
+            app.wait_log_export_idle(Duration::from_secs(5)),
+            "{context}: фоновая запись журнала не завершилась"
+        );
+    }
+
+    fn wait_export_running(app: &BratskApp, context: &str) {
+        let exporter = app.existing_log_exporter().expect("фоновый экспортёр должен существовать");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if exporter.shared.lock().running {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{context}: фоновая запись журнала не началась");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn render_log_panel(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.log_panel(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_text(output: &egui::FullOutput) -> String {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    #[test]
+    fn export_writes_full_snapshot_in_background_and_reports_success_once() {
+        let (_rt, dir, mut app) = app_fixture(64);
+        for (level, message) in [
+            (Level::ERROR, "Сбой сети Alpha"),
+            (Level::WARN, "Предупреждение beta"),
+            (Level::INFO, "Обычное сообщение Gamma"),
+            (Level::DEBUG, "Отладка delta"),
+            (Level::TRACE, "Трасса epsilon"),
+        ] {
+            app.log.push(level, message.to_owned());
+        }
+        app.poll();
+        assert_eq!(app.log_lines.len(), 5);
+        let expected = expected_export(&app.log_lines);
+        // Фильтр и поиск относятся к отображению и не должны обрезать экспорт.
+        app.log_filter = LogFilter::Errors;
+        app.log_search = "нет-совпадений".into();
+
+        let path = dir.path().join("logs").join("nested").join("bratsk-test.log");
+        let started = Instant::now();
+        assert!(app.start_log_export_to(path.clone()), "задание экспорта должно быть принято");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "постановка экспорта в очередь не должна ждать запись на диск: {:?}",
+            started.elapsed()
+        );
+        wait_export_idle(&app, "успешный экспорт");
+        let (_, logs) = capture_logs(|| app.poll());
+        let text = std::fs::read_to_string(&path).expect("файл экспорта должен быть создан");
+        assert_eq!(text, expected, "экспорт должен содержать все строки окна журнала без фильтра");
+        assert!(text.ends_with('\n'), "каждая строка экспорта завершается переводом строки");
+        let (message, is_error, _) = app.notice.clone().expect("успех экспорта должен быть показан");
+        assert!(!is_error, "успешный экспорт не должен показываться как ошибка: {message}");
+        assert!(message.contains("Журнал сохранён"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(
+            logs.iter().any(|line| line.level == Level::INFO && line.message.contains("журнал сохранён")),
+            "успешный экспорт должен попасть в журнал: {logs:?}"
+        );
+        assert!(logs.iter().all(|line| line.level != Level::ERROR), "{logs:?}");
+        assert!(!app.log_export_busy(), "после успешного экспорта очередь должна быть свободна");
+        assert!(app.flush_log_export(), "завершённый экспорт не должен давать таймаут");
+
+        // Результат показывается один раз, а не повторяется каждым poll().
+        app.notice = None;
+        app.poll();
+        assert!(app.notice.is_none(), "повторный poll не должен заново показывать результат");
+
+        // Пустой журнал — допустимая граница: создаётся пустой файл.
+        app.log.clear();
+        app.log_lines.clear();
+        let empty_path = dir.path().join("empty.log");
+        assert!(app.start_log_export_to(empty_path.clone()));
+        wait_export_idle(&app, "пустой журнал");
+        app.poll();
+        assert_eq!(std::fs::read_to_string(&empty_path).unwrap(), "");
+        let (message, is_error, _) = app.notice.clone().expect("успех пустого экспорта должен быть виден");
+        assert!(!is_error, "{message}");
+        assert!(message.contains("Журнал сохранён"), "{message}");
+    }
+
+    #[test]
+    fn write_errors_are_reported_and_do_not_block_retry() {
+        let (_rt, dir, mut app) = app_fixture(64);
+        app.log.push(Level::INFO, "строка для экспорта".into());
+        app.poll();
+        let expected = expected_export(&app.log_lines);
+
+        // Ошибка создания каталога: родительский путь является обычным файлом.
+        let regular_file = dir.path().join("not-a-directory");
+        std::fs::write(&regular_file, "содержимое").unwrap();
+        let bad_parent_path = regular_file.join("export.log");
+        assert!(app.start_log_export_to(bad_parent_path));
+        wait_export_idle(&app, "ошибка создания каталога");
+        let (_, logs) = capture_logs(|| app.poll());
+        let (message, is_error, _) = app.notice.clone().expect("ошибка записи должна быть видна");
+        assert!(is_error, "ошибка записи должна помечаться как ошибка: {message}");
+        assert!(message.starts_with("Не удалось сохранить журнал:"), "{message}");
+        assert!(logs.iter().any(|line| line.level == Level::ERROR), "{logs:?}");
+        assert!(
+            logs.iter().all(|line| !line.message.contains("журнал сохранён")),
+            "при ошибке не должно быть сообщения об успехе: {logs:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&regular_file).unwrap(), "содержимое");
+
+        // Ошибка записи после успешного создания/проверки каталога: цель — каталог.
+        let target_dir = dir.path().join("target-is-directory");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        app.notice = None;
+        assert!(app.start_log_export_to(target_dir.clone()));
+        wait_export_idle(&app, "ошибка записи в каталог");
+        let (_, logs) = capture_logs(|| app.poll());
+        let (message, is_error, _) = app.notice.clone().expect("ошибка записи должна быть видна");
+        assert!(is_error, "ошибка записи должна помечаться как ошибка: {message}");
+        assert!(message.starts_with("Не удалось сохранить журнал:"), "{message}");
+        assert!(logs.iter().any(|line| line.level == Level::ERROR), "{logs:?}");
+        assert!(target_dir.is_dir(), "каталог не должен пострадать от ошибочной записи");
+
+        // После устранения причины следующий экспорт сохраняется и показывает успех.
+        app.notice = None;
+        let good = dir.path().join("logs").join("retry.log");
+        assert!(app.start_log_export_to(good.clone()));
+        wait_export_idle(&app, "повторный экспорт");
+        let (_, logs) = capture_logs(|| app.poll());
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), expected);
+        let (message, is_error, _) = app.notice.clone().expect("успех повтора должен быть виден");
+        assert!(!is_error, "{message}");
+        assert!(message.contains("Журнал сохранён"), "{message}");
+        assert!(
+            logs.iter().any(|line| line.level == Level::INFO && line.message.contains("журнал сохранён")),
+            "{logs:?}"
+        );
+        assert!(logs.iter().all(|line| line.level != Level::ERROR), "{logs:?}");
+    }
+
+    #[test]
+    fn export_after_close_request_is_rejected_without_creating_worker_or_file() {
+        let (_rt, dir, mut app) = app_fixture(16);
+        app.log.push(Level::INFO, "не должен записаться".into());
+        app.poll();
+        app.shutdown.request_close();
+        let path = dir.path().join("logs").join("closed.log");
+        assert!(
+            !app.start_log_export_to(path.clone()),
+            "после запроса закрытия экспорт должен быть отклонён"
+        );
+        let (message, is_error, _) = app.notice.clone().expect("отказ должен быть показан");
+        assert!(is_error, "{message}");
+        assert!(message.contains("завершает работу"), "{message}");
+        assert!(message.contains("отменено"), "{message}");
+        assert!(app.existing_log_exporter().is_none(), "фоновый поток не должен создаваться");
+        assert!(!app.log_export_busy());
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    fn create_fifo(path: &Path) {
+        let status =
+            std::process::Command::new("mkfifo").arg(path).status().expect("не удалось запустить mkfifo");
+        assert!(status.success(), "mkfifo завершился с ошибкой: {status}");
+    }
+
+    #[cfg(unix)]
+    struct DelayedFifoReader {
+        release: std::sync::mpsc::Sender<()>,
+        handle: std::thread::JoinHandle<String>,
+    }
+
+    #[cfg(unix)]
+    impl DelayedFifoReader {
+        fn new(path: PathBuf, fallback: Duration) -> Self {
+            let (release, wait) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = wait.recv_timeout(fallback);
+                let mut file = std::fs::File::open(&path).expect("не удалось открыть FIFO для чтения");
+                let mut content = String::new();
+                use std::io::Read as _;
+                file.read_to_string(&mut content).expect("не удалось прочитать FIFO");
+                content
+            });
+            Self { release, handle }
+        }
+
+        fn release(self) -> String {
+            let _ = self.release.send(());
+            self.handle.join().expect("поток чтения FIFO завершился с паникой")
+        }
+    }
+
+    #[test]
+    fn export_of_full_five_thousand_line_window_is_complete() {
+        let (_rt, dir, mut app) = app_fixture(5000);
+        for i in 1..=5000u64 {
+            let level = match i % 4 {
+                0 => Level::ERROR,
+                1 => Level::WARN,
+                2 => Level::INFO,
+                _ => Level::DEBUG,
+            };
+            app.log.push(level, format!("строка журнала {i}"));
+        }
+        app.poll();
+        assert_eq!(app.log_lines.len(), 5000, "окно журнала должно вмещать 5000 строк");
+        let expected = expected_export(&app.log_lines);
+        assert!(expected.lines().count() == 5000, "экспорт должен содержать все 5000 строк");
+
+        let path = dir.path().join("logs").join("full-window.log");
+        assert!(app.start_log_export_to(path.clone()));
+        wait_export_idle(&app, "экспорт полного окна");
+        app.poll();
+        let text = std::fs::read_to_string(&path).expect("файл полного экспорта должен быть создан");
+        assert_eq!(text, expected, "все 5000 строк должны записаться без потерь и изменений");
+        let (message, is_error, _) = app.notice.clone().expect("успех полного экспорта должен быть виден");
+        assert!(!is_error, "{message}");
+        assert!(message.contains("Журнал сохранён"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_disk_does_not_block_ui_and_shows_export_progress() {
+        let (_rt, dir, mut app) = app_fixture(64);
+        app.log.push(Level::INFO, "строка медленного экспорта".into());
+        app.poll();
+        let expected = expected_export(&app.log_lines);
+        let fifo = dir.path().join("slow-export.fifo");
+        create_fifo(&fifo);
+        let reader = DelayedFifoReader::new(fifo.clone(), Duration::from_secs(5));
+
+        let started = Instant::now();
+        assert!(app.start_log_export_to(fifo.clone()), "задание должно быть принято");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "постановка экспорта не должна ждать открытия медленного файла: {:?}",
+            started.elapsed()
+        );
+        assert!(app.log_export_busy(), "пока файл заблокирован, экспорт должен считаться активным");
+        assert!(app.notice.is_none(), "до завершения результат показывать рано: {:?}", app.notice);
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let frame_started = Instant::now();
+        let output = render_log_panel(&mut app, &ctx, Vec::new());
+        assert!(
+            frame_started.elapsed() < Duration::from_millis(500),
+            "кадр интерфейса во время медленной записи не должен блокироваться: {:?}",
+            frame_started.elapsed()
+        );
+        let text = rendered_text(&output);
+        assert!(text.contains("Сохранение журнала…"), "прогресс экспорта не показан: {text}");
+        assert!(text.contains("строка медленного экспорта"), "журнал должен остаться доступен: {text}");
+        assert!(app.notice.is_none(), "во время записи не должно быть ложного результата: {:?}", app.notice);
+
+        // Очистка и новые строки во время медленной записи не меняют снимок экспорта.
+        app.log.clear();
+        app.log_lines.clear();
+        app.log.push(Level::INFO, "новая строка после старта экспорта".into());
+        app.poll();
+        assert_eq!(app.log_lines.len(), 1);
+
+        let content = reader.release();
+        assert_eq!(content, expected, "FIFO должен получить полный снимок журнала на момент запуска");
+        wait_export_idle(&app, "после освобождения медленного файла");
+        let (_, logs) = capture_logs(|| app.poll());
+        let (message, is_error, _) = app.notice.clone().expect("успешный экспорт должен быть показан");
+        assert!(!is_error, "{message}");
+        assert!(message.contains("Журнал сохранён"), "{message}");
+        assert!(
+            logs.iter().any(|line| line.level == Level::INFO && line.message.contains("журнал сохранён")),
+            "{logs:?}"
+        );
+        assert!(logs.iter().all(|line| line.level != Level::ERROR), "{logs:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_export_requests_keep_only_latest_pending() {
+        let (_rt, dir, mut app) = app_fixture(32);
+        app.log.push(Level::INFO, "очередь экспорта".into());
+        app.poll();
+        let first_expected = expected_export(&app.log_lines);
+        let fifo = dir.path().join("queue-export.fifo");
+        create_fifo(&fifo);
+        let reader = DelayedFifoReader::new(fifo.clone(), Duration::from_secs(5));
+
+        assert!(app.start_log_export_to(fifo.clone()));
+        wait_export_running(&app, "первое задание экспорта");
+        let mut queued = Vec::new();
+        for i in 0..5 {
+            let path = dir.path().join(format!("queued-{i}.log"));
+            assert!(app.start_log_export_to(path.clone()), "задание {i} должно быть принято");
+            queued.push(path);
+        }
+
+        let content = reader.release();
+        assert_eq!(content, first_expected, "активное задание должно завершиться своим снимком");
+        wait_export_idle(&app, "очередь экспорта");
+        let last = queued.last().unwrap();
+        assert!(last.exists(), "последнее ожидающее задание должно выполниться: {}", last.display());
+        for (i, path) in queued.iter().enumerate().take(queued.len() - 1) {
+            assert!(!path.exists(), "промежуточное задание {i} не должно выполняться: {}", path.display());
+        }
+        app.poll();
+        let (message, is_error, _) = app.notice.clone().expect("результат последнего экспорта виден");
+        assert!(!is_error, "{message}");
+        assert!(message.contains(&last.display().to_string()), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_during_blocked_export_is_bounded_and_reports_timeout() {
+        let (_rt, dir, mut app) = app_fixture(64);
+        app.log.push(Level::INFO, "экспорт при завершении".into());
+        app.poll();
+        let expected = expected_export(&app.log_lines);
+        let fifo = dir.path().join("exit-export.fifo");
+        create_fifo(&fifo);
+        let reader = DelayedFifoReader::new(fifo.clone(), Duration::from_secs(6));
+        assert!(app.start_log_export_to(fifo.clone()));
+        wait_export_running(&app, "экспорт перед завершением");
+        assert!(app.log_export_busy());
+
+        let started = Instant::now();
+        let (_, logs) = capture_logs(|| eframe::App::on_exit(&mut app, None));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= LOG_EXPORT_FLUSH_TIMEOUT.saturating_sub(Duration::from_millis(50)),
+            "выход должен дать экспорту доступный бюджет: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "выход не должен зависать на медленном экспорте: {elapsed:?}"
+        );
+        let (message, is_error, _) = app.notice.clone().expect("таймаут экспорта должен быть показан");
+        assert!(is_error, "{message}");
+        assert!(message.contains("Не удалось сохранить журнал"), "{message}");
+        assert!(message.contains("превышено время ожидания"), "{message}");
+        assert!(
+            logs.iter().any(|line| line.level == Level::ERROR
+                && line.message.contains("превышено время ожидания сохранения журнала")),
+            "таймаут экспорта должен попасть в журнал: {logs:?}"
+        );
+        assert!(app.log_export_busy(), "незавершённая запись должна оставаться активной после таймаута");
+
+        // Даже после удаления окна уже начатая запись завершается, когда диск освободился.
+        drop(app);
+        let content = reader.release();
+        assert_eq!(content, expected, "начатый экспорт должен полностью записаться после освобождения");
+    }
+}
