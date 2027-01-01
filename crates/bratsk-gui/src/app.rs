@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bratsk_app::engine::ShutdownOutcome;
@@ -35,6 +35,10 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 /// выполняются в фоновом потоке.
 const SAVE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Предельное ожидание экспорта журнала при закрытии окна: медленный диск
+/// не должен удерживать выход дольше этого небольшого бюджета.
+const LOG_EXPORT_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+
 const LISTEN_INVALID_HINT: &str =
     "Некорректный адрес в поле «Локальный прокси»: ожидается IP:порт, например 127.0.0.1:18080";
 
@@ -50,6 +54,156 @@ fn savers() -> &'static Mutex<HashMap<PathBuf, Arc<SettingsSaver>>> {
 
 fn saver_map_lock() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<SettingsSaver>>> {
     savers().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn log_exporters() -> &'static Mutex<HashMap<PathBuf, Arc<LogExporter>>> {
+    static EXPORTERS: OnceLock<Mutex<HashMap<PathBuf, Arc<LogExporter>>>> = OnceLock::new();
+    EXPORTERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn log_exporter_map_lock() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<LogExporter>>> {
+    log_exporters().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Результат завершившейся фоновой записи журнала. Хранится не более одного
+/// последнего результата, поэтому очередь событий ограничена.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LogExportEvent {
+    Success { path: PathBuf },
+    Failure { message: String },
+}
+
+struct LogExportJob {
+    lines: Vec<LogLine>,
+    path: PathBuf,
+}
+
+#[derive(Default)]
+struct LogExportState {
+    pending: Option<LogExportJob>,
+    running: bool,
+    closed: bool,
+    last_event: Option<LogExportEvent>,
+}
+
+struct LogExportShared {
+    state: Mutex<LogExportState>,
+    cv: Condvar,
+}
+
+impl LogExportShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LogExportState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Фоновое сохранение экспортируемого журнала: UI-поток только копирует
+/// снимок строк и ставит последнее задание, а создание каталога, форматирование
+/// и запись файла выполняются в отдельном потоке. В очереди не более одного
+/// ожидающего задания; активная запись и ожидающее задание не дают очереди
+/// расти при повторных нажатиях.
+pub(crate) struct LogExporter {
+    shared: Arc<LogExportShared>,
+}
+
+impl LogExporter {
+    pub(crate) fn new() -> Self {
+        let shared =
+            Arc::new(LogExportShared { state: Mutex::new(LogExportState::default()), cv: Condvar::new() });
+        let worker_shared = Arc::clone(&shared);
+        let spawn = std::thread::Builder::new().name("bratsk-log-export".into()).spawn(move || loop {
+            let job = {
+                let mut state = worker_shared.lock();
+                loop {
+                    if let Some(job) = state.pending.take() {
+                        state.running = true;
+                        break job;
+                    }
+                    state.running = false;
+                    if state.closed {
+                        return;
+                    }
+                    state = worker_shared.cv.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            };
+            let LogExportJob { lines, path } = job;
+            let result = write_log_export(&path, &lines);
+            drop(lines);
+            let mut state = worker_shared.lock();
+            state.running = false;
+            state.last_event = Some(match result {
+                Ok(()) => LogExportEvent::Success { path },
+                Err(e) => LogExportEvent::Failure { message: e.to_string() },
+            });
+            worker_shared.cv.notify_all();
+        });
+        if let Err(e) = spawn {
+            warn!("не удалось запустить фоновое сохранение журнала: {e}");
+            let mut state = shared.lock();
+            state.closed = true;
+        }
+        Self { shared }
+    }
+
+    pub(crate) fn enqueue(&self, lines: Vec<LogLine>, path: PathBuf) -> bool {
+        let mut state = self.shared.lock();
+        if state.closed {
+            return false;
+        }
+        state.pending = Some(LogExportJob { lines, path });
+        self.shared.cv.notify_all();
+        true
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        let state = self.shared.lock();
+        state.running || state.pending.is_some()
+    }
+
+    pub(crate) fn take_event(&self) -> Option<LogExportEvent> {
+        self.shared.lock().last_event.take()
+    }
+
+    pub(crate) fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock();
+        loop {
+            if !state.running && state.pending.is_none() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .shared
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+}
+
+impl Drop for LogExporter {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.closed = true;
+        state.pending = None;
+        self.shared.cv.notify_all();
+    }
+}
+
+fn write_log_export(path: &Path, lines: &[LogLine]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for line in lines {
+        let _ = writeln!(text, "{line}");
+    }
+    std::fs::write(path, text)
 }
 
 #[derive(Clone)]
@@ -512,6 +666,88 @@ impl BratskApp {
         }
     }
 
+    fn existing_log_exporter(&self) -> Option<Arc<LogExporter>> {
+        log_exporter_map_lock().get(&self.settings_path).cloned()
+    }
+
+    fn log_exporter(&self) -> Arc<LogExporter> {
+        let mut map = log_exporter_map_lock();
+        map.entry(self.settings_path.clone()).or_insert_with(|| Arc::new(LogExporter::new())).clone()
+    }
+
+    pub(crate) fn log_export_busy(&self) -> bool {
+        self.existing_log_exporter().is_some_and(|exporter| exporter.is_busy())
+    }
+
+    /// Путь нового файла журнала; вычисляется в UI-потоке, чтобы проверить
+    /// только окружение и время, а создание каталога и запись шли в фоне.
+    pub(crate) fn log_export_path(&self) -> PathBuf {
+        let dir = bratsk_app::config_dir().join("logs");
+        dir.join(format!("bratsk-{}.log", chrono::Local::now().format("%Y%m%d-%H%M%S")))
+    }
+
+    /// Запускает фоновое сохранение текущего снимка журнала в файл по
+    /// умолчанию. Возвращает `true`, если задание принято.
+    pub(crate) fn start_log_export(&mut self) -> bool {
+        let path = self.log_export_path();
+        self.start_log_export_to(path)
+    }
+
+    /// То же, но в указанный файл. Вызывается из UI для пути по умолчанию;
+    /// отдельный путь позволяет проверить ошибки и медленную запись.
+    pub(crate) fn start_log_export_to(&mut self, path: PathBuf) -> bool {
+        if self.shutdown.close_requested() {
+            self.notify("Приложение завершает работу — сохранение журнала отменено", true);
+            return false;
+        }
+        let exporter = self.log_exporter();
+        if exporter.enqueue(self.log_lines.clone(), path) {
+            true
+        } else {
+            let message = "фоновое сохранение журнала остановлено";
+            error!("не удалось сохранить журнал: {message}");
+            self.notify(format!("Не удалось сохранить журнал: {message}"), true);
+            false
+        }
+    }
+
+    /// Забирает готовый результат фонового экспорта и показывает его
+    /// уведомлением и записью журнала. Вызывается из [`Self::poll`] и при
+    /// отрисовке панели журнала.
+    fn poll_log_export(&mut self) {
+        let Some(exporter) = self.existing_log_exporter() else { return };
+        let Some(event) = exporter.take_event() else { return };
+        match event {
+            LogExportEvent::Success { path } => {
+                info!("журнал сохранён: {}", path.display());
+                self.notify(format!("Журнал сохранён: {}", path.display()), false);
+            }
+            LogExportEvent::Failure { message } => {
+                error!("не удалось сохранить журнал: {message}");
+                self.notify(format!("Не удалось сохранить журнал: {message}"), true);
+            }
+        }
+    }
+
+    /// Ждёт завершения активного экспорта журнала в пределах
+    /// [`LOG_EXPORT_FLUSH_TIMEOUT`], не блокируя UI при медленном диске.
+    pub(crate) fn flush_log_export(&mut self) -> bool {
+        let _ = self.wait_log_export_idle(LOG_EXPORT_FLUSH_TIMEOUT);
+        self.poll_log_export();
+        let still_busy = self.log_export_busy();
+        if still_busy {
+            let message = "превышено время ожидания сохранения журнала";
+            error!("не удалось сохранить журнал: {message}");
+            self.notify(format!("Не удалось сохранить журнал: {message}"), true);
+        }
+        !still_busy
+    }
+
+    /// Ожидает простоя фонового экспорта журнала не дольше `timeout`.
+    pub(crate) fn wait_log_export_idle(&self, timeout: Duration) -> bool {
+        self.existing_log_exporter().is_none_or(|exporter| exporter.wait_idle(timeout))
+    }
+
     fn form_dirty(&self) -> bool {
         match (&self.form, self.selected) {
             (Some(f), Some(i)) => *f != ProfileForm::from_profile(&self.settings.profiles[i]),
@@ -642,6 +878,7 @@ impl BratskApp {
 
     fn poll(&mut self) {
         self.poll_save_results();
+        self.poll_log_export();
         let new = self.log.since(self.log_seq);
         if let Some(last) = new.last() {
             self.log_seq = last.seq;
@@ -1574,7 +1811,9 @@ impl BratskApp {
     // ---------- окно лога ----------
 
     fn log_panel(&mut self, ui: &mut egui::Ui) {
+        self.poll_log_export();
         let palette = palette::current(ui);
+        let exporting = self.log_export_busy();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong("Журнал");
@@ -1591,11 +1830,17 @@ impl BratskApp {
                 self.log.clear();
                 self.log_lines.clear();
             }
-            if ui.button("Сохранить в файл").clicked() {
-                match self.export_log() {
-                    Ok(p) => self.notify(format!("Журнал сохранён: {}", p.display()), false),
-                    Err(e) => self.notify(format!("Не удалось сохранить журнал: {e}"), true),
-                }
+            if ui
+                .add_enabled(!exporting, egui::Button::new("Сохранить в файл"))
+                .on_disabled_hover_text("Сохранение журнала уже выполняется")
+                .clicked()
+            {
+                self.start_log_export();
+            }
+            if exporting {
+                ui.spinner();
+                ui.weak("Сохранение журнала…");
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         });
         ui.separator();
@@ -1647,15 +1892,6 @@ impl BratskApp {
             },
         );
     }
-
-    fn export_log(&self) -> std::io::Result<PathBuf> {
-        let dir = bratsk_app::config_dir().join("logs");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("bratsk-{}.log", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-        let text: String = self.log_lines.iter().map(|l| format!("{l}\n")).collect();
-        std::fs::write(&path, text)?;
-        Ok(path)
-    }
 }
 
 impl eframe::App for BratskApp {
@@ -1703,6 +1939,8 @@ impl eframe::App for BratskApp {
         let _ = self.shutdown.stop_and_wait();
         // Последнее корректное состояние настроек не теряется при выходе.
         let _ = self.flush_settings();
+        // Медленный диск не должен задерживать выход дольше ограниченного бюджета.
+        let _ = self.flush_log_export();
     }
 }
 
@@ -1710,6 +1948,8 @@ impl Drop for BratskApp {
     fn drop(&mut self) {
         let saver = saver_map_lock().remove(&self.settings_path);
         drop(saver);
+        let exporter = log_exporter_map_lock().remove(&self.settings_path);
+        drop(exporter);
     }
 }
 
