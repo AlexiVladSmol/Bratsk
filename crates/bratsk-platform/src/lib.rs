@@ -8,6 +8,8 @@
 //!   прокси-серверу рвётся с ошибкой.
 //! * [`journal`] — журнал изменений системы с откатом при «Стоп» и
 //!   восстановлением после аварийного завершения.
+//! * [`process_resolver`] — определение процесса-клиента по локальному
+//!   сокету (Linux `/proc`, Windows таблицы IP Helper).
 //! * `windows` — реализации для Windows (IP Helper API, реестр, WinSock).
 
 #[cfg(target_os = "linux")]
@@ -17,6 +19,7 @@ pub mod kde;
 #[cfg(target_os = "linux")]
 mod linux;
 mod process;
+pub mod process_resolver;
 
 pub mod emergency;
 pub mod journal;
@@ -32,6 +35,14 @@ use std::sync::Arc;
 
 pub use journal::{Change, RecoveryReport, RouteSpec, SystemChanges, SystemOps, SystemProxyState};
 pub use loopguard::LoopGuard;
+#[cfg(target_os = "linux")]
+pub use process_resolver::LinuxProcessResolver;
+#[cfg(windows)]
+pub use process_resolver::WindowsProcessResolver;
+pub use process_resolver::{
+    platform_process_resolver, resolve_process_async, LocalSocket, PlatformProcessResolver, ProcessInfo,
+    ProcessResolver, SocketProtocol, UnsupportedProcessResolver,
+};
 pub use protect::{ProtectedDialer, SocketBinder};
 pub use routing::{InterfaceSelector, IpPrefix, RouteRow, RouteTable};
 
@@ -516,6 +527,14 @@ pub fn protected_dialer() -> Option<Arc<ProtectedDialer>> {
     {
         None
     }
+}
+
+/// Определение процесса-клиента по локальному сокету для текущей ОС.
+///
+/// На неподдерживаемой ОС возвращает резолвер, который отвечает явной
+/// ошибкой `Unsupported`.
+pub fn process_resolver() -> Arc<dyn ProcessResolver> {
+    Arc::new(platform_process_resolver())
 }
 
 /// Поддерживается ли интеграция системного прокси в текущем рабочем столе.
