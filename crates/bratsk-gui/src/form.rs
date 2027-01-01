@@ -330,7 +330,7 @@ pub(crate) fn apply_ca_selection(form: &mut ProfileForm, choice: Option<PathBuf>
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct ProfileForm {
     /// Имя профиля до редактирования (`None` — новый профиль).
     pub original_name: Option<String>,
@@ -338,6 +338,8 @@ pub struct ProfileForm {
     pub kind: ProxyKind,
     pub host: String,
     pub port: String,
+    /// Порт изменён пользователем вручную и не подменяется при смене типа.
+    pub(crate) port_manual: bool,
     pub username: String,
     pub password: String,
     pub show_password: bool,
@@ -345,6 +347,26 @@ pub struct ProfileForm {
     pub tls_server_name: String,
     pub tls_ca_file: String,
     pub tls_split: bool,
+}
+
+impl PartialEq for ProfileForm {
+    fn eq(&self, other: &Self) -> bool {
+        // `port_manual` — только признак того, что порт меняли вручную; он не
+        // входит в сохраняемый профиль, поэтому не должен делать форму
+        // «грязной» после возврата порта к значению по умолчанию.
+        self.original_name == other.original_name
+            && self.name == other.name
+            && self.kind == other.kind
+            && self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.password == other.password
+            && self.show_password == other.show_password
+            && self.tls == other.tls
+            && self.tls_server_name == other.tls_server_name
+            && self.tls_ca_file == other.tls_ca_file
+            && self.tls_split == other.tls_split
+    }
 }
 
 impl fmt::Debug for ProfileForm {
@@ -366,6 +388,29 @@ impl fmt::Debug for ProfileForm {
     }
 }
 
+/// Порт прокси по умолчанию для типа подключения.
+pub fn default_port(kind: ProxyKind) -> u16 {
+    match kind {
+        ProxyKind::Http => 3128,
+        ProxyKind::Socks5 => 1080,
+    }
+}
+
+/// Подбирает свободное имя для копии профиля: `имя (2)`, `имя (3)`, ...
+/// Используется та же схема, что и при импорте конфликтующих имён.
+fn unique_duplicate_name(name: &str, existing: &[ProxyProfile]) -> String {
+    let name = name.trim();
+    let name = if name.is_empty() { "Профиль" } else { name };
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{name} ({suffix})");
+        if !existing.iter().any(|p| p.name == candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
 impl ProfileForm {
     pub fn new_profile(existing: &[ProxyProfile]) -> Self {
         let mut n = existing.len() + 1;
@@ -374,12 +419,14 @@ impl ProfileForm {
             n += 1;
             name = format!("Профиль {n}");
         }
+        let kind = ProxyKind::Http;
         Self {
             original_name: None,
             name,
-            kind: ProxyKind::Http,
+            kind,
             host: String::new(),
-            port: "3128".into(),
+            port: default_port(kind).to_string(),
+            port_manual: false,
             username: String::new(),
             password: String::new(),
             show_password: false,
@@ -390,6 +437,41 @@ impl ProfileForm {
         }
     }
 
+    /// Создаёт форму нового профиля — копию `source` с уникальным именем.
+    ///
+    /// Пароль копируется в скрытое поле формы и попадёт в хранилище секретов
+    /// под новым именем только после подтверждения «Сохранить»; исходный
+    /// профиль и его секрет не меняются. До подтверждения форму можно
+    /// закрыть кнопкой «Отменить» без создания профиля и записи секрета.
+    pub fn duplicate(source: &ProxyProfile, existing: &[ProxyProfile]) -> Self {
+        let mut form = Self::from_profile(source);
+        form.original_name = None;
+        form.name = unique_duplicate_name(&source.name, existing);
+        form.show_password = false;
+        form
+    }
+
+    /// Меняет тип подключения и подставляет порт по умолчанию для нового
+    /// типа, только если порт ещё не менялся пользователем (совпадает с
+    /// портом по умолчанию текущего типа). Ручной порт сохраняется.
+    pub fn set_kind(&mut self, kind: ProxyKind) {
+        if self.kind == kind {
+            return;
+        }
+        if !self.port_manual && self.port.trim() != default_port(self.kind).to_string() {
+            self.port_manual = true;
+        }
+        if !self.port_manual {
+            self.port = default_port(kind).to_string();
+        }
+        self.kind = kind;
+    }
+
+    /// Отмечает ручное изменение порта пользователем.
+    pub fn mark_port_edited(&mut self) {
+        self.port_manual = true;
+    }
+
     pub fn from_profile(p: &ProxyProfile) -> Self {
         Self {
             original_name: Some(p.name.clone()),
@@ -397,6 +479,7 @@ impl ProfileForm {
             kind: p.kind,
             host: p.host.clone(),
             port: p.port.to_string(),
+            port_manual: p.port != default_port(p.kind),
             username: p.username.clone().unwrap_or_default(),
             password: p.password.clone().unwrap_or_default(),
             show_password: false,
@@ -462,6 +545,7 @@ impl ProfileForm {
         self.kind = parsed.kind;
         self.host = parsed.host;
         self.port = parsed.port.to_string();
+        self.port_manual = parsed.port != default_port(parsed.kind);
         self.username = parsed.username.unwrap_or_default();
         self.password = parsed.password.unwrap_or_default();
         self.show_password = false;
@@ -1127,5 +1211,231 @@ mod tests {
         let profile = plain_form.to_profile(&[]).unwrap();
         assert!(!profile.tls);
         assert_eq!(profile.tls_ca_file, None, "без TLS путь CA не сохраняется и не проверяется");
+    }
+
+    // ---------- #76: дублирование профиля и порт по умолчанию ----------
+
+    fn duplicate_profile(name: &str, kind: ProxyKind, port: u16, password: Option<&str>) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind,
+            host: "proxy.invalid".into(),
+            port,
+            username: Some("ivan".into()),
+            password: password.map(str::to_owned),
+            tls: true,
+            tls_server_name: Some("proxy.invalid".into()),
+            tls_ca_file: None,
+            tls_split: false,
+        }
+    }
+
+    #[test]
+    fn duplicate_copies_all_fields_with_unique_name_and_hidden_password() {
+        const SECRET: &str = "synthetic-76-form-secret";
+        let source = duplicate_profile("office", ProxyKind::Socks5, 1081, Some(SECRET));
+        let existing = vec![source.clone(), duplicate_profile("home", ProxyKind::Http, 3128, None)];
+
+        let form = ProfileForm::duplicate(&source, &existing);
+        assert_eq!(form.original_name, None, "копия должна быть новым профилем");
+        assert_eq!(form.name, "office (2)");
+        assert_eq!(form.kind, source.kind);
+        assert_eq!(form.host, source.host);
+        assert_eq!(form.port, source.port.to_string());
+        assert_eq!(form.username, "ivan");
+        assert_eq!(form.password, SECRET);
+        assert!(!form.show_password, "пароль копии должен быть скрыт");
+        assert_eq!(form.tls, source.tls);
+        assert_eq!(form.tls_server_name, "proxy.invalid");
+        assert!(!form.tls_split);
+        assert!(form.port_manual, "нестандартный порт исходника должен считаться ручным");
+
+        let debug = format!("{form:?}");
+        assert!(!debug.contains(SECRET), "Debug формы раскрыл пароль: {debug}");
+        assert!(debug.contains("***"), "Debug формы должен маскировать пароль: {debug}");
+
+        let saved = form.to_profile(&existing).unwrap();
+        assert_eq!(saved.name, "office (2)");
+        assert_eq!(saved.password.as_deref(), Some(SECRET));
+        assert_eq!(saved.host, "proxy.invalid");
+        assert_eq!(saved.port, 1081);
+        assert!(saved.tls);
+        assert!(!saved.tls_split);
+        assert_eq!(source.name, "office", "исходный профиль не должен изменяться");
+
+        // Стандартный порт исходного профиля не считается ручным и копируется как есть.
+        let default_source = duplicate_profile("plain", ProxyKind::Http, 3128, None);
+        let copy = ProfileForm::duplicate(&default_source, std::slice::from_ref(&default_source));
+        assert_eq!(copy.name, "plain (2)");
+        assert_eq!(copy.port, "3128");
+        assert!(!copy.port_manual);
+        assert_eq!(copy.password, "", "отсутствующий пароль копируется пустым");
+    }
+
+    #[test]
+    fn duplicate_name_skips_taken_suffixes_and_normalizes_blank_or_padded_source() {
+        let source = duplicate_profile("office", ProxyKind::Http, 3128, None);
+        let existing = vec![
+            source.clone(),
+            duplicate_profile("office (2)", ProxyKind::Http, 3128, None),
+            duplicate_profile("office (3)", ProxyKind::Http, 3128, None),
+        ];
+        assert_eq!(ProfileForm::duplicate(&source, &existing).name, "office (4)");
+
+        // Свободный промежуток в нумерации используется первым.
+        let gap = vec![source.clone(), duplicate_profile("office (3)", ProxyKind::Http, 3128, None)];
+        assert_eq!(ProfileForm::duplicate(&source, &gap).name, "office (2)");
+
+        // Пробелы по краям имени исходника не создают имя с пробелами,
+        // а пустое имя получает понятную основу.
+        let padded = duplicate_profile("  office  ", ProxyKind::Http, 3128, None);
+        let existing = vec![
+            padded.clone(),
+            duplicate_profile("office (2)", ProxyKind::Http, 3128, None),
+            duplicate_profile("office (3)", ProxyKind::Http, 3128, None),
+        ];
+        assert_eq!(ProfileForm::duplicate(&padded, &existing).name, "office (4)");
+
+        let blank = duplicate_profile("   ", ProxyKind::Http, 3128, None);
+        let existing = vec![
+            blank.clone(),
+            duplicate_profile("Профиль (2)", ProxyKind::Http, 3128, None),
+            duplicate_profile("Профиль (3)", ProxyKind::Http, 3128, None),
+        ];
+        assert_eq!(ProfileForm::duplicate(&blank, &existing).name, "Профиль (4)");
+    }
+
+    #[test]
+    fn set_kind_substitutes_default_port_until_port_is_changed_by_user() {
+        assert_eq!(default_port(ProxyKind::Http), 3128);
+        assert_eq!(default_port(ProxyKind::Socks5), 1080);
+
+        let mut form = ProfileForm::new_profile(&[]);
+        assert_eq!(form.kind, ProxyKind::Http);
+        assert_eq!(form.port, "3128");
+        assert!(!form.port_manual);
+
+        form.set_kind(ProxyKind::Socks5);
+        assert_eq!(form.kind, ProxyKind::Socks5);
+        assert_eq!(form.port, "1080");
+        assert!(!form.port_manual);
+
+        form.set_kind(ProxyKind::Socks5);
+        assert_eq!(form.port, "1080", "повторный выбор того же типа ничего не меняет");
+
+        form.set_kind(ProxyKind::Http);
+        assert_eq!(form.kind, ProxyKind::Http);
+        assert_eq!(form.port, "3128");
+        assert!(!form.port_manual);
+
+        // Ручной ввод сохраняется при смене типа, даже если значение
+        // совпадает с портом по умолчанию.
+        form.mark_port_edited();
+        assert!(form.port_manual);
+        form.set_kind(ProxyKind::Socks5);
+        assert_eq!(form.kind, ProxyKind::Socks5);
+        assert_eq!(form.port, "3128", "порт, изменённый пользователем, подменять нельзя");
+        form.set_kind(ProxyKind::Http);
+        assert_eq!(form.port, "3128");
+
+        // Порт, изменённый в обход UI, тоже не должен затираться.
+        let mut changed = ProfileForm::new_profile(&[]);
+        changed.port = " 8080 ".into();
+        changed.set_kind(ProxyKind::Socks5);
+        assert_eq!(changed.kind, ProxyKind::Socks5);
+        assert_eq!(changed.port, " 8080 ");
+        assert!(changed.port_manual);
+    }
+
+    #[test]
+    fn from_profile_switches_only_nondefault_ports_and_preserves_them() {
+        let cases = [
+            (ProxyKind::Http, 3128, false, ProxyKind::Socks5, "1080"),
+            (ProxyKind::Socks5, 1080, false, ProxyKind::Http, "3128"),
+            (ProxyKind::Http, 8080, true, ProxyKind::Socks5, "8080"),
+            (ProxyKind::Http, 1080, true, ProxyKind::Socks5, "1080"),
+            (ProxyKind::Socks5, 3128, true, ProxyKind::Http, "3128"),
+            (ProxyKind::Socks5, 9050, true, ProxyKind::Http, "9050"),
+        ];
+        for (kind, port, expect_manual, new_kind, expected_port) in cases {
+            let profile = duplicate_profile("p", kind, port, None);
+            let mut form = ProfileForm::from_profile(&profile);
+            assert_eq!(form.port_manual, expect_manual, "{kind:?}/{port}");
+            form.set_kind(new_kind);
+            assert_eq!(form.kind, new_kind, "{kind:?}/{port}");
+            assert_eq!(form.port, expected_port, "{kind:?}/{port}");
+        }
+    }
+
+    #[test]
+    fn uri_import_port_manual_state_uses_default_ports() {
+        let mut form = ProfileForm::new_profile(&[]);
+        form.apply_proxy_uri("socks5://proxy.example").unwrap();
+        assert_eq!((form.kind, form.port.as_str()), (ProxyKind::Socks5, "1080"));
+        assert!(!form.port_manual);
+        form.set_kind(ProxyKind::Http);
+        assert_eq!(form.port, "3128");
+
+        let mut custom = ProfileForm::new_profile(&[]);
+        custom.apply_proxy_uri("socks5://proxy.example:1081").unwrap();
+        assert!(custom.port_manual);
+        custom.set_kind(ProxyKind::Http);
+        assert_eq!(custom.port, "1081");
+
+        let mut http_default = ProfileForm::new_profile(&[]);
+        http_default.apply_proxy_uri("http://proxy.example:3128").unwrap();
+        assert!(!http_default.port_manual);
+        http_default.set_kind(ProxyKind::Socks5);
+        assert_eq!(http_default.port, "1080");
+    }
+
+    #[test]
+    fn port_manual_is_excluded_from_equality_but_other_saved_fields_are_not() {
+        const SECRET: &str = "synthetic-76-equality-secret";
+        let source = duplicate_profile("office", ProxyKind::Http, 3128, Some(SECRET));
+        let baseline = ProfileForm::from_profile(&source);
+        assert!(!baseline.port_manual);
+
+        // Ручной ввод и возврат порта к значению по умолчанию оставляют
+        // port_manual=true, но сохранённые поля совпадают с исходными.
+        let mut form = baseline.clone();
+        form.mark_port_edited();
+        form.port = "8080".into();
+        assert_ne!(form, baseline, "изменённый порт должен делать форму отличной");
+        form.port = "3128".into();
+        assert!(form.port_manual, "признак ручного ввода нужен для защиты порта при смене типа");
+        assert_eq!(form, baseline, "возврат порта к значению по умолчанию не должен оставлять форму грязной");
+
+        // Для профиля с нестандартным портом признак ручного ввода также не
+        // влияет на сравнение, пока сохранённые поля не изменились.
+        let custom = duplicate_profile("custom", ProxyKind::Http, 8080, Some(SECRET));
+        let custom_baseline = ProfileForm::from_profile(&custom);
+        assert!(custom_baseline.port_manual);
+        let mut custom_form = custom_baseline.clone();
+        custom_form.mark_port_edited();
+        assert_eq!(custom_form, custom_baseline);
+        custom_form.port = "3128".into();
+        assert_ne!(custom_form, custom_baseline);
+        custom_form.port = "8080".into();
+        assert_eq!(custom_form, custom_baseline);
+
+        // Ручная реализация PartialEq не должна пропустить ни одно сохраняемое
+        // поле формы: иначе изменение настроек профиля не считалось бы грязным.
+        let assert_differs = |label: &str, mutate: fn(&mut ProfileForm)| {
+            let mut changed = baseline.clone();
+            mutate(&mut changed);
+            assert_ne!(changed, baseline, "поле {label} должно участвовать в сравнении");
+        };
+        assert_differs("original_name", |f| f.original_name = Some("other".into()));
+        assert_differs("name", |f| f.name = "other".into());
+        assert_differs("kind", |f| f.kind = ProxyKind::Socks5);
+        assert_differs("host", |f| f.host = "other.invalid".into());
+        assert_differs("port", |f| f.port = "8080".into());
+        assert_differs("username", |f| f.username = "other".into());
+        assert_differs("password", |f| f.password = "synthetic-76-other-password".into());
+        assert_differs("tls", |f| f.tls = false);
+        assert_differs("tls_server_name", |f| f.tls_server_name = "other.invalid".into());
+        assert_differs("tls_ca_file", |f| f.tls_ca_file = "/tmp/ca.pem".into());
+        assert_differs("tls_split", |f| f.tls_split = !f.tls_split);
     }
 }
