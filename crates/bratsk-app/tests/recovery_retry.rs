@@ -1,0 +1,329 @@
+//! #78: фоновая попытка восстановления системного прокси из журнала.
+//! Проверяются успешный повтор, сохранение журнала при ошибке, недоступность
+//! операции (нет журнала, движок активен, журнал занят) и ограниченная очередь
+//! событий. Только синтетические данные и подменные `SystemOps`.
+
+mod support;
+
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bratsk_app::engine::{RecoveryEvent, ShutdownOutcome};
+use bratsk_app::{Engine, Mode, Status};
+use bratsk_platform::journal::JournalError;
+use bratsk_platform::{SystemChanges, SystemProxyState};
+use support::{engine, journal_exists, original_proxy, runtime, settings, wait_for, FakeOps, Gate};
+
+fn installed_proxy() -> SystemProxyState {
+    SystemProxyState {
+        enabled: true,
+        server: Some("127.0.0.1:18080".into()),
+        bypass: Some("<local>".into()),
+        ..Default::default()
+    }
+}
+
+/// Оставляет на диске журнал с изменённым системным прокси, имитируя
+/// аварийное завершение прошлого сеанса.
+fn leave_recovery_journal(dir: &Path, ops: Arc<FakeOps>) -> SystemProxyState {
+    let installed = installed_proxy();
+    let (mut changes, report) = SystemChanges::begin(dir, ops).expect("начало журнала");
+    assert!(report.is_none());
+    changes.set_system_proxy(&installed).expect("установка прокси в журнал");
+    changes.keep_journal_for_recovery();
+    installed
+}
+
+fn fail_restore(ops: &FakeOps, prior: &SystemProxyState, message: &str) {
+    let prior = prior.clone();
+    ops.fail_next_write(move |state| state == &prior, io::ErrorKind::PermissionDenied, message);
+}
+
+fn wait_until(mut predicate: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if predicate() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "не дождались: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn take_events(engine: &Engine) -> Vec<RecoveryEvent> {
+    engine.take_recovery_events()
+}
+
+/// Повтор после неудачного восстановления выполняется один раз, блокирует
+/// параллельный запуск и повторный клик, затем закрывает журнал и снимает
+/// ошибку. После завершения запуск снова разрешён.
+#[test]
+fn retry_after_failed_recovery_runs_once_and_restores_prior_proxy() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let prior = original_proxy();
+    let ops = FakeOps::new(prior.clone());
+    let installed = leave_recovery_journal(dir.path(), ops.clone());
+    assert_eq!(ops.current(), installed);
+    assert!(journal_exists(dir.path()));
+
+    let e = engine(&rt, dir.path(), ops.clone());
+    fail_restore(&ops, &prior, "синтетический отказ первого восстановления");
+    let first = e.recover().unwrap().expect("журнал прошлого сеанса должен быть найден");
+    assert!(!first.is_clean());
+    assert!(e.recovery_failure().is_some_and(|text| text.contains("первого восстановления")));
+    let events = take_events(&e);
+    assert!(
+        matches!(&events[..], [RecoveryEvent::Failed(message)] if message.contains("не всё удалось откатить")),
+        "ожидалось событие Failed: {events:?}"
+    );
+    assert!(journal_exists(dir.path()), "после ошибки журнал остаётся для повтора");
+    assert_eq!(ops.current(), installed, "неудачный откат не меняет систему");
+    assert_eq!(ops.writes().len(), 2, "установка и одна неудачная попытка: {:?}", ops.writes());
+
+    let gate = Gate::new();
+    {
+        let prior = prior.clone();
+        ops.block_next_write(move |state| state == &prior, gate.clone());
+    }
+    e.start_recovery_retry().expect("повтор должен запуститься");
+    assert!(gate.wait_reached(Duration::from_secs(5)), "повтор должен дойти до записи прокси");
+    assert!(e.recovery_retry_running());
+
+    let writes_while_running = ops.writes();
+    assert_eq!(writes_while_running.len(), 3, "ожидалась одна попытка повтора: {writes_while_running:?}");
+    e.start_recovery_retry().expect("повторный запуск во время попытки идемпотентен");
+    assert_eq!(ops.writes(), writes_while_running, "вторая попытка не должна стартовать одновременно");
+    assert!(e.take_recovery_events().is_empty(), "до завершения и таймаута событий быть не должно");
+    let start_error = e
+        .start(&settings(Mode::LocalOnly))
+        .expect_err("во время восстановления запуск должен быть недоступен");
+    assert!(start_error.contains("восстановление"), "неожиданная причина отказа запуска: {start_error}");
+
+    gate.release();
+    wait_until(|| !e.recovery_retry_running(), "повтор отката не завершился");
+    let events = take_events(&e);
+    assert!(
+        matches!(
+            &events[..],
+            [RecoveryEvent::Recovered { undone }]
+                if undone.len() == 1 && undone[0] == "системный прокси"
+        ),
+        "ожидалось событие Recovered: {events:?}"
+    );
+    assert_eq!(e.recovery_failure(), None);
+    assert_eq!(ops.current(), prior);
+    assert!(!journal_exists(dir.path()), "успешный повтор закрывает журнал");
+    let writes = ops.writes();
+    assert_eq!(writes.len(), 3, "установка, неудачный recover и один успешный повтор: {writes:?}");
+    assert_eq!(writes.last(), Some(&prior));
+
+    e.start(&settings(Mode::LocalOnly)).expect("после восстановления запуск снова разрешён");
+    wait_for(&e, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+    assert_eq!(e.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+    assert_eq!(e.status(), Status::Stopped);
+}
+
+/// Неудачный повтор не теряет журнал и ошибку, а следующий повтор снова
+/// пытается восстановить прокси и при успехе закрывает журнал.
+#[test]
+fn failed_retry_keeps_journal_and_failure_until_next_attempt_succeeds() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let prior = original_proxy();
+    let ops = FakeOps::new(prior.clone());
+    let installed = leave_recovery_journal(dir.path(), ops.clone());
+    let e = engine(&rt, dir.path(), ops.clone());
+
+    fail_restore(&ops, &prior, "первый отказ");
+    assert!(!e.recover().unwrap().expect("журнал найден").is_clean());
+    let _ = take_events(&e);
+    assert!(journal_exists(dir.path()));
+
+    fail_restore(&ops, &prior, "второй синтетический отказ");
+    e.start_recovery_retry().expect("повтор должен запуститься");
+    wait_until(|| !e.recovery_retry_running(), "неудачный повтор не завершился");
+    let events = take_events(&e);
+    assert!(
+        matches!(&events[..], [RecoveryEvent::Failed(message)] if message.contains("второй синтетический отказ")),
+        "ожидалось событие Failed: {events:?}"
+    );
+    assert!(
+        e.recovery_failure().is_some_and(|text| text.contains("второй синтетический отказ")),
+        "ошибка повтора должна сохраняться: {:?}",
+        e.recovery_failure()
+    );
+    assert!(journal_exists(dir.path()), "после неудачного повтора журнал остаётся");
+    assert_eq!(ops.current(), installed);
+    assert_eq!(ops.writes().len(), 3, "установка, ошибка recover и ошибка повтора: {:?}", ops.writes());
+
+    e.start_recovery_retry().expect("следующий повтор должен запуститься");
+    wait_until(|| !e.recovery_retry_running(), "успешный повтор не завершился");
+    let events = take_events(&e);
+    assert!(matches!(&events[..], [RecoveryEvent::Recovered { .. }]), "{events:?}");
+    assert_eq!(e.recovery_failure(), None);
+    assert_eq!(ops.current(), prior);
+    assert!(!journal_exists(dir.path()));
+    assert_eq!(ops.writes().len(), 4, "добавилась ровно одна успешная попытка: {:?}", ops.writes());
+}
+
+/// Без сохранённой ошибки и без журнала повтор сообщает о недоступности
+/// операции, ничего не меняя.
+#[test]
+fn retry_without_failure_or_journal_reports_unavailable() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new(SystemProxyState::default());
+    let e = engine(&rt, dir.path(), ops.clone());
+    assert!(e.recover().unwrap().is_none());
+
+    e.start_recovery_retry().expect("недоступность не должна быть ошибкой запуска");
+    assert!(!e.recovery_retry_running());
+    let events = take_events(&e);
+    assert!(
+        matches!(
+            &events[..],
+            [RecoveryEvent::Unavailable(message)]
+                if message.contains("недоступно") && message.contains("журнал изменений не найден")
+        ),
+        "ожидалось событие Unavailable: {events:?}"
+    );
+    assert_eq!(e.recovery_failure(), None, "недоступность без сбоя не должна включать признак ошибки");
+    assert!(ops.writes().is_empty(), "недоступный повтор не должен менять системный прокси");
+    assert!(!journal_exists(dir.path()));
+}
+
+/// Во время работы движка повтор отката недоступен и ничего не запускает.
+#[test]
+fn retry_is_rejected_while_engine_is_active() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new(original_proxy());
+    let e = engine(&rt, dir.path(), ops.clone());
+    e.start(&settings(Mode::LocalOnly)).unwrap();
+    wait_for(&e, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+
+    let error = e.start_recovery_retry().expect_err("во время работы повтор должен быть недоступен");
+    assert!(
+        error.contains("недоступен") && error.contains("запущен"),
+        "неожиданный текст недоступности: {error}"
+    );
+    assert!(!e.recovery_retry_running());
+    assert!(e.take_recovery_events().is_empty(), "отказ запуска не должен добавлять событие");
+    assert!(ops.writes().is_empty());
+
+    assert_eq!(e.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+    assert_eq!(e.status(), Status::Stopped);
+    assert!(e.recovery_failure().is_none());
+}
+
+/// Ошибка блокировки журнала при recover() становится событием Unavailable
+/// и сохраняет причину для интерфейса.
+#[test]
+fn recover_journal_lock_error_reports_unavailable_event() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new(original_proxy());
+    let held = SystemChanges::begin(dir.path(), ops.clone()).expect("первый владелец журнала");
+    let e = engine(&rt, dir.path(), ops);
+
+    let error = e.recover().expect_err("второй владелец журнала должен получить ошибку");
+    assert!(matches!(error, JournalError::AlreadyRunning(_)), "неожиданная ошибка журнала: {error:?}");
+    let failure = e.recovery_failure().expect("недоступность должна запомниться");
+    assert!(
+        failure.contains("недоступно") && failure.contains("уже запущен"),
+        "неожиданный текст ошибки: {failure}"
+    );
+    let events = take_events(&e);
+    assert!(
+        matches!(&events[..], [RecoveryEvent::Unavailable(message)] if message.contains("уже запущен")),
+        "ожидалось событие Unavailable: {events:?}"
+    );
+    e.start_recovery_retry().expect("запуск повтора не падает синхронно");
+    wait_until(|| !e.recovery_retry_running(), "повтор при занятом журнале не завершился");
+    let events = take_events(&e);
+    assert!(
+        matches!(&events[..], [RecoveryEvent::Unavailable(message)] if message.contains("уже запущен")),
+        "повтор при занятом журнале должен снова сообщить о недоступности: {events:?}"
+    );
+    drop(held);
+}
+
+/// Если журнал исчез до повтора, повтор сообщает о недоступности и обновляет
+/// сохранённую ошибку, не пытаясь писать системный прокси.
+#[test]
+fn retry_after_journal_disappeared_reports_unavailable_without_writes() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let prior = original_proxy();
+    let ops = FakeOps::new(prior.clone());
+    let installed = leave_recovery_journal(dir.path(), ops.clone());
+    let e = engine(&rt, dir.path(), ops.clone());
+    fail_restore(&ops, &prior, "первый отказ");
+    assert!(!e.recover().unwrap().expect("журнал найден").is_clean());
+    let _ = take_events(&e);
+    let writes_before = ops.writes();
+    std::fs::remove_file(dir.path().join("journal.json")).unwrap();
+
+    e.start_recovery_retry().expect("запуск повтора не падает синхронно");
+    wait_until(|| !e.recovery_retry_running(), "повтор без журнала не завершился");
+    let events = take_events(&e);
+    assert!(
+        matches!(
+            &events[..],
+            [RecoveryEvent::Unavailable(message)] if message.contains("журнал изменений не найден")
+        ),
+        "ожидалось событие Unavailable: {events:?}"
+    );
+    assert!(
+        e.recovery_failure().is_some_and(|text| text.contains("журнал изменений не найден")),
+        "недоступность должна заменить прежнюю ошибку: {:?}",
+        e.recovery_failure()
+    );
+    assert_eq!(ops.writes(), writes_before, "без журнала писать прокси нельзя");
+    assert_eq!(ops.current(), installed);
+    assert!(!journal_exists(dir.path()));
+}
+
+/// Очередь событий восстановления ограничена: старые события вытесняются,
+/// а успешный recover() после ошибки присылает ровно одно Recovered.
+#[test]
+fn recovery_event_queue_is_bounded_and_success_after_failure_emits_recovered() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let prior = original_proxy();
+    let ops = FakeOps::new(prior.clone());
+    let installed = leave_recovery_journal(dir.path(), ops.clone());
+    let e = engine(&rt, dir.path(), ops.clone());
+
+    for i in 0..12 {
+        fail_restore(&ops, &prior, &format!("отказ-{i}"));
+        let report = e.recover().unwrap().expect("журнал должен оставаться для повтора");
+        assert!(!report.is_clean(), "попытка {i} должна быть неудачной");
+    }
+    let events = take_events(&e);
+    assert_eq!(events.len(), 8, "очередь событий должна быть ограничена восемью: {events:?}");
+    assert!(
+        matches!(&events[0], RecoveryEvent::Failed(message) if message.contains("отказ-4")),
+        "первое сохранённое событие должно быть поздним: {events:?}"
+    );
+    assert!(
+        matches!(&events[7], RecoveryEvent::Failed(message) if message.contains("отказ-11")),
+        "последнее событие должно быть самым новым: {events:?}"
+    );
+    assert!(e.recovery_failure().is_some_and(|text| text.contains("отказ-11")));
+    assert_eq!(ops.current(), installed);
+
+    let report = e.recover().unwrap().expect("журнал ещё на месте");
+    assert!(report.is_clean(), "{:?}", report.failed);
+    let events = take_events(&e);
+    assert!(
+        matches!(&events[..], [RecoveryEvent::Recovered { undone }] if undone.len() == 1),
+        "успешный recover после ошибки должен прислать Recovered: {events:?}"
+    );
+    assert_eq!(e.recovery_failure(), None);
+    assert_eq!(ops.current(), prior);
+    assert!(!journal_exists(dir.path()));
+}
