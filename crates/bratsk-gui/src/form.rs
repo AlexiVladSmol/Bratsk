@@ -1192,4 +1192,180 @@ mod tests {
         assert!(!profile.tls);
         assert_eq!(profile.tls_ca_file, None, "без TLS путь CA не сохраняется и не проверяется");
     }
+
+    // ---------- #76: дублирование профиля и порт по умолчанию ----------
+
+    fn duplicate_profile(name: &str, kind: ProxyKind, port: u16, password: Option<&str>) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind,
+            host: "proxy.invalid".into(),
+            port,
+            username: Some("ivan".into()),
+            password: password.map(str::to_owned),
+            tls: true,
+            tls_server_name: Some("proxy.invalid".into()),
+            tls_ca_file: None,
+            tls_split: false,
+        }
+    }
+
+    #[test]
+    fn duplicate_copies_all_fields_with_unique_name_and_hidden_password() {
+        const SECRET: &str = "synthetic-76-form-secret";
+        let source = duplicate_profile("office", ProxyKind::Socks5, 1081, Some(SECRET));
+        let existing = vec![source.clone(), duplicate_profile("home", ProxyKind::Http, 3128, None)];
+
+        let form = ProfileForm::duplicate(&source, &existing);
+        assert_eq!(form.original_name, None, "копия должна быть новым профилем");
+        assert_eq!(form.name, "office (2)");
+        assert_eq!(form.kind, source.kind);
+        assert_eq!(form.host, source.host);
+        assert_eq!(form.port, source.port.to_string());
+        assert_eq!(form.username, "ivan");
+        assert_eq!(form.password, SECRET);
+        assert!(!form.show_password, "пароль копии должен быть скрыт");
+        assert_eq!(form.tls, source.tls);
+        assert_eq!(form.tls_server_name, "proxy.invalid");
+        assert!(!form.tls_split);
+        assert!(form.port_manual, "нестандартный порт исходника должен считаться ручным");
+
+        let debug = format!("{form:?}");
+        assert!(!debug.contains(SECRET), "Debug формы раскрыл пароль: {debug}");
+        assert!(debug.contains("***"), "Debug формы должен маскировать пароль: {debug}");
+
+        let saved = form.to_profile(&existing).unwrap();
+        assert_eq!(saved.name, "office (2)");
+        assert_eq!(saved.password.as_deref(), Some(SECRET));
+        assert_eq!(saved.host, "proxy.invalid");
+        assert_eq!(saved.port, 1081);
+        assert!(saved.tls);
+        assert!(!saved.tls_split);
+        assert_eq!(source.name, "office", "исходный профиль не должен изменяться");
+
+        // Стандартный порт исходного профиля не считается ручным и копируется как есть.
+        let default_source = duplicate_profile("plain", ProxyKind::Http, 3128, None);
+        let copy = ProfileForm::duplicate(&default_source, std::slice::from_ref(&default_source));
+        assert_eq!(copy.name, "plain (2)");
+        assert_eq!(copy.port, "3128");
+        assert!(!copy.port_manual);
+        assert_eq!(copy.password, "", "отсутствующий пароль копируется пустым");
+    }
+
+    #[test]
+    fn duplicate_name_skips_taken_suffixes_and_normalizes_blank_or_padded_source() {
+        let source = duplicate_profile("office", ProxyKind::Http, 3128, None);
+        let existing = vec![
+            source.clone(),
+            duplicate_profile("office (2)", ProxyKind::Http, 3128, None),
+            duplicate_profile("office (3)", ProxyKind::Http, 3128, None),
+        ];
+        assert_eq!(ProfileForm::duplicate(&source, &existing).name, "office (4)");
+
+        // Свободный промежуток в нумерации используется первым.
+        let gap = vec![source.clone(), duplicate_profile("office (3)", ProxyKind::Http, 3128, None)];
+        assert_eq!(ProfileForm::duplicate(&source, &gap).name, "office (2)");
+
+        // Пробелы по краям имени исходника не создают имя с пробелами,
+        // а пустое имя получает понятную основу.
+        let padded = duplicate_profile("  office  ", ProxyKind::Http, 3128, None);
+        let existing = vec![
+            padded.clone(),
+            duplicate_profile("office (2)", ProxyKind::Http, 3128, None),
+            duplicate_profile("office (3)", ProxyKind::Http, 3128, None),
+        ];
+        assert_eq!(ProfileForm::duplicate(&padded, &existing).name, "office (4)");
+
+        let blank = duplicate_profile("   ", ProxyKind::Http, 3128, None);
+        let existing = vec![
+            blank.clone(),
+            duplicate_profile("Профиль (2)", ProxyKind::Http, 3128, None),
+            duplicate_profile("Профиль (3)", ProxyKind::Http, 3128, None),
+        ];
+        assert_eq!(ProfileForm::duplicate(&blank, &existing).name, "Профиль (4)");
+    }
+
+    #[test]
+    fn set_kind_substitutes_default_port_until_port_is_changed_by_user() {
+        assert_eq!(default_port(ProxyKind::Http), 3128);
+        assert_eq!(default_port(ProxyKind::Socks5), 1080);
+
+        let mut form = ProfileForm::new_profile(&[]);
+        assert_eq!(form.kind, ProxyKind::Http);
+        assert_eq!(form.port, "3128");
+        assert!(!form.port_manual);
+
+        form.set_kind(ProxyKind::Socks5);
+        assert_eq!(form.kind, ProxyKind::Socks5);
+        assert_eq!(form.port, "1080");
+        assert!(!form.port_manual);
+
+        form.set_kind(ProxyKind::Socks5);
+        assert_eq!(form.port, "1080", "повторный выбор того же типа ничего не меняет");
+
+        form.set_kind(ProxyKind::Http);
+        assert_eq!(form.kind, ProxyKind::Http);
+        assert_eq!(form.port, "3128");
+        assert!(!form.port_manual);
+
+        // Ручной ввод сохраняется при смене типа, даже если значение
+        // совпадает с портом по умолчанию.
+        form.mark_port_edited();
+        assert!(form.port_manual);
+        form.set_kind(ProxyKind::Socks5);
+        assert_eq!(form.kind, ProxyKind::Socks5);
+        assert_eq!(form.port, "3128", "порт, изменённый пользователем, подменять нельзя");
+        form.set_kind(ProxyKind::Http);
+        assert_eq!(form.port, "3128");
+
+        // Порт, изменённый в обход UI, тоже не должен затираться.
+        let mut changed = ProfileForm::new_profile(&[]);
+        changed.port = " 8080 ".into();
+        changed.set_kind(ProxyKind::Socks5);
+        assert_eq!(changed.kind, ProxyKind::Socks5);
+        assert_eq!(changed.port, " 8080 ");
+        assert!(changed.port_manual);
+    }
+
+    #[test]
+    fn from_profile_switches_only_nondefault_ports_and_preserves_them() {
+        let cases = [
+            (ProxyKind::Http, 3128, false, ProxyKind::Socks5, "1080"),
+            (ProxyKind::Socks5, 1080, false, ProxyKind::Http, "3128"),
+            (ProxyKind::Http, 8080, true, ProxyKind::Socks5, "8080"),
+            (ProxyKind::Http, 1080, true, ProxyKind::Socks5, "1080"),
+            (ProxyKind::Socks5, 3128, true, ProxyKind::Http, "3128"),
+            (ProxyKind::Socks5, 9050, true, ProxyKind::Http, "9050"),
+        ];
+        for (kind, port, expect_manual, new_kind, expected_port) in cases {
+            let profile = duplicate_profile("p", kind, port, None);
+            let mut form = ProfileForm::from_profile(&profile);
+            assert_eq!(form.port_manual, expect_manual, "{kind:?}/{port}");
+            form.set_kind(new_kind);
+            assert_eq!(form.kind, new_kind, "{kind:?}/{port}");
+            assert_eq!(form.port, expected_port, "{kind:?}/{port}");
+        }
+    }
+
+    #[test]
+    fn uri_import_port_manual_state_uses_default_ports() {
+        let mut form = ProfileForm::new_profile(&[]);
+        form.apply_proxy_uri("socks5://proxy.example").unwrap();
+        assert_eq!((form.kind, form.port.as_str()), (ProxyKind::Socks5, "1080"));
+        assert!(!form.port_manual);
+        form.set_kind(ProxyKind::Http);
+        assert_eq!(form.port, "3128");
+
+        let mut custom = ProfileForm::new_profile(&[]);
+        custom.apply_proxy_uri("socks5://proxy.example:1081").unwrap();
+        assert!(custom.port_manual);
+        custom.set_kind(ProxyKind::Http);
+        assert_eq!(custom.port, "1081");
+
+        let mut http_default = ProfileForm::new_profile(&[]);
+        http_default.apply_proxy_uri("http://proxy.example:3128").unwrap();
+        assert!(!http_default.port_manual);
+        http_default.set_kind(ProxyKind::Socks5);
+        assert_eq!(http_default.port, "1080");
+    }
 }

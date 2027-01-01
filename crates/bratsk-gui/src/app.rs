@@ -7808,3 +7808,569 @@ mod log_cache_tests {
         assert_eq!(cached_rows(&ctx), expected_debug);
     }
 }
+
+#[cfg(test)]
+mod profile_duplicate_ui_tests {
+    //! #76: дублирование выбранного профиля без побочных эффектов до
+    //! подтверждения и подстановка порта по умолчанию при смене типа, пока
+    //! порт не изменён пользователем. Окно не создаётся: egui рисуется в
+    //! память, секреты синтетические, хранилище подменное.
+
+    use super::test_support::{make_engine, runtime, FakeOps, TempDir};
+    use super::*;
+    use bratsk_app::secrets::{profile_key, MemoryStore};
+    use bratsk_core::ProxyProfile;
+    use bratsk_platform::SystemProxyState;
+    use std::io;
+    use std::sync::Mutex;
+
+    const SOURCE_SECRET: &str = "synthetic-76-source-secret";
+    const OTHER_SECRET: &str = "synthetic-76-other-secret";
+
+    #[derive(Default)]
+    struct RecordingStore {
+        inner: MemoryStore,
+        ops: Mutex<Vec<String>>,
+    }
+
+    impl RecordingStore {
+        fn clear_ops(&self) {
+            self.ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+
+        fn ops(&self) -> Vec<String> {
+            self.ops.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        fn stored(&self, key: &str) -> Option<String> {
+            SecretStore::get(&self.inner, key).unwrap()
+        }
+
+        fn record(&self, op: &str, key: &str) {
+            self.ops.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{op}:{key}"));
+        }
+    }
+
+    impl SecretStore for RecordingStore {
+        fn get(&self, key: &str) -> io::Result<Option<String>> {
+            self.record("get", key);
+            self.inner.get(key)
+        }
+
+        fn set(&self, key: &str, secret: &str) -> io::Result<()> {
+            self.record("set", key);
+            self.inner.set(key, secret)
+        }
+
+        fn delete(&self, key: &str) -> io::Result<()> {
+            self.record("delete", key);
+            self.inner.delete(key)
+        }
+
+        fn persistent(&self) -> bool {
+            self.inner.persistent()
+        }
+    }
+
+    fn profile(name: &str, kind: ProxyKind, host: &str, port: u16, password: Option<&str>) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind,
+            host: host.into(),
+            port,
+            username: Some("ivan".into()),
+            password: password.map(str::to_owned),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        }
+    }
+
+    fn seed_app(
+        rt: &tokio::runtime::Runtime,
+        dir: &TempDir,
+        profiles: Vec<ProxyProfile>,
+        active: Option<&str>,
+        store: &Arc<RecordingStore>,
+    ) -> BratskApp {
+        let path = dir.path().join("settings.toml");
+        let settings = Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::LocalOnly,
+            active_profile: active.map(str::to_owned),
+            profiles,
+            ..Settings::default()
+        };
+        settings.save(&path, store.as_ref(), &[]).unwrap();
+        store.clear_ops();
+        let loaded = Settings::load(&path, store.as_ref()).unwrap();
+        store.clear_ops();
+        let secrets: Arc<dyn SecretStore> = store.clone();
+        build_app(rt, dir, loaded, secrets)
+    }
+
+    fn build_app(
+        rt: &tokio::runtime::Runtime,
+        dir: &TempDir,
+        settings: Settings,
+        secrets: Arc<dyn SecretStore>,
+    ) -> BratskApp {
+        let engine = make_engine(rt, dir.path(), FakeOps::new(SystemProxyState::default()));
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let selected = settings
+            .active_profile
+            .as_ref()
+            .and_then(|n| settings.profiles.iter().position(|p| &p.name == n));
+        let form = selected.map(|i| ProfileForm::from_profile(&settings.profiles[i]));
+        BratskApp {
+            engine,
+            shutdown,
+            close_sent: false,
+            settings,
+            settings_path: dir.path().join("settings.toml"),
+            secrets,
+            removed: Vec::new(),
+            selected,
+            form,
+            form_error: None,
+            checks: HashMap::new(),
+            log: LogBuffer::new(64),
+            log_lines: Vec::new(),
+            log_seq: 0,
+            log_filter: LogFilter::Info,
+            log_search: String::new(),
+            notice: None,
+            pending_external_start: None,
+        }
+    }
+
+    fn render_profiles(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.profiles_panel(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn render_editor(app: &mut BratskApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1200.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.editor(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_text(output: &egui::FullOutput) -> String {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    *found = Some(text.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn click_at(
+        render: &mut impl FnMut(&mut BratskApp, &egui::Context, Vec<egui::Event>) -> egui::FullOutput,
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+    ) {
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        let _ = render(app, ctx, vec![pointer(true)]);
+        let _ = render(app, ctx, vec![pointer(false)]);
+    }
+
+    fn click_profiles_text(app: &mut BratskApp, ctx: &egui::Context, label: &str) {
+        let output = render_profiles(app, ctx, Vec::new());
+        let pos = find_text_center(&output.shapes, label).unwrap_or_else(|| {
+            panic!("текст «{label}» не найден в панели профилей: {}", rendered_text(&output))
+        });
+        click_at(&mut render_profiles, app, ctx, pos);
+    }
+
+    fn click_editor_at(app: &mut BratskApp, ctx: &egui::Context, pos: egui::Pos2) {
+        click_at(&mut render_editor, app, ctx, pos);
+    }
+
+    fn click_editor_text(app: &mut BratskApp, ctx: &egui::Context, label: &str) {
+        let output = render_editor(app, ctx, Vec::new());
+        let pos = find_text_center(&output.shapes, label)
+            .unwrap_or_else(|| panic!("текст «{label}» не найден в редакторе: {}", rendered_text(&output)));
+        click_editor_at(app, ctx, pos);
+    }
+
+    fn press_key(app: &mut BratskApp, ctx: &egui::Context, key: egui::Key) {
+        for pressed in [true, false] {
+            let _ = render_editor(
+                app,
+                ctx,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_button_opens_hidden_password_copy_and_cancel_has_no_side_effects() {
+        let rt = runtime();
+        let dir = TempDir::new("dup-cancel");
+        let store = Arc::new(RecordingStore::default());
+        let original = profile("office", ProxyKind::Http, "10.0.0.5", 8080, Some(SOURCE_SECRET));
+        let other = profile("home", ProxyKind::Socks5, "10.0.0.6", 1080, Some(OTHER_SECRET));
+        let mut app = seed_app(&rt, &dir, vec![original, other], Some("office"), &store);
+        let path = dir.path().join("settings.toml");
+        let file_before = std::fs::read(&path).unwrap();
+        let settings_before = app.settings.clone();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.form_error = Some("старая ошибка формы".into());
+
+        click_profiles_text(&mut app, &ctx, "Дублировать");
+
+        let form_debug = {
+            let form = app.form.as_ref().expect("дублирование должно открыть форму");
+            assert_eq!(form.original_name, None, "копия должна быть новым профилем");
+            assert_eq!(form.name, "office (2)");
+            assert_eq!(form.kind, ProxyKind::Http);
+            assert_eq!(form.host, "10.0.0.5");
+            assert_eq!(form.port, "8080");
+            assert!(form.port_manual, "нестандартный порт копии должен остаться ручным");
+            assert_eq!(form.username, "ivan");
+            assert_eq!(form.password, SOURCE_SECRET);
+            assert!(!form.show_password, "пароль копии должен быть скрыт");
+            format!("{form:?}")
+        };
+        assert!(!form_debug.contains(SOURCE_SECRET), "Debug формы раскрыл пароль: {form_debug}");
+        assert_eq!(app.selected, None);
+        assert!(app.form_error.is_none());
+        assert!(app.form_dirty(), "несохранённая копия должна считаться изменением формы");
+        assert_eq!(app.settings, settings_before);
+        assert_eq!(std::fs::read(&path).unwrap(), file_before);
+        assert!(app.existing_saver().is_none(), "дублирование не должно запускать сохранение");
+        assert!(store.ops().is_empty(), "дублирование не должно обращаться к хранилищу: {:?}", store.ops());
+        assert_eq!(store.stored(&profile_key("office (2)")), None);
+        assert_eq!(store.stored(&profile_key("office")), Some(SOURCE_SECRET.to_string()));
+        assert_eq!(store.stored(&profile_key("home")), Some(OTHER_SECRET.to_string()));
+        assert!(app.removed.is_empty());
+
+        let editor_text = rendered_text(&render_editor(&mut app, &ctx, Vec::new()));
+        assert!(
+            editor_text.contains("Новый профиль"),
+            "копия должна открываться как новый профиль: {editor_text}"
+        );
+        assert!(editor_text.contains("office (2)"), "имя копии не показано: {editor_text}");
+        assert!(editor_text.contains("8080"), "порт копии не показан: {editor_text}");
+        assert!(!editor_text.contains(SOURCE_SECRET), "пароль показан в редакторе: {editor_text}");
+
+        click_editor_text(&mut app, &ctx, "Отменить");
+        assert!(app.form.is_none(), "отмена создания должна закрыть форму");
+        assert!(!app.form_dirty());
+        assert_eq!(app.settings, settings_before);
+        assert_eq!(std::fs::read(&path).unwrap(), file_before);
+        assert!(app.existing_saver().is_none(), "отмена не должна запускать сохранение");
+        assert!(store.ops().is_empty(), "отмена не должна обращаться к хранилищу: {:?}", store.ops());
+        assert_eq!(store.stored(&profile_key("office (2)")), None);
+        assert_eq!(store.stored(&profile_key("office")), Some(SOURCE_SECRET.to_string()));
+        assert_eq!(store.stored(&profile_key("home")), Some(OTHER_SECRET.to_string()));
+    }
+
+    #[test]
+    fn duplicate_confirm_saves_copy_and_secret_under_unique_name() {
+        let rt = runtime();
+        let dir = TempDir::new("dup-save");
+        let store = Arc::new(RecordingStore::default());
+        let original = profile("office", ProxyKind::Http, "10.0.0.5", 3128, Some(SOURCE_SECRET));
+        let other = profile("home", ProxyKind::Socks5, "10.0.0.6", 1080, Some(OTHER_SECRET));
+        let mut app = seed_app(&rt, &dir, vec![original.clone(), other.clone()], Some("office"), &store);
+        let path = dir.path().join("settings.toml");
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        click_profiles_text(&mut app, &ctx, "Дублировать");
+        {
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.name, "office (2)");
+            assert_eq!(form.original_name, None);
+            assert!(!form.port_manual, "стандартный порт исходника не считается ручным");
+            assert_eq!(form.password, SOURCE_SECRET);
+            assert!(!form.show_password);
+        }
+        click_editor_text(&mut app, &ctx, "Сохранить");
+
+        assert!(app.form_error.is_none(), "ошибка сохранения копии: {:?}", app.form_error);
+        assert_eq!(app.settings.profiles.len(), 3);
+        assert_eq!(app.settings.profiles[0], original, "исходный профиль не должен меняться");
+        assert_eq!(app.settings.profiles[1], other, "другой профиль не должен меняться");
+        let saved = app.settings.profiles[2].clone();
+        assert_eq!(saved.name, "office (2)");
+        assert_eq!(saved.kind, original.kind);
+        assert_eq!(saved.host, original.host);
+        assert_eq!(saved.port, original.port);
+        assert_eq!(saved.username, original.username);
+        assert_eq!(saved.password.as_deref(), Some(SOURCE_SECRET));
+        assert_eq!(saved.tls, original.tls);
+        assert_eq!(saved.tls_split, original.tls_split);
+        assert_eq!(app.settings.active_profile.as_deref(), Some("office"));
+        assert_eq!(app.selected, Some(2));
+        {
+            let form = app.form.as_ref().expect("после сохранения форма должна показывать копию");
+            assert_eq!(form.original_name.as_deref(), Some("office (2)"));
+            assert_eq!(form.name, "office (2)");
+            assert!(!form.show_password);
+        }
+        assert!(app.removed.is_empty(), "дублирование не должно помечать исходник удалённым");
+
+        assert!(app.flush_settings(), "сохранение копии не завершилось");
+        let source_key = profile_key("office");
+        let copy_key = profile_key("office (2)");
+        assert_eq!(store.stored(&source_key), Some(SOURCE_SECRET.to_string()));
+        assert_eq!(store.stored(&profile_key("home")), Some(OTHER_SECRET.to_string()));
+        assert_eq!(store.stored(&copy_key), Some(SOURCE_SECRET.to_string()));
+        let ops = store.ops();
+        assert!(ops.iter().any(|op| op == &format!("set:{copy_key}")), "секрет копии не записан: {ops:?}");
+        assert!(
+            !ops.iter().any(|op| op == &format!("set:{source_key}")),
+            "секрет исходника не должен перезаписываться: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op == &format!("delete:{source_key}")),
+            "секрет исходника не должен удаляться: {ops:?}"
+        );
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("name = \"office (2)\""), "копия не записана: {text}");
+        assert!(text.contains("host = \"10.0.0.5\""), "{text}");
+        assert!(!text.contains(SOURCE_SECRET), "пароль попал в settings.toml: {text}");
+        assert!(!text.contains(OTHER_SECRET), "пароль попал в settings.toml: {text}");
+        let reloaded = Settings::load(&path, store.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles.len(), 3);
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(SOURCE_SECRET));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(OTHER_SECRET));
+        assert_eq!(reloaded.profiles[2].name, "office (2)");
+        assert_eq!(reloaded.profiles[2].password.as_deref(), Some(SOURCE_SECRET));
+        let file_after_save = std::fs::read(&path).unwrap();
+        store.clear_ops();
+
+        // Дублирование уже скопированного профиля снова даёт уникальное имя
+        // по той же схеме, что импорт конфликтующих имён.
+        click_profiles_text(&mut app, &ctx, "Дублировать");
+        {
+            let form = app.form.as_ref().expect("второе дублирование должно открыть форму");
+            assert_eq!(form.name, "office (2) (2)");
+            assert_eq!(form.password, SOURCE_SECRET);
+            assert!(!form.show_password);
+        }
+        assert_eq!(app.selected, None);
+        assert_eq!(app.settings.profiles.len(), 3);
+        assert_eq!(std::fs::read(&path).unwrap(), file_after_save);
+        assert!(store.ops().is_empty(), "открытие копии не должно трогать хранилище: {:?}", store.ops());
+        click_editor_text(&mut app, &ctx, "Отменить");
+        assert!(app.form.is_none());
+        assert_eq!(app.settings.profiles.len(), 3);
+        assert_eq!(std::fs::read(&path).unwrap(), file_after_save);
+        assert!(store.ops().is_empty());
+        assert_eq!(store.stored(&profile_key("office (2) (2)")), None);
+
+        // Повторное дублирование исходного профиля занимает следующий
+        // свободный суффикс; отмена снова не оставляет следов.
+        app.selected = Some(0);
+        click_profiles_text(&mut app, &ctx, "Дублировать");
+        assert_eq!(app.form.as_ref().expect("копия исходника должна открыться").name, "office (3)");
+        click_editor_text(&mut app, &ctx, "Отменить");
+        assert!(app.form.is_none());
+        assert_eq!(app.settings.profiles.len(), 3);
+        assert_eq!(std::fs::read(&path).unwrap(), file_after_save);
+        assert!(store.ops().is_empty());
+        assert_eq!(store.stored(&profile_key("office (3)")), None);
+    }
+
+    #[test]
+    fn duplicate_requires_valid_selection_and_rejects_name_conflict_on_save() {
+        let rt = runtime();
+        let dir = TempDir::new("dup-boundaries");
+        let store = Arc::new(RecordingStore::default());
+        let original = profile("office", ProxyKind::Http, "10.0.0.5", 3128, Some(SOURCE_SECRET));
+        let mut app = seed_app(&rt, &dir, vec![original], Some("office"), &store);
+        let path = dir.path().join("settings.toml");
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let settings_before = app.settings.clone();
+        let file_before = std::fs::read(&path).unwrap();
+
+        // Без выбранного профиля дублирование недоступно.
+        app.selected = None;
+        app.form = None;
+        assert!(!app.duplicate_selected_profile(), "без выбора дублирование должно быть отклонено");
+        assert!(app.form.is_none());
+        click_profiles_text(&mut app, &ctx, "Дублировать");
+        assert!(app.form.is_none(), "клик по недоступной кнопке не должен открывать форму");
+        assert_eq!(app.settings, settings_before);
+
+        // Устаревший индекс выбранного профиля не должен паниковать или менять черновик.
+        let mut draft = ProfileForm::new_profile(&app.settings.profiles);
+        draft.host = "draft.invalid".into();
+        app.selected = Some(5);
+        app.form = Some(draft.clone());
+        assert!(!app.duplicate_selected_profile());
+        assert_eq!(app.form.as_ref(), Some(&draft), "некорректный выбор не должен менять черновик");
+        assert_eq!(app.selected, Some(5));
+        app.selected = None;
+        app.form = None;
+
+        // Конфликт имени при сохранении копии отклоняется без записи файла и секрета.
+        app.selected = Some(0);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        assert!(app.duplicate_selected_profile());
+        app.form.as_mut().unwrap().name = "office".into();
+        click_editor_text(&mut app, &ctx, "Сохранить");
+        let err = app.form_error.clone().expect("конфликт имени должен показываться");
+        assert!(err.contains("уже существует"), "нет понятной ошибки конфликта: {err}");
+        assert_eq!(app.settings, settings_before);
+        assert_eq!(app.settings.profiles.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), file_before);
+        assert!(app.existing_saver().is_none(), "отказ сохранения не должен запускать запись");
+        assert!(store.ops().is_empty(), "отказ не должен обращаться к хранилищу: {:?}", store.ops());
+        let text = rendered_text(&render_editor(&mut app, &ctx, Vec::new()));
+        assert!(text.contains(&err), "ошибка не показана в редакторе: {text}");
+        assert!(!text.contains(SOURCE_SECRET), "пароль раскрыт в редакторе: {text}");
+    }
+
+    #[test]
+    fn editor_type_switch_substitutes_default_port_until_manual_edit() {
+        let rt = runtime();
+        let dir = TempDir::new("port-radio");
+        let store = Arc::new(RecordingStore::default());
+        let original = profile("office", ProxyKind::Http, "10.0.0.5", 3128, None);
+        let mut app = seed_app(&rt, &dir, vec![original], Some("office"), &store);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let _ = render_editor(&mut app, &ctx, Vec::new());
+
+        click_editor_text(&mut app, &ctx, "SOCKS5 (Dante, ssh -D)");
+        {
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.kind, ProxyKind::Socks5);
+            assert_eq!(form.port, "1080");
+            assert!(!form.port_manual);
+        }
+
+        click_editor_text(&mut app, &ctx, "HTTP (Squid, 3proxy)");
+        {
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.kind, ProxyKind::Http);
+            assert_eq!(form.port, "3128");
+            assert!(!form.port_manual);
+        }
+
+        // Ручной ввод в поле порта сохраняется при последующей смене типа.
+        let output = render_editor(&mut app, &ctx, Vec::new());
+        let port_pos = find_text_center(&output.shapes, "3128")
+            .unwrap_or_else(|| panic!("поле порта не найдено: {}", rendered_text(&output)));
+        click_editor_at(&mut app, &ctx, port_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let _ = render_editor(&mut app, &ctx, vec![egui::Event::Text("8".into())]);
+        {
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.port, "31288");
+            assert!(form.port_manual);
+        }
+
+        click_editor_text(&mut app, &ctx, "SOCKS5 (Dante, ssh -D)");
+        {
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.kind, ProxyKind::Socks5);
+            assert_eq!(form.port, "31288", "ручной порт нельзя подменять при смене типа");
+            assert!(form.port_manual);
+        }
+
+        click_editor_text(&mut app, &ctx, "Сохранить");
+        assert!(app.form_error.is_none(), "ошибка сохранения: {:?}", app.form_error);
+        assert!(app.flush_settings());
+        assert_eq!(app.settings.profiles[0].kind, ProxyKind::Socks5);
+        assert_eq!(app.settings.profiles[0].port, 31288);
+    }
+
+    #[test]
+    fn editor_default_port_switch_is_saved_with_new_kind_and_keeps_secret() {
+        let rt = runtime();
+        let dir = TempDir::new("port-save");
+        let store = Arc::new(RecordingStore::default());
+        let original = profile("office", ProxyKind::Http, "10.0.0.5", 3128, Some(SOURCE_SECRET));
+        let mut app = seed_app(&rt, &dir, vec![original], Some("office"), &store);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        click_editor_text(&mut app, &ctx, "SOCKS5 (Dante, ssh -D)");
+        assert_eq!(app.form.as_ref().unwrap().port, "1080");
+        click_editor_text(&mut app, &ctx, "Сохранить");
+        assert!(app.form_error.is_none(), "ошибка формы: {:?}", app.form_error);
+        assert!(app.flush_settings(), "настройки не сохранились");
+
+        assert_eq!(app.settings.profiles[0].kind, ProxyKind::Socks5);
+        assert_eq!(app.settings.profiles[0].port, 1080);
+        assert_eq!(app.settings.profiles[0].name, "office");
+        assert_eq!(app.settings.profiles[0].password.as_deref(), Some(SOURCE_SECRET));
+        let reloaded = Settings::load(&dir.path().join("settings.toml"), store.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles[0].kind, ProxyKind::Socks5);
+        assert_eq!(reloaded.profiles[0].port, 1080);
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(SOURCE_SECRET));
+        let text = rendered_text(&render_editor(&mut app, &ctx, Vec::new()));
+        assert!(!text.contains(SOURCE_SECRET), "пароль в редакторе: {text}");
+    }
+}
