@@ -15,7 +15,7 @@ use bratsk_app::engine::{RecoveryEvent, ShutdownOutcome};
 use bratsk_app::settings::{SaveEvents, SettingsSaver};
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
 use bratsk_core::inbound::check_listen_policy;
-use bratsk_core::ProxyKind;
+use bratsk_core::{ProxyKind, ProxyProfile};
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemOps};
 use eframe::egui::{self, RichText};
@@ -61,12 +61,23 @@ struct ListenEdit {
 /// Создаёт движок и до показа окна откатывает изменения аварийного сеанса.
 /// Каталог состояния и `SystemOps` передаются параметрами, чтобы запуск можно
 /// было проверить с подменными каталогом и операциями, не запуская окно.
+#[cfg(test)]
 pub(crate) fn engine_with_recovery(
     rt: tokio::runtime::Handle,
     state_dir: PathBuf,
     ops: Arc<dyn SystemOps>,
 ) -> (Arc<Engine>, Result<Option<RecoveryReport>, JournalError>) {
+    engine_with_recovery_and_profiles(rt, state_dir, ops, &[])
+}
+
+pub(crate) fn engine_with_recovery_and_profiles(
+    rt: tokio::runtime::Handle,
+    state_dir: PathBuf,
+    ops: Arc<dyn SystemOps>,
+    profiles: &[ProxyProfile],
+) -> (Arc<Engine>, Result<Option<RecoveryReport>, JournalError>) {
     let engine = Arc::new(Engine::new(rt, state_dir, ops));
+    engine.set_redaction_profiles(profiles);
     let recovered = engine.recover();
     (engine, recovered)
 }
@@ -224,7 +235,10 @@ impl ShutdownController {
                 ),
                 ShutdownOutcome::Completed => match self.engine.status() {
                     Status::Stopped => info!("Bratsk остановлен"),
-                    Status::Failed(e) => error!("Bratsk остановлен с ошибкой: {e}"),
+                    Status::Failed(e) => {
+                        let message = self.engine.redact_text(&e);
+                        error!("Bratsk остановлен с ошибкой: {message}");
+                    }
                     other => warn!("остановка Bratsk завершилась в состоянии {other:?}"),
                 },
             }
@@ -432,6 +446,7 @@ impl BratskApp {
             notice: None,
             pending_external_start: None,
         };
+        app.engine.set_redaction_profiles(&app.settings.profiles);
         app.process_recovery_events();
         app
     }
@@ -500,7 +515,9 @@ impl BratskApp {
             self.notify("Приложение завершает работу — повтор отката отменён", true);
             return;
         }
+        self.engine.set_redaction_profiles(&self.settings.profiles);
         if let Err(message) = self.engine.start_recovery_retry() {
+            let message = self.redact_notice_text(&message);
             error!("{message}");
             self.notify(message, true);
         }
@@ -523,6 +540,7 @@ impl BratskApp {
     /// очередь сохранения. Возвращает `true`, если задание принято; ошибка
     /// записи появится позже через уведомление после [`Self::poll`].
     fn save_settings(&mut self) -> bool {
+        self.engine.set_redaction_profiles(&self.settings.profiles);
         let saver = self.saver();
         match saver.enqueue(&self.settings, &self.removed) {
             Some(_) => true,
@@ -757,7 +775,7 @@ impl BratskApp {
                 Status::Running { profile, listen, mode, .. } => {
                     (palette.success, format!("Работает · «{profile}» · {} · {listen}", mode.label()))
                 }
-                Status::Failed(e) => (palette.error, format!("Ошибка: {e}")),
+                Status::Failed(e) => (palette.error, format!("Ошибка: {}", self.redact_notice_text(e))),
             };
             let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
             ui.painter().circle_filled(rect.center(), 6.0, color);

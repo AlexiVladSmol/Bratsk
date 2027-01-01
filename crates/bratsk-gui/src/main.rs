@@ -514,10 +514,11 @@ fn main() -> eframe::Result {
     }
     info!("Bratsk {} — настройки: {}", env!("CARGO_PKG_VERSION"), settings_path.display());
 
-    let (engine, recovered) = app::engine_with_recovery(
+    let (engine, recovered) = app::engine_with_recovery_and_profiles(
         rt.handle().clone(),
         bratsk_platform::default_state_dir(),
         bratsk_platform::system_ops(),
+        &settings.profiles,
     );
     match recovered {
         Ok(Some(r)) if r.is_clean() => {
@@ -526,7 +527,10 @@ fn main() -> eframe::Result {
                 r.undone.join("; ")
             )
         }
-        Ok(Some(r)) => warn!("восстановление после сбоя: откатано {:?}, ошибки {:?}", r.undone, r.failed),
+        Ok(Some(r)) => {
+            let failed: Vec<String> = r.failed.iter().map(|message| engine.redact_text(message)).collect();
+            warn!("восстановление после сбоя: откатано {:?}, ошибки {:?}", r.undone, failed);
+        }
         Ok(None) => {}
         Err(e) => warn!("проверка журнала изменений: {e}"),
     }
