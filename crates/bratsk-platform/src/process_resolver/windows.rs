@@ -393,8 +393,7 @@ mod tests {
         let len = bytes.len();
         let mut padded = bytes;
         padded.resize(len.next_multiple_of(4), 0);
-        let words =
-            padded.chunks_exact(4).map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap())).collect();
+        let words = padded.as_chunks::<4>().0.iter().map(|chunk| u32::from_ne_bytes(*chunk)).collect();
         TableBuffer { words, bytes: len }
     }
 

@@ -216,9 +216,9 @@ fn linux_resolver_udp_wildcard_respects_family_and_dual_stack_ambiguity() {
 
     fn v6(ip: Ipv6Addr, port: u16) -> String {
         let mut address = String::with_capacity(32);
-        for chunk in ip.octets().chunks_exact(4) {
-            let bytes: [u8; 4] = chunk.try_into().unwrap();
-            address.push_str(&format!("{:08X}", u32::from_ne_bytes(bytes)));
+        let octets = ip.octets();
+        for chunk in octets.as_chunks::<4>().0 {
+            address.push_str(&format!("{:08X}", u32::from_ne_bytes(*chunk)));
         }
         format!("{address}:{port:04X}")
     }
