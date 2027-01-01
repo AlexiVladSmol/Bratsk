@@ -9420,6 +9420,145 @@ mod error_notice_recovery_tests {
         assert_no_all_profile_secrets(&panel, "панель журнала после ошибки отката");
         assert!(journal_exists(dir.path()), "журнал изменений остаётся для повтора");
     }
+
+    const DUP_USER: &str = "synthetic-78-dup-user";
+    const DUP_PASS: &str = "synthetic-78-dup-password";
+
+    fn basic_header(user: &str, pass: &str) -> String {
+        bratsk_core::credential_redaction_secrets(Some(user), Some(pass))
+            .into_iter()
+            .find(|secret| secret.starts_with("Basic "))
+            .expect("в секретах должен быть Basic-заголовок")
+    }
+
+    /// Интеграция #76 и #78: несохранённая копия профиля и затем сохранённый
+    /// третий профиль не раскрывают свои логин, пароль, пару и Basic-токен в
+    /// уведомлении, копии, журнале окна, Engine и экспортируемом файле журнала.
+    #[test]
+    fn duplicate_profile_and_unsaved_form_secrets_masked_in_notice_copy_log_and_export() {
+        let rt = runtime();
+        let dir = TempDir::new("dup-secrets-integration");
+        let engine = make_engine(&rt, dir.path(), FakeOps::new(prior_proxy()));
+        let settings = settings_with_active_and_second(Mode::LocalOnly);
+        let mut app = build_app(engine.clone(), &dir, settings);
+        assert!(app.duplicate_selected_profile(), "копия профиля должна открыться");
+        let copy_basic = basic_header(DUP_USER, DUP_PASS);
+        let copy_token = copy_basic.strip_prefix("Basic ").unwrap().to_string();
+        let copy_pair = format!("{DUP_USER}:{DUP_PASS}");
+        {
+            let form = app.form.as_mut().expect("форма копии");
+            assert_eq!(form.name, "профиль-78-активный (2)");
+            assert_eq!(form.password, ACTIVE_PASS, "пароль исходника копируется");
+            assert!(!form.show_password, "пароль копии должен быть скрыт");
+            form.username = DUP_USER.into();
+            form.password = DUP_PASS.into();
+            let debug = format!("{form:?}");
+            assert!(!debug.contains(DUP_PASS), "Debug формы раскрыл пароль копии: {debug}");
+        }
+
+        let assert_masked = |text: &str, place: &str| {
+            for (name, secret) in [
+                ("логин активного профиля", ACTIVE_USER),
+                ("пароль активного профиля", ACTIVE_PASS),
+                ("Basic-токен активного профиля", ACTIVE_BASIC),
+                ("логин второго профиля", SECOND_USER),
+                ("пароль второго профиля", SECOND_PASS),
+                ("Basic-токен второго профиля", SECOND_BASIC),
+                ("логин копии", DUP_USER),
+                ("пароль копии", DUP_PASS),
+                ("пара копии", copy_pair.as_str()),
+                ("Basic-заголовок копии", copy_basic.as_str()),
+                ("Basic-токен копии", copy_token.as_str()),
+            ] {
+                assert!(!text.contains(secret), "в {place} попал {name}: {text}");
+            }
+            for (name, pair) in [
+                ("пара активного профиля", format!("{ACTIVE_USER}:{ACTIVE_PASS}")),
+                ("пара второго профиля", format!("{SECOND_USER}:{SECOND_PASS}")),
+            ] {
+                assert!(!text.contains(&pair), "в {place} попала {name}: {text}");
+            }
+        };
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let marker = "78-dup-unsaved-marker";
+        let payload = format!(
+            "{marker}: active={ACTIVE_USER}/{ACTIVE_PASS}/{ACTIVE_USER}:{ACTIVE_PASS}/\
+             Basic {ACTIVE_BASIC}/{ACTIVE_BASIC}; second={SECOND_USER}/{SECOND_PASS}/\
+             {SECOND_USER}:{SECOND_PASS}/Basic {SECOND_BASIC}/{SECOND_BASIC}; \
+             copy={DUP_USER}/{DUP_PASS}/{copy_pair}/{copy_basic}/{copy_token}; end"
+        );
+        app.notify(payload.clone(), true);
+        let (notice, is_error, _) = app.notice.clone().expect("уведомление должно быть показано");
+        assert!(is_error);
+        assert!(notice.contains(marker), "{notice}");
+        assert!(notice.contains("***"), "{notice}");
+        assert_masked(&notice, "уведомление с секретами копии");
+
+        let top = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(top.contains(marker), "{top}");
+        assert_masked(&top, "верхняя панель с секретами копии");
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice);
+        assert_masked(&copied, "копия уведомления с секретами копии");
+        let _ = click_top_bar(&mut app, &ctx, "Закрыть");
+        assert!(app.notice.is_none(), "ошибка должна закрываться вручную");
+
+        app.log.push(Level::ERROR, payload.clone());
+        app.poll();
+        let window_logs = app_log_lines(&app);
+        assert!(window_logs.contains(marker), "{window_logs}");
+        assert_masked(&window_logs, "журнал окна с секретами копии");
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert!(panel.contains(marker), "{panel}");
+        assert_masked(&panel, "панель журнала с секретами копии");
+        assert_masked(&engine.redact_text(&payload), "Engine::redact_text");
+
+        let export_path = dir.path().join("logs").join("dup-unsaved.log");
+        assert!(app.start_log_export_to(export_path.clone()), "экспорт должен быть принят");
+        assert!(app.wait_log_export_idle(Duration::from_secs(5)), "экспорт не завершился");
+        app.poll();
+        let exported = std::fs::read_to_string(&export_path).expect("файл экспорта должен существовать");
+        assert!(exported.contains(marker), "экспорт потерял строку с ошибкой: {exported}");
+        assert!(exported.contains("***"), "экспорт должен маскировать секреты: {exported}");
+        assert_masked(&exported, "файл экспорта с секретами копии");
+
+        // После подтверждения копия становится третьим сохранённым профилем;
+        // маскировка должна работать и без открытой формы.
+        app.commit_form();
+        assert!(app.form_error.is_none(), "ошибка сохранения копии: {:?}", app.form_error);
+        assert!(app.flush_settings(), "сохранение копии не завершилось");
+        assert_eq!(app.settings.profiles.len(), 3);
+        assert_eq!(app.settings.profiles[2].name, "профиль-78-активный (2)");
+        assert_eq!(app.settings.profiles[2].username.as_deref(), Some(DUP_USER));
+        assert_eq!(app.settings.profiles[2].password.as_deref(), Some(DUP_PASS));
+        app.selected = None;
+        app.form = None;
+
+        let saved_marker = "78-dup-saved-marker";
+        let saved_payload = format!(
+            "{saved_marker}: active={ACTIVE_USER}/{ACTIVE_PASS}/{ACTIVE_USER}:{ACTIVE_PASS}/\
+             Basic {ACTIVE_BASIC}/{ACTIVE_BASIC}; second={SECOND_USER}/{SECOND_PASS}/\
+             {SECOND_USER}:{SECOND_PASS}/Basic {SECOND_BASIC}/{SECOND_BASIC}; \
+             copy={DUP_USER}/{DUP_PASS}/{copy_pair}/{copy_basic}/{copy_token}; end"
+        );
+        app.notify(saved_payload.clone(), true);
+        let (notice, is_error, _) = app.notice.clone().expect("уведомление сохранённой копии");
+        assert!(is_error);
+        assert!(notice.contains(saved_marker), "{notice}");
+        assert_masked(&notice, "уведомление после сохранения копии");
+        assert_masked(&engine.redact_text(&saved_payload), "Engine после сохранения копии");
+        app.log.push(Level::ERROR, saved_payload);
+        app.poll();
+        let saved_export = dir.path().join("logs").join("dup-saved.log");
+        assert!(app.start_log_export_to(saved_export.clone()), "экспорт сохранённой копии");
+        assert!(app.wait_log_export_idle(Duration::from_secs(5)), "экспорт сохранённой копии не завершился");
+        app.poll();
+        let exported_saved = std::fs::read_to_string(&saved_export).expect("файл экспорта сохранённой копии");
+        assert!(exported_saved.contains(saved_marker), "{exported_saved}");
+        assert_masked(&exported_saved, "файл экспорта сохранённой копии");
+    }
 }
 
 #[cfg(test)]
@@ -10613,5 +10752,112 @@ mod log_export_tests {
         drop(app);
         let content = reader.release();
         assert_eq!(content, expected, "начатый экспорт должен полностью записаться после освобождения");
+    }
+
+    /// Интеграция #64 и #78: снимок журнала очищается от секретов всех
+    /// сохранённых профилей и несохранённой формы прямо при постановке в
+    /// очередь, даже если строки попали в буфер окна без предварительной
+    /// очистки. В файле остаётся маркер ошибки и маскировка, а не учётные данные.
+    #[test]
+    fn export_redacts_all_profiles_and_form_secrets_in_snapshot() {
+        let (_rt, dir, mut app) = app_fixture(64);
+        const ACTIVE_USER: &str = "synthetic-107-export-active-user";
+        const ACTIVE_PASS: &str = "synthetic-107-export-active-pass";
+        const SECOND_USER: &str = "synthetic-107-export-second-user";
+        const SECOND_PASS: &str = "synthetic-107-export-second-pass";
+        const FORM_USER: &str = "synthetic-107-export-form-user";
+        const FORM_PASS: &str = "synthetic-107-export-form-pass";
+
+        let profile = |name: &str, user: &str, pass: &str| ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".into(),
+            port: 3128,
+            username: Some(user.into()),
+            password: Some(pass.into()),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        };
+        app.settings = Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::LocalOnly,
+            active_profile: Some("export-active".into()),
+            profiles: vec![
+                profile("export-active", ACTIVE_USER, ACTIVE_PASS),
+                profile("export-second", SECOND_USER, SECOND_PASS),
+            ],
+            ..Settings::default()
+        };
+        let mut form = ProfileForm::new_profile(&app.settings.profiles);
+        form.name = "export-form".into();
+        form.kind = ProxyKind::Socks5;
+        form.username = FORM_USER.into();
+        form.password = FORM_PASS.into();
+        app.form = Some(form);
+        app.selected = None;
+
+        let basic_header = |user: &str, pass: &str| {
+            bratsk_core::credential_redaction_secrets(Some(user), Some(pass))
+                .into_iter()
+                .find(|secret| secret.starts_with("Basic "))
+                .expect("в секретах должен быть Basic-заголовок")
+        };
+        let active_basic = basic_header(ACTIVE_USER, ACTIVE_PASS);
+        let active_token = active_basic.strip_prefix("Basic ").unwrap();
+        let second_basic = basic_header(SECOND_USER, SECOND_PASS);
+        let second_token = second_basic.strip_prefix("Basic ").unwrap();
+        let form_basic = basic_header(FORM_USER, FORM_PASS);
+        let form_token = form_basic.strip_prefix("Basic ").unwrap();
+        let marker = "107-export-secrets-marker";
+        let payload = format!(
+            "{marker}: active={ACTIVE_USER}/{ACTIVE_PASS}/{ACTIVE_USER}:{ACTIVE_PASS}/\
+             Basic {active_token}/{active_token}; second={SECOND_USER}/{SECOND_PASS}/\
+             {SECOND_USER}:{SECOND_PASS}/Basic {second_token}/{second_token}; \
+             form={FORM_USER}/{FORM_PASS}/{FORM_USER}:{FORM_PASS}/\
+             Basic {form_token}/{form_token}; end"
+        );
+
+        // Строка попадает в буфер окна напрямую, без redaction в poll():
+        // проверяется именно очистка снимка в start_log_export_to().
+        app.log_lines.push(LogLine {
+            seq: 1,
+            time: "00:00:00".into(),
+            level: Level::ERROR,
+            message: payload,
+        });
+        app.log_seq = 1;
+        let path = dir.path().join("logs").join("redacted-all-profiles.log");
+        assert!(app.start_log_export_to(path.clone()), "экспорт должен быть принят");
+        wait_export_idle(&app, "экспорт с маскировкой секретов");
+        app.poll();
+        let text = std::fs::read_to_string(&path).expect("файл экспорта должен быть создан");
+        assert!(text.contains(marker), "экспорт потерял маркер: {text}");
+        assert!(text.contains("***"), "в экспорте нет маскировки секретов: {text}");
+        assert!(text.contains("ОШИБКА"), "формат строки экспорта изменился: {text}");
+        for (name, secret) in [
+            ("логин активного профиля", ACTIVE_USER),
+            ("пароль активного профиля", ACTIVE_PASS),
+            ("Basic-токен активного профиля", active_token),
+            ("логин второго профиля", SECOND_USER),
+            ("пароль второго профиля", SECOND_PASS),
+            ("Basic-токен второго профиля", second_token),
+            ("логин формы", FORM_USER),
+            ("пароль формы", FORM_PASS),
+            ("Basic-токен формы", form_token),
+        ] {
+            assert!(!text.contains(secret), "в экспорт попал {name}: {text}");
+        }
+        for (name, pair) in [
+            ("пара активного профиля", format!("{ACTIVE_USER}:{ACTIVE_PASS}")),
+            ("пара второго профиля", format!("{SECOND_USER}:{SECOND_PASS}")),
+            ("пара формы", format!("{FORM_USER}:{FORM_PASS}")),
+        ] {
+            assert!(!text.contains(&pair), "в экспорт попала {name}: {text}");
+        }
+        assert!(!text.contains(&active_basic), "в экспорт попал Basic-заголовок активного профиля: {text}");
+        assert!(!text.contains(&second_basic), "в экспорт попал Basic-заголовок второго профиля: {text}");
+        assert!(!text.contains(&form_basic), "в экспорт попал Basic-заголовок формы: {text}");
     }
 }
