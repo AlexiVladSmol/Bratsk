@@ -338,6 +338,8 @@ pub struct ProfileForm {
     pub kind: ProxyKind,
     pub host: String,
     pub port: String,
+    /// Порт изменён пользователем вручную и не подменяется при смене типа.
+    pub(crate) port_manual: bool,
     pub username: String,
     pub password: String,
     pub show_password: bool,
@@ -366,6 +368,29 @@ impl fmt::Debug for ProfileForm {
     }
 }
 
+/// Порт прокси по умолчанию для типа подключения.
+pub fn default_port(kind: ProxyKind) -> u16 {
+    match kind {
+        ProxyKind::Http => 3128,
+        ProxyKind::Socks5 => 1080,
+    }
+}
+
+/// Подбирает свободное имя для копии профиля: `имя (2)`, `имя (3)`, ...
+/// Используется та же схема, что и при импорте конфликтующих имён.
+fn unique_duplicate_name(name: &str, existing: &[ProxyProfile]) -> String {
+    let name = name.trim();
+    let name = if name.is_empty() { "Профиль" } else { name };
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{name} ({suffix})");
+        if !existing.iter().any(|p| p.name == candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
 impl ProfileForm {
     pub fn new_profile(existing: &[ProxyProfile]) -> Self {
         let mut n = existing.len() + 1;
@@ -374,12 +399,14 @@ impl ProfileForm {
             n += 1;
             name = format!("Профиль {n}");
         }
+        let kind = ProxyKind::Http;
         Self {
             original_name: None,
             name,
-            kind: ProxyKind::Http,
+            kind,
             host: String::new(),
-            port: "3128".into(),
+            port: default_port(kind).to_string(),
+            port_manual: false,
             username: String::new(),
             password: String::new(),
             show_password: false,
@@ -390,6 +417,41 @@ impl ProfileForm {
         }
     }
 
+    /// Создаёт форму нового профиля — копию `source` с уникальным именем.
+    ///
+    /// Пароль копируется в скрытое поле формы и попадёт в хранилище секретов
+    /// под новым именем только после подтверждения «Сохранить»; исходный
+    /// профиль и его секрет не меняются. До подтверждения форму можно
+    /// закрыть кнопкой «Отменить» без создания профиля и записи секрета.
+    pub fn duplicate(source: &ProxyProfile, existing: &[ProxyProfile]) -> Self {
+        let mut form = Self::from_profile(source);
+        form.original_name = None;
+        form.name = unique_duplicate_name(&source.name, existing);
+        form.show_password = false;
+        form
+    }
+
+    /// Меняет тип подключения и подставляет порт по умолчанию для нового
+    /// типа, только если порт ещё не менялся пользователем (совпадает с
+    /// портом по умолчанию текущего типа). Ручной порт сохраняется.
+    pub fn set_kind(&mut self, kind: ProxyKind) {
+        if self.kind == kind {
+            return;
+        }
+        if !self.port_manual && self.port.trim() != default_port(self.kind).to_string() {
+            self.port_manual = true;
+        }
+        if !self.port_manual {
+            self.port = default_port(kind).to_string();
+        }
+        self.kind = kind;
+    }
+
+    /// Отмечает ручное изменение порта пользователем.
+    pub fn mark_port_edited(&mut self) {
+        self.port_manual = true;
+    }
+
     pub fn from_profile(p: &ProxyProfile) -> Self {
         Self {
             original_name: Some(p.name.clone()),
@@ -397,6 +459,7 @@ impl ProfileForm {
             kind: p.kind,
             host: p.host.clone(),
             port: p.port.to_string(),
+            port_manual: p.port != default_port(p.kind),
             username: p.username.clone().unwrap_or_default(),
             password: p.password.clone().unwrap_or_default(),
             show_password: false,
@@ -462,6 +525,7 @@ impl ProfileForm {
         self.kind = parsed.kind;
         self.host = parsed.host;
         self.port = parsed.port.to_string();
+        self.port_manual = parsed.port != default_port(parsed.kind);
         self.username = parsed.username.unwrap_or_default();
         self.password = parsed.password.unwrap_or_default();
         self.show_password = false;

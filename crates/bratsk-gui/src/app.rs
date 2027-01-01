@@ -879,6 +879,18 @@ impl BratskApp {
                 self.form = Some(ProfileForm::new_profile(&self.settings.profiles));
                 self.form_error = None;
             }
+            let can_duplicate = self.selected.is_some_and(|i| i < self.settings.profiles.len());
+            if ui
+                .add_enabled(can_duplicate, egui::Button::new("Дублировать"))
+                .on_hover_text(
+                    "Создать копию выбранного профиля с уникальным именем. Пароль копируется \
+                     скрытым и сохраняется только после подтверждения.",
+                )
+                .on_disabled_hover_text("Выберите профиль для дублирования")
+                .clicked()
+            {
+                self.duplicate_selected_profile();
+            }
             let running_name = match self.engine.status() {
                 Status::Running { profile, .. } => Some(profile),
                 _ => None,
@@ -1115,8 +1127,12 @@ impl BratskApp {
 
             ui.label("Тип подключения");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut form.kind, ProxyKind::Http, "HTTP (Squid, 3proxy)");
-                ui.radio_value(&mut form.kind, ProxyKind::Socks5, "SOCKS5 (Dante, ssh -D)");
+                let mut kind = form.kind;
+                ui.radio_value(&mut kind, ProxyKind::Http, "HTTP (Squid, 3proxy)");
+                ui.radio_value(&mut kind, ProxyKind::Socks5, "SOCKS5 (Dante, ssh -D)");
+                if kind != form.kind {
+                    form.set_kind(kind);
+                }
             });
             ui.end_row();
 
@@ -1125,7 +1141,10 @@ impl BratskApp {
             ui.end_row();
 
             ui.label("Порт");
-            ui.add(egui::TextEdit::singleline(&mut form.port).desired_width(80.0));
+            let port_response = ui.add(egui::TextEdit::singleline(&mut form.port).desired_width(80.0));
+            if port_response.changed() {
+                form.mark_port_edited();
+            }
             ui.end_row();
 
             ui.label("Логин");
@@ -1291,6 +1310,19 @@ impl BratskApp {
         }
         let choice = dialog.pick_file();
         self.apply_ca_file_choice(choice);
+    }
+
+    /// Открывает несохранённую копию выбранного профиля в редакторе.
+    /// Настройки, файл настроек и хранилище секретов не меняются до нажатия
+    /// «Сохранить»; «Отменить» отменяет создание без побочных эффектов.
+    pub(crate) fn duplicate_selected_profile(&mut self) -> bool {
+        let Some(index) = self.selected else { return false };
+        let Some(source) = self.settings.profiles.get(index) else { return false };
+        let form = ProfileForm::duplicate(source, &self.settings.profiles);
+        self.selected = None;
+        self.form = Some(form);
+        self.form_error = None;
+        true
     }
 
     fn commit_form(&mut self) {
