@@ -518,6 +518,84 @@ mod tests {
     }
 
     #[test]
+    fn resolves_udp_wildcard_only_within_family_and_rejects_dual_stack_ambiguity() {
+        let proc = FakeProc::new();
+        let table = format!(
+            "{HEADER}{}{}{}",
+            table_row(0, &v4("0.0.0.0", 5353), &v4("0.0.0.0", 0), "07", proc.uid, 13201),
+            table_row(1, &v4("0.0.0.0", 5354), &v4("0.0.0.0", 0), "07", proc.uid, 13203),
+            table_row(2, &v4("0.0.0.0", 5356), &v4("0.0.0.0", 0), "07", proc.uid, 13207),
+        );
+        proc.write_table("udp", &table);
+        proc.write_table(
+            "udp6",
+            &format!(
+                "{HEADER}{}{}{}{}",
+                table_row(0, &v6("::", 5353), &v6("::", 0), "07", proc.uid, 13202),
+                table_row(1, &v6("::", 5355), &v6("::", 0), "07", proc.uid, 13204),
+                table_row(2, &v6("::1", 5354), &v6("::", 0), "07", proc.uid, 13205),
+                table_row(3, &v6("::ffff:0.0.0.0", 5358), &v6("::", 0), "07", proc.uid, 13208),
+            ),
+        );
+        proc.add_process(3201, 13201, "/usr/bin/udp4-wildcard");
+        proc.add_process(3202, 13202, "/usr/bin/udp6-wildcard");
+        proc.add_process(3203, 13203, "/usr/bin/udp4-only");
+        proc.add_process(3204, 13204, "/usr/bin/udp6-only");
+        proc.add_process(3205, 13205, "/usr/bin/udp6-exact");
+        proc.add_process(3207, 13207, "/usr/bin/udp4-only-2");
+        proc.add_process(3208, 13208, "/usr/bin/udp4-mapped-wildcard");
+        let resolver = proc.resolver();
+
+        assert_eq!(
+            resolver.resolve_udp(sa("127.0.0.1:5353"), None).unwrap().pid,
+            3201,
+            "IPv4 wildcard 0.0.0.0 матчится только с IPv4-запросом"
+        );
+        assert_eq!(
+            resolver.resolve_udp(sa("[::1]:5353"), None).unwrap().pid,
+            3202,
+            "IPv6 wildcard :: матчится с IPv6-запросом"
+        );
+        assert_eq!(
+            resolver.resolve_udp(sa("[::ffff:127.0.0.1]:5353"), None).unwrap().pid,
+            3201,
+            "IPv4-mapped IPv6 запрос нормализуется к IPv4"
+        );
+        assert_eq!(
+            resolver.resolve_udp(sa("127.0.0.1:5354"), None).unwrap().pid,
+            3203,
+            "IPv4-запрос выбирает IPv4 wildcard, а не IPv6 exact"
+        );
+        assert_eq!(
+            resolver.resolve_udp(sa("[::1]:5354"), None).unwrap().pid,
+            3205,
+            "IPv6 exact важнее IPv4 wildcard"
+        );
+        assert_eq!(
+            resolver.resolve_udp(sa("[::ffff:127.0.0.1]:5354"), None).unwrap().pid,
+            3203,
+            "IPv4-mapped запрос не должен матчиться с IPv6 exact"
+        );
+        assert_eq!(
+            resolver.resolve_udp(sa("[::1]:5355"), None).unwrap().pid,
+            3204,
+            "IPv6 wildcard работает для IPv6-запроса"
+        );
+        assert_kind(resolver.resolve_udp(sa("127.0.0.1:5355"), None), io::ErrorKind::NotFound);
+        assert_kind(resolver.resolve_udp(sa("[::ffff:127.0.0.1]:5355"), None), io::ErrorKind::NotFound);
+        assert_eq!(resolver.resolve_udp(sa("127.0.0.1:5356"), None).unwrap().pid, 3207);
+        assert_kind(resolver.resolve_udp(sa("[::1]:5356"), None), io::ErrorKind::NotFound);
+        assert_kind(resolver.resolve_udp(sa("[2001:db8::1]:5356"), None), io::ErrorKind::NotFound);
+        assert_eq!(
+            resolver.resolve_udp(sa("127.0.0.1:5358"), None).unwrap().pid,
+            3208,
+            "IPv4-mapped wildcard row нормализуется к IPv4"
+        );
+        assert_kind(resolver.resolve_udp(sa("[::1]:5358"), None), io::ErrorKind::NotFound);
+        assert_kind(resolver.resolve_udp(sa("127.0.0.1:5357"), None), io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn udp_connected_prefers_remote_and_accepts_unconnected_sendto() {
         let proc = FakeProc::new();
         let local = v4("127.0.0.1", 5356);

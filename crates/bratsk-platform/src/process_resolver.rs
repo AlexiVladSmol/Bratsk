@@ -481,6 +481,68 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]
+    fn udp_wildcard_matches_only_same_address_family() {
+        let v4_wildcard = candidate("0.0.0.0:5353", None, false, true);
+        let v6_wildcard = candidate("[::]:5353", None, false, true);
+        let mapped_wildcard = candidate("[::ffff:0.0.0.0]:5353", None, false, true);
+        let query4 = LocalSocket::udp(sa("127.0.0.1:5353"), None);
+        let query6 = LocalSocket::udp(sa("[::1]:5353"), None);
+        let query_mapped = LocalSocket::udp(sa("[::ffff:127.0.0.1]:5353"), None);
+
+        assert!(choose_candidate([&v4_wildcard], &query4, |row| row).is_some());
+        assert!(choose_candidate([&v4_wildcard], &query_mapped, |row| row).is_some());
+        assert!(
+            choose_candidate([&v4_wildcard], &query6, |row| row).is_none(),
+            "IPv4 wildcard не может владеть IPv6-запросом"
+        );
+
+        assert!(choose_candidate([&v6_wildcard], &query6, |row| row).is_some());
+        assert!(
+            choose_candidate([&v6_wildcard], &query4, |row| row).is_none(),
+            "IPv6 wildcard :: не приписывается IPv4-запросу из-за неоднозначности dual-stack"
+        );
+        assert!(
+            choose_candidate([&v6_wildcard], &query_mapped, |row| row).is_none(),
+            "IPv4-mapped IPv6 запрос относится к IPv4-семейству"
+        );
+
+        assert!(choose_candidate([&mapped_wildcard], &query4, |row| row).is_some());
+        assert!(choose_candidate([&mapped_wildcard], &query6, |row| row).is_none());
+
+        let query4_remote = LocalSocket::udp(sa("127.0.0.1:5353"), Some(sa("127.0.0.1:9000")));
+        let query6_remote = LocalSocket::udp(sa("[::1]:5353"), Some(sa("[::1]:9000")));
+        assert!(choose_candidate([&v4_wildcard], &query4_remote, |row| row).is_some());
+        assert!(choose_candidate([&v4_wildcard], &query6_remote, |row| row).is_none());
+        assert!(choose_candidate([&v6_wildcard], &query6_remote, |row| row).is_some());
+        assert!(choose_candidate([&v6_wildcard], &query4_remote, |row| row).is_none());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn udp_dual_stack_rows_are_separated_by_family() {
+        let v4_wildcard = candidate("0.0.0.0:5353", None, false, true);
+        let v6_wildcard = candidate("[::]:5353", None, false, true);
+        let query4 = LocalSocket::udp(sa("127.0.0.1:5353"), None);
+        let query6 = LocalSocket::udp(sa("[::1]:5353"), None);
+
+        let chosen4 = choose_candidate([&v6_wildcard, &v4_wildcard], &query4, |row| row).unwrap();
+        assert_eq!(chosen4.local, sa("0.0.0.0:5353"));
+        let chosen6 = choose_candidate([&v4_wildcard, &v6_wildcard], &query6, |row| row).unwrap();
+        assert_eq!(chosen6.local, sa("[::]:5353"));
+
+        let v4_exact_ownerless = candidate("127.0.0.1:5353", None, false, false);
+        let chosen = choose_candidate([&v6_wildcard, &v4_exact_ownerless], &query4, |row| row).unwrap();
+        assert_eq!(chosen.local, sa("127.0.0.1:5353"));
+        assert!(!chosen.has_owner, "владелец чужого семейства не должен перехватывать запрос");
+
+        let v6_exact_ownerless = candidate("[::1]:5353", None, false, false);
+        let chosen = choose_candidate([&v4_wildcard, &v6_exact_ownerless], &query6, |row| row).unwrap();
+        assert_eq!(chosen.local, sa("[::1]:5353"));
+        assert!(!chosen.has_owner, "владелец чужого семейства не должен перехватывать запрос");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
     fn candidate_matching_normalizes_ipv4_mapped_ipv6() {
         let mapped_row = candidate("[::ffff:127.0.0.1]:40000", Some("[::ffff:127.0.0.1]:18080"), false, true);
         let query_v4 = LocalSocket::tcp(sa("127.0.0.1:40000"), Some(sa("127.0.0.1:18080")));

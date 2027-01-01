@@ -204,6 +204,92 @@ async fn linux_resolver_with_proc_root_resolves_sync_and_async() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn linux_resolver_udp_wildcard_respects_family_and_dual_stack_ambiguity() {
+    use bratsk_platform::LinuxProcessResolver;
+    use std::fs;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    fn v4(ip: Ipv4Addr, port: u16) -> String {
+        format!("{:08X}:{port:04X}", u32::from_ne_bytes(ip.octets()))
+    }
+
+    fn v6(ip: Ipv6Addr, port: u16) -> String {
+        let mut address = String::with_capacity(32);
+        for chunk in ip.octets().chunks_exact(4) {
+            let bytes: [u8; 4] = chunk.try_into().unwrap();
+            address.push_str(&format!("{:08X}", u32::from_ne_bytes(bytes)));
+        }
+        format!("{address}:{port:04X}")
+    }
+
+    fn row(sl: usize, local: &str, remote: &str, uid: u32, inode: u64) -> String {
+        format!(
+            "{sl:4}: {local} {remote} 07 00000000:00000000 00:00000000 00000000 {uid:5} 0 {inode} 1 0 0 0 0\n"
+        )
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("net")).unwrap();
+    let uid = fs::metadata(root).unwrap().uid();
+    let header =
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+    fs::write(
+        root.join("net").join("udp"),
+        format!(
+            "{header}{}{}",
+            row(0, &v4(Ipv4Addr::UNSPECIFIED, 5353), &v4(Ipv4Addr::UNSPECIFIED, 0), uid, 20001),
+            row(1, &v4(Ipv4Addr::UNSPECIFIED, 5354), &v4(Ipv4Addr::UNSPECIFIED, 0), uid, 20002),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("net").join("udp6"),
+        format!(
+            "{header}{}{}",
+            row(0, &v6(Ipv6Addr::UNSPECIFIED, 5353), &v6(Ipv6Addr::UNSPECIFIED, 0), uid, 20003),
+            row(1, &v6(Ipv6Addr::UNSPECIFIED, 5355), &v6(Ipv6Addr::UNSPECIFIED, 0), uid, 20004),
+        ),
+    )
+    .unwrap();
+    for (pid, inode, exe) in [
+        (4101u32, 20001u64, "/usr/bin/udp4-dual"),
+        (4102, 20002, "/usr/bin/udp4-only"),
+        (4103, 20003, "/usr/bin/udp6-dual"),
+        (4104, 20004, "/usr/bin/udp6-only"),
+    ] {
+        let pid_dir = root.join(pid.to_string());
+        fs::create_dir_all(pid_dir.join("fd")).unwrap();
+        symlink(format!("socket:[{inode}]"), pid_dir.join("fd").join("7")).unwrap();
+        symlink(exe, pid_dir.join("exe")).unwrap();
+    }
+
+    let resolver = LinuxProcessResolver::with_proc_root(root);
+    let v4_dual = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 5353);
+    let v6_dual = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 5353);
+    let mapped_dual = SocketAddr::new("::ffff:127.0.0.1".parse::<std::net::IpAddr>().unwrap(), 5353);
+    assert_eq!(resolver.resolve_udp(v4_dual, None).unwrap().pid, 4101);
+    assert_eq!(resolver.resolve_udp(v6_dual, None).unwrap().pid, 4103);
+    assert_eq!(resolver.resolve_udp(mapped_dual, None).unwrap().pid, 4101);
+
+    let v4_only = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 5354);
+    assert_eq!(resolver.resolve_udp(v4_only, None).unwrap().pid, 4102);
+    let v6_on_v4_only = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 5354);
+    assert_eq!(resolver.resolve_udp(v6_on_v4_only, None).unwrap_err().kind(), io::ErrorKind::NotFound);
+
+    let v4_on_v6_only = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 5355);
+    assert_eq!(
+        resolver.resolve_udp(v4_on_v6_only, None).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+        "IPv6 wildcard :: не приписывается IPv4-запросу при неопределённости dual-stack"
+    );
+    let v6_only = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 5355);
+    assert_eq!(resolver.resolve_udp(v6_only, None).unwrap().pid, 4104);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn linux_resolver_finds_current_process_for_real_tcp_and_udp_sockets() {
     use bratsk_platform::LinuxProcessResolver;
     use std::net::{TcpListener, TcpStream, UdpSocket};
