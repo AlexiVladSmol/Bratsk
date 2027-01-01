@@ -170,7 +170,7 @@ fn parse_proc_addr(text: &str, v6: bool) -> Option<SocketAddr> {
             return None;
         }
         let mut octets = [0u8; 16];
-        for (index, chunk) in address.as_bytes().chunks_exact(8).enumerate() {
+        for (index, chunk) in address.as_bytes().as_chunks::<8>().0.iter().enumerate() {
             let word = u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
             // /proc/net/* печатает каждый 32-битный блок в порядке байт хоста.
             octets[index * 4..index * 4 + 4].copy_from_slice(&word.to_ne_bytes());
