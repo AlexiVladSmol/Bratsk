@@ -522,17 +522,22 @@ fn main() -> eframe::Result {
     );
     match recovered {
         Ok(Some(r)) if r.is_clean() => {
+            let undone: Vec<String> = r.undone.iter().map(|item| engine.redact_text(item)).collect();
             warn!(
                 "прошлый сеанс завершился аварийно — системные настройки восстановлены: {}",
-                r.undone.join("; ")
+                undone.join("; ")
             )
         }
         Ok(Some(r)) => {
+            let undone: Vec<String> = r.undone.iter().map(|item| engine.redact_text(item)).collect();
             let failed: Vec<String> = r.failed.iter().map(|message| engine.redact_text(message)).collect();
-            warn!("восстановление после сбоя: откатано {:?}, ошибки {:?}", r.undone, failed);
+            warn!("восстановление после сбоя: откатано {:?}, ошибки {:?}", undone, failed);
         }
         Ok(None) => {}
-        Err(e) => warn!("проверка журнала изменений: {e}"),
+        Err(e) => {
+            let error = engine.redact_text(&e.to_string());
+            warn!("проверка журнала изменений: {error}");
+        }
     }
 
     let shutdown = Arc::new(app::ShutdownController::new(engine.clone()));

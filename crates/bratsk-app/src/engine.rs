@@ -105,6 +105,10 @@ struct State {
 struct RecoveryState {
     /// Последняя неразрешённая ошибка восстановления (текст для пользователя).
     failure: Option<String>,
+    /// Текст последней ошибки восстановления, сохраняемый и после успешного
+    /// устранения, чтобы интерфейс при `Recovered` снимал только своё
+    /// уведомление, а не постороннюю постоянную ошибку.
+    last_failure: Option<String>,
     retry_running: bool,
     retry_started: Option<Instant>,
     retry_timeout_reported: bool,
@@ -113,6 +117,11 @@ struct RecoveryState {
 }
 
 impl RecoveryState {
+    fn set_failure(&mut self, message: String) {
+        self.failure = Some(message.clone());
+        self.last_failure = Some(message);
+    }
+
     fn push_event(&mut self, event: RecoveryEvent) {
         const MAX_EVENTS: usize = 8;
         if self.events.len() >= MAX_EVENTS {
@@ -188,7 +197,7 @@ impl Shared {
     fn publish_recovery_failure(&self, message: String) {
         let message = self.redact(&message);
         let mut recovery = self.lock_recovery();
-        recovery.failure = Some(message.clone());
+        recovery.set_failure(message.clone());
         recovery.push_event(RecoveryEvent::Failed(message));
     }
 }
@@ -263,6 +272,9 @@ impl Engine {
             let mut recovery = self.shared.lock_recovery();
             if let Some(failure) = recovery.failure.as_mut() {
                 *failure = self.shared.redact(failure);
+            }
+            if let Some(last_failure) = recovery.last_failure.as_mut() {
+                *last_failure = self.shared.redact(last_failure);
             }
             for event in recovery.events.iter_mut() {
                 match event {
@@ -349,7 +361,7 @@ impl Engine {
                 }
                 Ok(Some(report)) => {
                     let message = self.shared.redact(&recovery_report_error(report));
-                    recovery.failure = Some(message.clone());
+                    recovery.set_failure(message.clone());
                     recovery.push_event(RecoveryEvent::Failed(message));
                 }
                 Ok(None) => {
@@ -357,7 +369,7 @@ impl Engine {
                 }
                 Err(e) => {
                     let message = self.shared.redact(&recovery_journal_error(e));
-                    recovery.failure = Some(message.clone());
+                    recovery.set_failure(message.clone());
                     recovery.push_event(RecoveryEvent::Unavailable(message));
                 }
             }
@@ -373,6 +385,13 @@ impl Engine {
     /// Текст последней неразрешённой ошибки восстановления системного прокси.
     pub fn recovery_failure(&self) -> Option<String> {
         self.shared.lock_recovery().failure.clone()
+    }
+
+    /// Текст последней ошибки восстановления, включая уже успешно
+    /// устранённые: по нему интерфейс отличает своё уведомление от других
+    /// постоянных ошибок при обработке события `Recovered`.
+    pub fn last_recovery_failure(&self) -> Option<String> {
+        self.shared.lock_recovery().last_failure.clone()
     }
 
     /// Выполняется ли сейчас фоновая попытка восстановления системного прокси.
@@ -396,7 +415,7 @@ impl Engine {
                          операция продолжается, журнал сохранён для повтора",
                         RECOVERY_RETRY_TIMEOUT
                     );
-                    recovery.failure = Some(message.clone());
+                    recovery.set_failure(message.clone());
                     recovery.push_event(RecoveryEvent::TimedOut(message));
                 }
             }
@@ -411,13 +430,12 @@ impl Engine {
     /// Если движок активен, операция недоступна и возвращается причина.
     pub fn start_recovery_retry(&self) -> Result<(), String> {
         {
+            // Единый порядок замков со `start_with_policy`: state → recovery.
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut recovery = self.shared.lock_recovery();
             if state.status.is_active() || state.active.is_some() {
                 return Err("Повтор отката недоступен: Bratsk ещё запущен или останавливается".into());
             }
-        }
-        {
-            let mut recovery = self.shared.lock_recovery();
             if recovery.retry_running {
                 return Ok(());
             }
@@ -445,7 +463,7 @@ impl Engine {
             recovery.retry_running = false;
             recovery.retry_started = None;
             recovery.retry_timeout_reported = false;
-            recovery.failure = Some(message.clone());
+            recovery.set_failure(message.clone());
             recovery.push_event(RecoveryEvent::Unavailable(message.clone()));
             return Err(message);
         }
@@ -477,23 +495,30 @@ impl Engine {
         if !settings.mode.available() {
             return Err(format!("режим «{}» появится на следующих этапах", settings.mode.label()));
         }
-        if self.shared.lock_recovery().retry_running {
-            return Err("идёт восстановление системного прокси — повторите запуск после завершения".into());
-        }
         let token = CancellationToken::new();
         let (done_tx, _) = watch::channel(false);
-        let mut st = self.shared.state.lock().unwrap();
-        if st.status.is_active() || st.active.is_some() {
-            return Err("уже запущено".into());
-        }
-        // Общая политика адресов до открытия слушателя и изменений ОС.
-        check_listen_policy(settings.listen, allow_external).map_err(|e| e.to_string())?;
-        let id = st.next_id;
-        st.next_id = st.next_id.wrapping_add(1);
-        st.status = Status::Starting;
-        st.stats = None;
-        st.speed = SpeedMeter::default();
-        st.active = Some(ActiveRun { id, cancel: token.clone(), done: done_tx.clone() });
+        let id = {
+            // Единый порядок замков с `start_recovery_retry`: state → recovery.
+            let mut st = self.shared.state.lock().unwrap();
+            let recovery = self.shared.lock_recovery();
+            if recovery.retry_running {
+                return Err(
+                    "идёт восстановление системного прокси — повторите запуск после завершения".into()
+                );
+            }
+            if st.status.is_active() || st.active.is_some() {
+                return Err("уже запущено".into());
+            }
+            // Общая политика адресов до открытия слушателя и изменений ОС.
+            check_listen_policy(settings.listen, allow_external).map_err(|e| e.to_string())?;
+            let id = st.next_id;
+            st.next_id = st.next_id.wrapping_add(1);
+            st.status = Status::Starting;
+            st.stats = None;
+            st.speed = SpeedMeter::default();
+            st.active = Some(ActiveRun { id, cancel: token.clone(), done: done_tx.clone() });
+            id
+        };
         let job = Job {
             shared: self.shared.clone(),
             id,
@@ -677,16 +702,22 @@ fn apply_recovery_retry_result(shared: &Shared, result: Result<Option<RecoveryRe
         }
     };
     {
+        // Единый порядок замков с запуском и повтором: state → recovery.
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut recovery = shared.lock_recovery();
         recovery.retry_running = false;
         recovery.retry_started = None;
         recovery.retry_timeout_reported = false;
-        recovery.failure = failure;
+        match failure {
+            Some(message) => recovery.set_failure(message),
+            None => recovery.failure = None,
+        }
         recovery.push_event(event);
-    }
-    if restored {
-        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.status.is_active() && state.active.is_none() && matches!(state.status, Status::Failed(_)) {
+        if restored
+            && !state.status.is_active()
+            && state.active.is_none()
+            && matches!(state.status, Status::Failed(_))
+        {
             state.status = Status::Stopped;
         }
     }

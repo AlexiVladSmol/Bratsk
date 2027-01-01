@@ -647,6 +647,11 @@ impl BratskApp {
 
     fn notify(&mut self, text: impl Into<String>, is_error: bool) {
         self.sync_redaction_to_engine();
+        // Информационное сообщение не затирает постоянную ошибку: она
+        // закрывается только вручную или снимается своим событием восстановления.
+        if !is_error && self.notice.as_ref().is_some_and(|(_, is_error, _)| *is_error) {
+            return;
+        }
         let text = text.into();
         let text = self.redact_notice_text(&text);
         self.notice = Some((text, is_error, Instant::now()));
@@ -665,7 +670,16 @@ impl BratskApp {
                             undone.iter().map(|item| self.redact_notice_text(item)).collect();
                         info!("системный прокси восстановлен: {}", undone.join("; "));
                     }
-                    self.notice = None;
+                    // Успешное восстановление снимает только уведомление о
+                    // своей ошибке, сохраняя постороннюю постоянную ошибку
+                    // (например, сбой сохранения настроек).
+                    let recovery_notice = match (&self.notice, self.engine.last_recovery_failure()) {
+                        (Some((text, true, _)), Some(last)) => self.redact_notice_text(text) == last,
+                        _ => false,
+                    };
+                    if recovery_notice {
+                        self.notice = None;
+                    }
                 }
                 RecoveryEvent::Failed(message) | RecoveryEvent::Unavailable(message) => {
                     let message = self.redact_notice_text(&message);
