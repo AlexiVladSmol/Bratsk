@@ -323,3 +323,157 @@ pub(crate) fn socket_label(socket: &LocalSocket) -> String {
         None => format!("{} {}", socket.protocol.label(), socket.local),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn sa(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn local_socket_and_process_info_helpers() {
+        let local = sa("127.0.0.1:40000");
+        let remote = sa("127.0.0.1:18080");
+        let tcp = LocalSocket::tcp(local, Some(remote));
+        assert_eq!(tcp.protocol, SocketProtocol::Tcp);
+        assert_eq!(tcp.local, local);
+        assert_eq!(tcp.remote, Some(remote));
+
+        let udp = LocalSocket::udp(local, None);
+        assert_eq!(udp.protocol, SocketProtocol::Udp);
+        assert_eq!(udp.local, local);
+        assert_eq!(udp.remote, None);
+
+        let explicit = LocalSocket::new(SocketProtocol::Udp, local, Some(remote));
+        assert_eq!(explicit.protocol, SocketProtocol::Udp);
+        assert_eq!(explicit.local, local);
+        assert_eq!(explicit.remote, Some(remote));
+
+        let info = ProcessInfo { pid: 4242, path: PathBuf::from("/usr/bin/firefox") };
+        assert_eq!(info.name(), Some("firefox"));
+        assert_eq!(info.executable(), Path::new("/usr/bin/firefox"));
+        assert_eq!(ProcessInfo { pid: 1, path: PathBuf::from("/") }.name(), None);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn normalization_merges_only_ipv4_mapped_ipv6() {
+        let v4: IpAddr = Ipv4Addr::new(192, 0, 2, 5).into();
+        let mapped: IpAddr = "::ffff:192.0.2.5".parse().unwrap();
+        let unspecified_v6: IpAddr = "::".parse().unwrap();
+        assert_eq!(normalize_ip(mapped), v4);
+        assert_eq!(normalize_ip(v4), v4);
+        assert_eq!(normalize_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)), IpAddr::V6(Ipv6Addr::LOCALHOST));
+
+        let compatible: IpAddr = "::192.0.2.5".parse().unwrap();
+        assert_eq!(normalize_ip(compatible), compatible);
+        assert_eq!(normalize_ip(unspecified_v6), unspecified_v6);
+        let mapped_zero: IpAddr = "::ffff:0.0.0.0".parse().unwrap();
+        assert_ne!(normalize_ip(mapped_zero), unspecified_v6);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn endpoint_matching_handles_mapped_ipv6_and_ports() {
+        assert!(endpoint_eq(sa("192.0.2.5:3128"), sa("[::ffff:192.0.2.5]:3128")));
+        assert!(endpoint_eq(sa("[::ffff:192.0.2.5]:3128"), sa("192.0.2.5:3128")));
+        assert!(!endpoint_eq(sa("192.0.2.5:3128"), sa("[::ffff:192.0.2.5]:3129")));
+        assert!(!endpoint_eq(sa("127.0.0.1:3128"), sa("[::1]:3128")));
+        assert!(!endpoint_eq(sa("192.0.2.5:3128"), sa("[::c000:205]:3128")));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn wildcard_endpoint_requires_unspecified_address_and_zero_port() {
+        assert!(is_wildcard_endpoint(sa("0.0.0.0:0")));
+        assert!(is_wildcard_endpoint(sa("[::]:0")));
+        assert!(is_wildcard_endpoint(sa("[::ffff:0.0.0.0]:0")));
+        assert!(!is_wildcard_endpoint(sa("0.0.0.0:53")));
+        assert!(!is_wildcard_endpoint(sa("[::]:53")));
+        assert!(!is_wildcard_endpoint(sa("127.0.0.1:0")));
+        assert!(!is_wildcard_endpoint(sa("[::1]:0")));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn candidate(local: &str, remote: Option<&str>, listening: bool, has_owner: bool) -> RowCandidate {
+        RowCandidate { local: sa(local), remote: remote.map(sa), listening, has_owner }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn tcp_listener_and_wrong_remote_are_rejected() {
+        let listener = candidate("0.0.0.0:18080", None, true, true);
+        let listener_query = LocalSocket::tcp(sa("0.0.0.0:18080"), None);
+        assert!(choose_candidate([&listener], &listener_query, |row| row).is_none());
+
+        let client_query = LocalSocket::tcp(sa("127.0.0.1:40000"), Some(sa("127.0.0.1:18080")));
+        assert!(choose_candidate([&listener], &client_query, |row| row).is_none());
+
+        let established = candidate("127.0.0.1:40000", Some("127.0.0.1:18080"), false, true);
+        let wrong_remote = LocalSocket::tcp(sa("127.0.0.1:40000"), Some(sa("127.0.0.1:18081")));
+        assert!(choose_candidate([&established], &wrong_remote, |row| row).is_none());
+        assert!(choose_candidate([&established], &client_query, |row| row).is_some());
+
+        let local_only = LocalSocket::new(SocketProtocol::Tcp, sa("127.0.0.1:40000"), None);
+        assert!(choose_candidate([&established], &local_only, |row| row).is_some());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn owner_row_wins_over_more_exact_ownerless_row() {
+        let ownerless = candidate("127.0.0.1:40000", Some("127.0.0.1:18080"), false, false);
+        let owner = candidate("127.0.0.1:40000", Some("127.0.0.1:18080"), false, true);
+        let query = LocalSocket::tcp(sa("127.0.0.1:40000"), Some(sa("127.0.0.1:18080")));
+        let chosen = choose_candidate([&ownerless, &owner], &query, |row| row).unwrap();
+        assert!(chosen.has_owner);
+
+        let ownerless_exact = candidate("127.0.0.1:5355", None, false, false);
+        let owner_wildcard = candidate("0.0.0.0:5355", None, false, true);
+        let udp_query = LocalSocket::udp(sa("127.0.0.1:5355"), None);
+        let chosen = choose_candidate([&ownerless_exact, &owner_wildcard], &udp_query, |row| row).unwrap();
+        assert!(chosen.has_owner, "владелец важнее степени совпадения адресов");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn udp_candidates_match_connected_and_wildcard_sockets() {
+        let unconnected = candidate("127.0.0.1:5353", None, false, true);
+        let connected = candidate("127.0.0.1:5353", Some("127.0.0.1:9000"), false, true);
+        let query_connected = LocalSocket::udp(sa("127.0.0.1:5353"), Some(sa("127.0.0.1:9000")));
+        let chosen = choose_candidate([&unconnected, &connected], &query_connected, |row| row).unwrap();
+        assert_eq!(chosen.remote, Some(sa("127.0.0.1:9000")));
+
+        let other_remote = LocalSocket::udp(sa("127.0.0.1:5353"), Some(sa("127.0.0.1:9001")));
+        let chosen = choose_candidate([&unconnected, &connected], &other_remote, |row| row).unwrap();
+        assert_eq!(chosen.remote, None);
+        assert!(choose_candidate([&connected], &other_remote, |row| row).is_none());
+
+        let wildcard = candidate("0.0.0.0:5353", None, false, true);
+        let exact = candidate("127.0.0.1:5353", None, false, true);
+        let query_local = LocalSocket::udp(sa("127.0.0.1:5353"), None);
+        let chosen = choose_candidate([&wildcard, &exact], &query_local, |row| row).unwrap();
+        assert_eq!(chosen.local, sa("127.0.0.1:5353"));
+
+        let wildcard6 = candidate("[::]:5353", None, false, true);
+        let query6 = LocalSocket::udp(sa("[::1]:5353"), None);
+        assert!(choose_candidate([&wildcard6], &query6, |row| row).is_some());
+        let query6_wrong_port = LocalSocket::udp(sa("[::1]:5354"), None);
+        assert!(choose_candidate([&wildcard6], &query6_wrong_port, |row| row).is_none());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn candidate_matching_normalizes_ipv4_mapped_ipv6() {
+        let mapped_row = candidate("[::ffff:127.0.0.1]:40000", Some("[::ffff:127.0.0.1]:18080"), false, true);
+        let query_v4 = LocalSocket::tcp(sa("127.0.0.1:40000"), Some(sa("127.0.0.1:18080")));
+        assert!(choose_candidate([&mapped_row], &query_v4, |row| row).is_some());
+
+        let v4_row = candidate("127.0.0.1:40000", Some("127.0.0.1:18080"), false, true);
+        let query_mapped =
+            LocalSocket::tcp(sa("[::ffff:127.0.0.1]:40000"), Some(sa("[::ffff:127.0.0.1]:18080")));
+        assert!(choose_candidate([&v4_row], &query_mapped, |row| row).is_some());
+    }
+}

@@ -363,3 +363,303 @@ fn win32_error(code: u32, what: &str) -> io::Error {
 fn invalid_table() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "некорректная таблица сокетов ОС")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ipv4, parse_tcp_table, parse_udp_table, port, process_error, process_image_path, table_entries,
+        win32_error, TableBuffer,
+    };
+    use std::io;
+    use std::mem::{offset_of, size_of};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_FOUND,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        MIB_TCP_STATE_CLOSED, MIB_TCP_STATE_DELETE_TCB, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_LISTEN,
+        MIB_TCP_STATE_TIME_WAIT, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
+        MIB_UDPTABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    fn sa(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn table_buffer(bytes: Vec<u8>) -> TableBuffer {
+        let len = bytes.len();
+        let mut padded = bytes;
+        padded.resize(len.next_multiple_of(4), 0);
+        let words =
+            padded.chunks_exact(4).map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap())).collect();
+        TableBuffer { words, bytes: len }
+    }
+
+    fn table_with_rows(rows: impl IntoIterator<Item = Vec<u8>>) -> TableBuffer {
+        let rows: Vec<Vec<u8>> = rows.into_iter().collect();
+        let count = u32::try_from(rows.len()).unwrap();
+        let mut bytes = count.to_ne_bytes().to_vec();
+        for row in rows {
+            bytes.extend_from_slice(&row);
+        }
+        table_buffer(bytes)
+    }
+
+    fn addr_v4(ip: Ipv4Addr) -> u32 {
+        u32::from_ne_bytes(ip.octets())
+    }
+
+    fn port_raw(port: u16) -> u32 {
+        u32::from(port.to_be())
+    }
+
+    fn tcp4_row(state: u32, local: (Ipv4Addr, u16), remote: (Ipv4Addr, u16), pid: u32) -> Vec<u8> {
+        let mut row = Vec::with_capacity(size_of::<MIB_TCPROW_OWNER_PID>());
+        row.extend_from_slice(&state.to_ne_bytes());
+        row.extend_from_slice(&addr_v4(local.0).to_ne_bytes());
+        row.extend_from_slice(&port_raw(local.1).to_ne_bytes());
+        row.extend_from_slice(&addr_v4(remote.0).to_ne_bytes());
+        row.extend_from_slice(&port_raw(remote.1).to_ne_bytes());
+        row.extend_from_slice(&pid.to_ne_bytes());
+        assert_eq!(row.len(), size_of::<MIB_TCPROW_OWNER_PID>());
+        row
+    }
+
+    fn tcp6_row(state: u32, local: (Ipv6Addr, u16), remote: (Ipv6Addr, u16), pid: u32) -> Vec<u8> {
+        let mut row = Vec::with_capacity(size_of::<MIB_TCP6ROW_OWNER_PID>());
+        row.extend_from_slice(&local.0.octets());
+        row.extend_from_slice(&0u32.to_ne_bytes());
+        row.extend_from_slice(&port_raw(local.1).to_ne_bytes());
+        row.extend_from_slice(&remote.0.octets());
+        row.extend_from_slice(&0u32.to_ne_bytes());
+        row.extend_from_slice(&port_raw(remote.1).to_ne_bytes());
+        row.extend_from_slice(&state.to_ne_bytes());
+        row.extend_from_slice(&pid.to_ne_bytes());
+        assert_eq!(row.len(), size_of::<MIB_TCP6ROW_OWNER_PID>());
+        row
+    }
+
+    fn udp4_row(local: (Ipv4Addr, u16), pid: u32) -> Vec<u8> {
+        let mut row = Vec::with_capacity(size_of::<MIB_UDPROW_OWNER_PID>());
+        row.extend_from_slice(&addr_v4(local.0).to_ne_bytes());
+        row.extend_from_slice(&port_raw(local.1).to_ne_bytes());
+        row.extend_from_slice(&pid.to_ne_bytes());
+        assert_eq!(row.len(), size_of::<MIB_UDPROW_OWNER_PID>());
+        row
+    }
+
+    fn udp6_row(local: (Ipv6Addr, u16), pid: u32) -> Vec<u8> {
+        let mut row = Vec::with_capacity(size_of::<MIB_UDP6ROW_OWNER_PID>());
+        row.extend_from_slice(&local.0.octets());
+        row.extend_from_slice(&0u32.to_ne_bytes());
+        row.extend_from_slice(&port_raw(local.1).to_ne_bytes());
+        row.extend_from_slice(&pid.to_ne_bytes());
+        assert_eq!(row.len(), size_of::<MIB_UDP6ROW_OWNER_PID>());
+        row
+    }
+
+    #[test]
+    fn table_layouts_match_raw_row_encodings() {
+        assert_eq!(size_of::<MIB_TCPROW_OWNER_PID>(), 24);
+        assert_eq!(size_of::<MIB_TCP6ROW_OWNER_PID>(), 56);
+        assert_eq!(size_of::<MIB_UDPROW_OWNER_PID>(), 12);
+        assert_eq!(size_of::<MIB_UDP6ROW_OWNER_PID>(), 28);
+        assert_eq!(offset_of!(MIB_TCPTABLE_OWNER_PID, table), 4);
+        assert_eq!(offset_of!(MIB_TCP6TABLE_OWNER_PID, table), 4);
+        assert_eq!(offset_of!(MIB_UDPTABLE_OWNER_PID, table), 4);
+        assert_eq!(offset_of!(MIB_UDP6TABLE_OWNER_PID, table), 4);
+    }
+
+    #[test]
+    fn parses_ipv4_tcp_rows_and_filters_closed_states() {
+        let established = tcp4_row(
+            MIB_TCP_STATE_ESTAB as u32,
+            (Ipv4Addr::new(127, 0, 0, 1), 40000),
+            (Ipv4Addr::new(127, 0, 0, 1), 18080),
+            111,
+        );
+        let listening = tcp4_row(
+            MIB_TCP_STATE_LISTEN as u32,
+            (Ipv4Addr::UNSPECIFIED, 18080),
+            (Ipv4Addr::UNSPECIFIED, 0),
+            222,
+        );
+        let closed = tcp4_row(
+            MIB_TCP_STATE_CLOSED as u32,
+            (Ipv4Addr::new(127, 0, 0, 1), 40001),
+            (Ipv4Addr::new(127, 0, 0, 1), 18080),
+            333,
+        );
+        let time_wait = tcp4_row(
+            MIB_TCP_STATE_TIME_WAIT as u32,
+            (Ipv4Addr::new(127, 0, 0, 1), 40002),
+            (Ipv4Addr::new(127, 0, 0, 1), 18080),
+            444,
+        );
+        let delete_tcb = tcp4_row(
+            MIB_TCP_STATE_DELETE_TCB as u32,
+            (Ipv4Addr::new(127, 0, 0, 1), 40003),
+            (Ipv4Addr::new(127, 0, 0, 1), 18080),
+            555,
+        );
+        let ownerless = tcp4_row(
+            MIB_TCP_STATE_ESTAB as u32,
+            (Ipv4Addr::new(127, 0, 0, 1), 40004),
+            (Ipv4Addr::new(127, 0, 0, 1), 18080),
+            0,
+        );
+        let table = table_with_rows([established, listening, closed, time_wait, delete_tcb, ownerless]);
+        let mut rows = Vec::new();
+        parse_tcp_table(AF_INET, &table, &mut rows).unwrap();
+        assert_eq!(rows.len(), 3, "CLOSED/TIME_WAIT/DELETE_TCB должны отбрасываться");
+        assert_eq!(rows[0].candidate.local, sa("127.0.0.1:40000"));
+        assert_eq!(rows[0].candidate.remote, Some(sa("127.0.0.1:18080")));
+        assert!(!rows[0].candidate.listening);
+        assert!(rows[0].candidate.has_owner);
+        assert_eq!(rows[0].pid, 111);
+
+        assert_eq!(rows[1].candidate.local, sa("0.0.0.0:18080"));
+        assert_eq!(rows[1].candidate.remote, None);
+        assert!(rows[1].candidate.listening);
+        assert_eq!(rows[1].pid, 222);
+
+        assert!(!rows[2].candidate.has_owner);
+        assert_eq!(rows[2].pid, 0);
+    }
+
+    #[test]
+    fn parses_ipv6_tcp_rows_including_mapped_addresses() {
+        let row = tcp6_row(
+            MIB_TCP_STATE_ESTAB as u32,
+            ("::1".parse().unwrap(), 40001),
+            ("::ffff:127.0.0.1".parse().unwrap(), 18080),
+            333,
+        );
+        let listener = tcp6_row(
+            MIB_TCP_STATE_LISTEN as u32,
+            ("::".parse().unwrap(), 18081),
+            ("::".parse().unwrap(), 0),
+            444,
+        );
+        let table = table_with_rows([row, listener]);
+        let mut rows = Vec::new();
+        parse_tcp_table(AF_INET6, &table, &mut rows).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].candidate.local, sa("[::1]:40001"));
+        assert_eq!(rows[0].candidate.remote, Some(sa("[::ffff:127.0.0.1]:18080")));
+        assert!(!rows[0].candidate.listening);
+        assert_eq!(rows[0].pid, 333);
+        assert_eq!(rows[1].candidate.local, sa("[::]:18081"));
+        assert_eq!(rows[1].candidate.remote, None);
+        assert!(rows[1].candidate.listening);
+        assert_eq!(rows[1].pid, 444);
+    }
+
+    #[test]
+    fn parses_udp_rows_for_both_families() {
+        let table4 = table_with_rows([
+            udp4_row((Ipv4Addr::UNSPECIFIED, 5353), 555),
+            udp4_row((Ipv4Addr::new(127, 0, 0, 1), 5354), 0),
+        ]);
+        let mut rows4 = Vec::new();
+        parse_udp_table(AF_INET, &table4, &mut rows4).unwrap();
+        assert_eq!(rows4.len(), 2);
+        assert_eq!(rows4[0].candidate.local, sa("0.0.0.0:5353"));
+        assert_eq!(rows4[0].candidate.remote, None);
+        assert!(!rows4[0].candidate.listening);
+        assert!(rows4[0].candidate.has_owner);
+        assert_eq!(rows4[0].pid, 555);
+        assert!(!rows4[1].candidate.has_owner);
+        assert_eq!(rows4[1].pid, 0);
+
+        let table6 = table_with_rows([udp6_row(("::".parse().unwrap(), 5356), 666)]);
+        let mut rows6 = Vec::new();
+        parse_udp_table(AF_INET6, &table6, &mut rows6).unwrap();
+        assert_eq!(rows6.len(), 1);
+        assert_eq!(rows6[0].candidate.local, sa("[::]:5356"));
+        assert_eq!(rows6[0].candidate.remote, None);
+        assert!(!rows6[0].candidate.listening);
+        assert!(rows6[0].candidate.has_owner);
+        assert_eq!(rows6[0].pid, 666);
+    }
+
+    fn table_error<T>(result: io::Result<Vec<T>>) -> io::Error {
+        match result {
+            Ok(_) => panic!("ожидалась ошибка разбора таблицы"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn table_entries_rejects_truncated_and_invalid_tables() {
+        let empty = TableBuffer { words: Vec::new(), bytes: 0 };
+        assert!(table_entries::<MIB_TCPROW_OWNER_PID>(&empty, 4).unwrap().is_empty());
+        let short = TableBuffer { words: vec![0], bytes: 2 };
+        assert_eq!(
+            table_error(table_entries::<MIB_TCPROW_OWNER_PID>(&short, 4)).kind(),
+            io::ErrorKind::InvalidData
+        );
+        let empty_header = table_buffer(0u32.to_ne_bytes().to_vec());
+        assert!(table_entries::<MIB_TCPROW_OWNER_PID>(&empty_header, 4).unwrap().is_empty());
+        let truncated = table_buffer(1u32.to_ne_bytes().to_vec());
+        assert_eq!(
+            table_error(table_entries::<MIB_TCPROW_OWNER_PID>(&truncated, 4)).kind(),
+            io::ErrorKind::InvalidData
+        );
+        let wrong_size = TableBuffer { words: vec![1, 0], bytes: 8 };
+        assert_eq!(
+            table_error(table_entries::<MIB_TCPROW_OWNER_PID>(&wrong_size, 4)).kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn network_order_helpers_roundtrip() {
+        let ip = Ipv4Addr::new(192, 0, 2, 5);
+        assert_eq!(ipv4(u32::from_ne_bytes(ip.octets())), IpAddr::V4(ip));
+        for value in [0u16, 1, 80, 3128, 65535] {
+            assert_eq!(port(port_raw(value)), value);
+        }
+    }
+
+    #[test]
+    fn os_error_mapping_is_explicit() {
+        assert_eq!(
+            win32_error(ERROR_ACCESS_DENIED, "GetExtendedTcpTable").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(win32_error(ERROR_NOT_FOUND, "GetExtendedTcpTable").kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            win32_error(ERROR_INVALID_PARAMETER, "GetExtendedTcpTable").kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(win32_error(ERROR_INVALID_HANDLE, "GetExtendedTcpTable").kind(), io::ErrorKind::NotFound);
+        let expected_other = io::Error::from_raw_os_error(ERROR_INSUFFICIENT_BUFFER as i32).kind();
+        assert_eq!(win32_error(ERROR_INSUFFICIENT_BUFFER, "GetExtendedTcpTable").kind(), expected_other);
+
+        let denied =
+            process_error(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32), "OpenProcess", 7);
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert!(denied.to_string().contains("PID 7"), "сообщение: {denied}");
+        for code in [ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND] {
+            let error =
+                process_error(io::Error::from_raw_os_error(code as i32), "QueryFullProcessImageNameW", 9);
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert!(error.to_string().contains("PID 9"), "сообщение: {error}");
+        }
+        let other_code = ERROR_INSUFFICIENT_BUFFER as i32;
+        let other = process_error(io::Error::from_raw_os_error(other_code), "OpenProcess", 11);
+        assert_eq!(other.kind(), io::Error::from_raw_os_error(other_code).kind());
+        assert!(other.to_string().contains("PID 11"), "сообщение: {other}");
+    }
+
+    #[test]
+    fn process_image_path_rejects_pid_zero() {
+        let error = process_image_path(0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("PID 0"), "сообщение: {error}");
+    }
+}

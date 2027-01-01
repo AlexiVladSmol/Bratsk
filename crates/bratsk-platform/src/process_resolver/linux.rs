@@ -335,3 +335,570 @@ fn current_euid() -> u32 {
     // только возвращает эффективный идентификатор пользователя.
     unsafe { libc::geteuid() }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process_resolver::ProcessResolver;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use tempfile::TempDir;
+
+    const HEADER: &str =
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+    const TAIL: &str = "00000000:00000000 00:00000000 00000000";
+
+    struct FakeProc {
+        dir: TempDir,
+        uid: u32,
+    }
+
+    impl FakeProc {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("net")).unwrap();
+            let uid = fs::metadata(dir.path()).unwrap().uid();
+            Self { dir, uid }
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn write_table(&self, name: &str, text: &str) {
+            fs::write(self.root().join("net").join(name), text).unwrap();
+        }
+
+        fn resolver(&self) -> LinuxProcessResolver {
+            LinuxProcessResolver::with_proc_root(self.root())
+        }
+
+        fn add_named_process(&self, name: &str, inode: u64, exe: &str) -> PathBuf {
+            let dir = self.root().join(name);
+            fs::create_dir_all(dir.join("fd")).unwrap();
+            symlink(format!("socket:[{inode}]"), dir.join("fd").join("7")).unwrap();
+            symlink(exe, dir.join("exe")).unwrap();
+            dir
+        }
+
+        fn add_process(&self, pid: u32, inode: u64, exe: &str) -> PathBuf {
+            self.add_named_process(&pid.to_string(), inode, exe)
+        }
+
+        fn add_fd_only(&self, pid: u32, inode: u64) -> PathBuf {
+            let dir = self.root().join(pid.to_string());
+            fs::create_dir_all(dir.join("fd")).unwrap();
+            symlink(format!("socket:[{inode}]"), dir.join("fd").join("7")).unwrap();
+            dir
+        }
+    }
+
+    fn v4(ip: &str, port: u16) -> String {
+        let ip: Ipv4Addr = ip.parse().unwrap();
+        format!("{:08X}:{port:04X}", u32::from_ne_bytes(ip.octets()))
+    }
+
+    fn v6(ip: &str, port: u16) -> String {
+        let ip: Ipv6Addr = ip.parse().unwrap();
+        let mut address = String::with_capacity(32);
+        for chunk in ip.octets().chunks_exact(4) {
+            let bytes: [u8; 4] = chunk.try_into().unwrap();
+            address.push_str(&format!("{:08X}", u32::from_ne_bytes(bytes)));
+        }
+        format!("{address}:{port:04X}")
+    }
+
+    fn table_row(sl: usize, local: &str, remote: &str, state: &str, uid: u32, inode: u64) -> String {
+        format!("{sl:4}: {local} {remote} {state} {TAIL} {uid:5} 0 {inode} 1 0 0 0 0\n",)
+    }
+
+    fn sa(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn tcp(local: &str, remote: &str) -> LocalSocket {
+        LocalSocket::tcp(sa(local), Some(sa(remote)))
+    }
+
+    fn assert_kind(result: io::Result<ProcessInfo>, expected: io::ErrorKind) -> io::Error {
+        let error = result.expect_err("ожидалась ошибка резолвера");
+        assert_eq!(error.kind(), expected, "неожиданная ошибка: {error}");
+        error
+    }
+
+    #[test]
+    fn resolves_ipv4_tcp_client() {
+        let proc = FakeProc::new();
+        let local = v4("127.0.0.1", 40000);
+        let remote = v4("127.0.0.1", 18080);
+        proc.write_table("tcp", &format!("{HEADER}{}", table_row(0, &local, &remote, "01", proc.uid, 12345)));
+        proc.add_process(2222, 12345, "/usr/bin/client");
+        let resolver = proc.resolver();
+        let expected = ProcessInfo { pid: 2222, path: PathBuf::from("/usr/bin/client") };
+        assert_eq!(resolver.resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")).unwrap(), expected);
+        assert_eq!(
+            resolver.resolve_tcp(sa("127.0.0.1:40000"), Some(sa("127.0.0.1:18080"))).unwrap(),
+            expected
+        );
+        assert_eq!(resolver.resolve_local(SocketProtocol::Tcp, sa("127.0.0.1:40000")).unwrap(), expected);
+    }
+
+    #[test]
+    fn resolves_ipv6_tcp_client() {
+        let proc = FakeProc::new();
+        let local = v6("::1", 40001);
+        let remote = v6("::1", 18080);
+        proc.write_table(
+            "tcp6",
+            &format!("{HEADER}{}", table_row(0, &local, &remote, "01", proc.uid, 12346)),
+        );
+        proc.add_process(2223, 12346, "/opt/app/client6");
+        assert_eq!(
+            proc.resolver().resolve(&tcp("[::1]:40001", "[::1]:18080")).unwrap(),
+            ProcessInfo { pid: 2223, path: PathBuf::from("/opt/app/client6") }
+        );
+    }
+
+    #[test]
+    fn matches_ipv4_mapped_ipv6_addresses() {
+        let proc = FakeProc::new();
+        let mapped_local = v6("::ffff:127.0.0.1", 40002);
+        let mapped_remote = v6("::ffff:127.0.0.1", 18080);
+        proc.write_table(
+            "tcp6",
+            &format!("{HEADER}{}", table_row(0, &mapped_local, &mapped_remote, "01", proc.uid, 12347)),
+        );
+        proc.add_process(2224, 12347, "/usr/bin/mapped");
+        let resolver = proc.resolver();
+        assert_eq!(resolver.resolve(&tcp("127.0.0.1:40002", "127.0.0.1:18080")).unwrap().pid, 2224);
+
+        let v4_local = v4("127.0.0.1", 40003);
+        let v4_remote = v4("127.0.0.1", 18080);
+        proc.write_table(
+            "tcp",
+            &format!("{HEADER}{}", table_row(0, &v4_local, &v4_remote, "01", proc.uid, 12348)),
+        );
+        proc.add_process(2225, 12348, "/usr/bin/v4row");
+        assert_eq!(
+            resolver.resolve(&tcp("[::ffff:127.0.0.1]:40003", "[::ffff:127.0.0.1]:18080")).unwrap().pid,
+            2225
+        );
+    }
+
+    #[test]
+    fn resolves_udp_wildcard_ipv4_and_ipv6() {
+        let proc = FakeProc::new();
+        let table = format!(
+            "{HEADER}{}{}{}",
+            table_row(0, &v4("0.0.0.0", 5353), &v4("0.0.0.0", 0), "07", proc.uid, 13001),
+            table_row(1, &v4("0.0.0.0", 5355), &v4("0.0.0.0", 0), "07", proc.uid, 13003),
+            table_row(2, &v4("127.0.0.1", 5355), &v4("0.0.0.0", 0), "07", proc.uid, 13004),
+        );
+        proc.write_table("udp", &table);
+        proc.write_table(
+            "udp6",
+            &format!("{HEADER}{}", table_row(0, &v6("::", 5356), &v6("::", 0), "07", proc.uid, 13002)),
+        );
+        proc.add_process(3001, 13001, "/usr/bin/dns4");
+        proc.add_process(3003, 13003, "/usr/bin/wild");
+        proc.add_process(3004, 13004, "/usr/bin/exact");
+        proc.add_process(3002, 13002, "/usr/bin/dns6");
+        let resolver = proc.resolver();
+        assert_eq!(resolver.resolve_udp(sa("127.0.0.1:5353"), None).unwrap().pid, 3001);
+        assert_eq!(
+            resolver.resolve_udp(sa("127.0.0.1:5355"), None).unwrap().pid,
+            3004,
+            "точный локальный адрес важнее wildcard того же порта"
+        );
+        assert_eq!(
+            resolver.resolve_udp(sa("[::1]:5356"), None).unwrap().pid,
+            3002,
+            "IPv6 wildcard матчится по порту"
+        );
+        assert_kind(resolver.resolve_udp(sa("127.0.0.1:5354"), None), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn udp_connected_prefers_remote_and_accepts_unconnected_sendto() {
+        let proc = FakeProc::new();
+        let local = v4("127.0.0.1", 5356);
+        let table = format!(
+            "{HEADER}{}{}{}",
+            table_row(0, &local, &v4("0.0.0.0", 0), "07", proc.uid, 13103),
+            table_row(1, &local, &v4("127.0.0.1", 9000), "01", proc.uid, 13101),
+            table_row(2, &local, &v4("127.0.0.1", 9001), "01", proc.uid, 13102),
+        );
+        proc.write_table("udp", &table);
+        proc.add_process(3101, 13101, "/usr/bin/udp9000");
+        proc.add_process(3102, 13102, "/usr/bin/udp9001");
+        proc.add_process(3103, 13103, "/usr/bin/udp-sendto");
+        let resolver = proc.resolver();
+        assert_eq!(
+            resolver.resolve_udp(sa("127.0.0.1:5356"), Some(sa("127.0.0.1:9000"))).unwrap().pid,
+            3101,
+            "точное совпадение remote важнее несвязанного сокета"
+        );
+        assert_eq!(resolver.resolve_udp(sa("127.0.0.1:5356"), Some(sa("127.0.0.1:9001"))).unwrap().pid, 3102);
+        assert_eq!(
+            resolver.resolve_udp(sa("127.0.0.1:5356"), Some(sa("127.0.0.1:9002"))).unwrap().pid,
+            3103,
+            "несвязанный UDP сокет подходит для sendto к любому адресу"
+        );
+
+        proc.write_table(
+            "udp",
+            &format!(
+                "{HEADER}{}{}",
+                table_row(0, &local, &v4("127.0.0.1", 9000), "01", proc.uid, 13101),
+                table_row(1, &local, &v4("127.0.0.1", 9001), "01", proc.uid, 13102),
+            ),
+        );
+        assert_kind(
+            resolver.resolve_udp(sa("127.0.0.1:5356"), Some(sa("127.0.0.1:9002"))),
+            io::ErrorKind::NotFound,
+        );
+    }
+
+    #[test]
+    fn tcp_listeners_and_remote_mismatch_are_rejected() {
+        let proc = FakeProc::new();
+        let table = format!(
+            "{HEADER}{}{}{}",
+            table_row(0, &v4("0.0.0.0", 18080), &v4("0.0.0.0", 0), "0A", proc.uid, 14001),
+            table_row(1, &v4("127.0.0.1", 18081), &v4("0.0.0.0", 0), "0A", proc.uid, 14002),
+            table_row(2, &v4("127.0.0.1", 40005), &v4("127.0.0.1", 18080), "01", proc.uid, 14003),
+        );
+        proc.write_table("tcp", &table);
+        proc.add_process(4001, 14001, "/usr/bin/listener");
+        proc.add_process(4002, 14002, "/usr/bin/listener2");
+        proc.add_process(4003, 14003, "/usr/bin/client");
+        let resolver = proc.resolver();
+        assert_kind(resolver.resolve(&LocalSocket::tcp(sa("0.0.0.0:18080"), None)), io::ErrorKind::NotFound);
+        assert_kind(
+            resolver.resolve(&LocalSocket::tcp(sa("127.0.0.1:18081"), None)),
+            io::ErrorKind::NotFound,
+        );
+        assert_kind(resolver.resolve(&tcp("127.0.0.1:40005", "127.0.0.1:18081")), io::ErrorKind::NotFound);
+        assert_eq!(resolver.resolve(&tcp("127.0.0.1:40005", "127.0.0.1:18080")).unwrap().pid, 4003);
+        assert_eq!(resolver.resolve_local(SocketProtocol::Tcp, sa("127.0.0.1:40005")).unwrap().pid, 4003);
+    }
+
+    #[test]
+    fn short_lived_and_vanished_processes_report_not_found() {
+        let no_row = FakeProc::new();
+        no_row.write_table("tcp", HEADER);
+        assert_kind(
+            no_row.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")),
+            io::ErrorKind::NotFound,
+        );
+
+        let time_wait = FakeProc::new();
+        time_wait.write_table(
+            "tcp",
+            &format!(
+                "{HEADER}{}",
+                table_row(0, &v4("127.0.0.1", 40000), &v4("127.0.0.1", 18080), "06", time_wait.uid, 0)
+            ),
+        );
+        let error = assert_kind(
+            time_wait.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")),
+            io::ErrorKind::NotFound,
+        );
+        assert!(error.to_string().contains("inode 0"), "сообщение: {error}");
+
+        let gone = FakeProc::new();
+        gone.write_table(
+            "tcp",
+            &format!(
+                "{HEADER}{}",
+                table_row(0, &v4("127.0.0.1", 40000), &v4("127.0.0.1", 18080), "01", gone.uid, 15001)
+            ),
+        );
+        assert_kind(
+            gone.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")),
+            io::ErrorKind::NotFound,
+        );
+
+        let vanished = FakeProc::new();
+        vanished.write_table(
+            "tcp",
+            &format!(
+                "{HEADER}{}",
+                table_row(0, &v4("127.0.0.1", 40000), &v4("127.0.0.1", 18080), "01", vanished.uid, 15002)
+            ),
+        );
+        vanished.add_fd_only(2502, 15002);
+        assert_kind(
+            vanished.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")),
+            io::ErrorKind::NotFound,
+        );
+
+        let other_inode = FakeProc::new();
+        other_inode.write_table(
+            "tcp",
+            &format!(
+                "{HEADER}{}",
+                table_row(0, &v4("127.0.0.1", 40000), &v4("127.0.0.1", 18080), "01", other_inode.uid, 15003)
+            ),
+        );
+        other_inode.add_process(2503, 9999, "/usr/bin/other");
+        assert_kind(
+            other_inode.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")),
+            io::ErrorKind::NotFound,
+        );
+    }
+
+    #[test]
+    fn pid_limits_support_high_pids_and_ignore_invalid_entries() {
+        assert_eq!(valid_pid("1"), Some(1));
+        assert_eq!(valid_pid("65535"), Some(65_535));
+        assert_eq!(valid_pid("65536"), Some(65_536));
+        assert_eq!(valid_pid("4194304"), Some(4_194_304));
+        let max_pid = i32::MAX.to_string();
+        assert_eq!(valid_pid(&max_pid), Some(i32::MAX as u32));
+        for bad in ["", "0", "-1", "12x", "2147483648", "4294967295", "99999999999999999999"] {
+            assert!(valid_pid(bad).is_none(), "PID {bad} должен быть отклонён");
+        }
+
+        let proc = FakeProc::new();
+        let local = v4("127.0.0.1", 42000);
+        let remote = v4("127.0.0.1", 18080);
+        proc.write_table(
+            "tcp",
+            &format!(
+                "{HEADER}{}{}",
+                table_row(0, &local, &remote, "01", proc.uid, 16001),
+                table_row(1, &v4("127.0.0.1", 42001), &remote, "01", proc.uid, 16002),
+            ),
+        );
+        for bad in ["0", "2147483648", "notapid", "-5", "123x"] {
+            proc.add_named_process(bad, 16001, "/usr/bin/invalid-pid");
+        }
+        proc.add_process(70_000, 16001, "/usr/bin/high-pid");
+        proc.add_process(4_194_304, 16002, "/usr/bin/pid-max");
+        let resolver = proc.resolver();
+        assert_eq!(
+            resolver.resolve(&tcp("127.0.0.1:42000", "127.0.0.1:18080")).unwrap(),
+            ProcessInfo { pid: 70_000, path: PathBuf::from("/usr/bin/high-pid") }
+        );
+        assert_eq!(
+            resolver.resolve(&tcp("127.0.0.1:42001", "127.0.0.1:18080")).unwrap(),
+            ProcessInfo { pid: 4_194_304, path: PathBuf::from("/usr/bin/pid-max") }
+        );
+
+        let only_invalid = FakeProc::new();
+        only_invalid.write_table(
+            "tcp",
+            &format!("{HEADER}{}", table_row(0, &local, &remote, "01", only_invalid.uid, 16003)),
+        );
+        only_invalid.add_named_process("0", 16003, "/usr/bin/invalid-pid");
+        assert_kind(
+            only_invalid.resolver().resolve(&tcp("127.0.0.1:42000", "127.0.0.1:18080")),
+            io::ErrorKind::NotFound,
+        );
+    }
+
+    #[test]
+    fn permission_errors_are_explicit() {
+        let foreign = FakeProc::new();
+        if foreign.uid != 0 {
+            let other_uid = foreign.uid.wrapping_add(1);
+            foreign.write_table(
+                "tcp",
+                &format!(
+                    "{HEADER}{}",
+                    table_row(0, &v4("127.0.0.1", 40000), &v4("127.0.0.1", 18080), "01", other_uid, 17001)
+                ),
+            );
+            let error = assert_kind(
+                foreign.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")),
+                io::ErrorKind::PermissionDenied,
+            );
+            assert!(error.to_string().contains("uid"), "сообщение: {error}");
+        }
+
+        let fd_denied = FakeProc::new();
+        if fd_denied.uid != 0 {
+            fd_denied.write_table(
+                "tcp",
+                &format!(
+                    "{HEADER}{}",
+                    table_row(
+                        0,
+                        &v4("127.0.0.1", 40000),
+                        &v4("127.0.0.1", 18080),
+                        "01",
+                        fd_denied.uid,
+                        17002
+                    )
+                ),
+            );
+            let pid_dir = fd_denied.add_process(2600, 17002, "/usr/bin/secret");
+            let fd_dir = pid_dir.join("fd");
+            fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let result = fd_denied.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080"));
+            fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_kind(result, io::ErrorKind::PermissionDenied);
+        }
+
+        let table_denied = FakeProc::new();
+        if table_denied.uid != 0 {
+            table_denied.write_table("tcp", HEADER);
+            let tcp_table = table_denied.root().join("net").join("tcp");
+            fs::set_permissions(&tcp_table, fs::Permissions::from_mode(0o000)).unwrap();
+            let result = table_denied.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080"));
+            fs::set_permissions(&tcp_table, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_kind(result, io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn missing_and_broken_tables_have_explicit_fallbacks() {
+        let missing = FakeProc::new();
+        assert_kind(
+            missing.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")),
+            io::ErrorKind::Unsupported,
+        );
+        assert_kind(missing.resolver().resolve_udp(sa("127.0.0.1:5353"), None), io::ErrorKind::Unsupported);
+
+        let one_table = FakeProc::new();
+        one_table.write_table(
+            "tcp6",
+            &format!(
+                "{HEADER}{}",
+                table_row(0, &v6("::1", 40001), &v6("::1", 18080), "01", one_table.uid, 18001)
+            ),
+        );
+        one_table.add_process(5001, 18001, "/usr/bin/v6-only");
+        assert_eq!(one_table.resolver().resolve(&tcp("[::1]:40001", "[::1]:18080")).unwrap().pid, 5001);
+
+        let empty = FakeProc::new();
+        empty.write_table("tcp", HEADER);
+        assert_kind(
+            empty.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")),
+            io::ErrorKind::NotFound,
+        );
+
+        let broken = FakeProc::new();
+        fs::create_dir(broken.root().join("net").join("tcp")).unwrap();
+        let error = assert_kind(
+            broken.resolver().resolve(&tcp("127.0.0.1:40000", "127.0.0.1:18080")),
+            io::ErrorKind::Other,
+        );
+        assert!(error.to_string().contains("таблицы сокетов"), "сообщение: {error}");
+    }
+
+    #[test]
+    fn parses_proc_addresses_and_inodes() {
+        for (ip, port) in [("0.0.0.0", 0), ("127.0.0.1", 80), ("255.255.255.255", 65535)] {
+            assert_eq!(
+                parse_proc_addr(&v4(ip, port), false),
+                Some(SocketAddr::new(ip.parse().unwrap(), port))
+            );
+        }
+        for (ip, port) in [("::", 0), ("::1", 443), ("::ffff:127.0.0.1", 8080), ("2001:db8::1", 65535)] {
+            let parsed = parse_proc_addr(&v6(ip, port), true);
+            let expected = SocketAddr::new(ip.parse().unwrap(), port);
+            assert_eq!(parsed, Some(expected));
+        }
+        assert!(parse_proc_addr("0100007F", false).is_none());
+        assert!(parse_proc_addr("0100007F:10000", false).is_none());
+        assert!(parse_proc_addr("ZZZZZZZZ:0050", false).is_none());
+        assert!(parse_proc_addr(&v4("127.0.0.1", 80), true).is_none());
+        assert!(parse_proc_addr(&v6("::1", 80), false).is_none());
+        let short_v6 = format!("{}:0050", "0".repeat(30));
+        let long_v6 = format!("{}:0050", "0".repeat(33));
+        assert!(parse_proc_addr(&short_v6, true).is_none());
+        assert!(parse_proc_addr(&long_v6, true).is_none());
+
+        assert_eq!(socket_inode(OsStr::new("socket:[42]")), Some(42));
+        assert_eq!(socket_inode(OsStr::new("socket:[0]")), Some(0));
+        assert_eq!(socket_inode(OsStr::new("socket:[18446744073709551615]")), Some(u64::MAX));
+        assert!(socket_inode(OsStr::new("socket:[]")).is_none());
+        assert!(socket_inode(OsStr::new("socket:[x]")).is_none());
+        assert!(socket_inode(OsStr::new("pipe:[42]")).is_none());
+        assert!(socket_inode(OsStr::new("socket:[42] ")).is_none());
+    }
+
+    #[test]
+    fn parses_socket_table_rows_and_ignores_malformed_lines() {
+        let local4 = v4("127.0.0.1", 18080);
+        let remote4 = v4("127.0.0.1", 40000);
+        let text4 = format!(
+            "{HEADER}\
+             garbage\n\
+               0: {local4} {} 0A {TAIL}   1000 0 200 1 00000000 100 0 0 10 0\n\
+               1: {local4} {remote4} 01 {TAIL}   1000 0 201 1\n\
+               2: ZZZZ:0050 00000000:0000 01 {TAIL}   1000 0 202 1\n\
+               3: {local4} {remote4} XX {TAIL}   1000 0 203 1\n\
+               4: {local4} {remote4} 07 {TAIL}     -1 0 204 1\n\
+               5: {local4} {remote4} 07 {TAIL}   1000 0 notinode 1\n\
+               6: {local4}\n",
+            v4("0.0.0.0", 0),
+        );
+        let mut rows = Vec::new();
+        parse_proc_socket_table(&text4, false, SocketProtocol::Tcp, &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].candidate.local, sa("127.0.0.1:18080"));
+        assert_eq!(rows[0].candidate.remote, None);
+        assert!(rows[0].candidate.listening);
+        assert!(rows[0].candidate.has_owner);
+        assert_eq!((rows[0].uid, rows[0].inode), (1000, 200));
+        assert_eq!(rows[1].candidate.remote, Some(sa("127.0.0.1:40000")));
+        assert!(!rows[1].candidate.listening);
+        assert_eq!((rows[1].uid, rows[1].inode), (1000, 201));
+
+        let mut udp_rows = Vec::new();
+        parse_proc_socket_table(&text4, false, SocketProtocol::Udp, &mut udp_rows);
+        assert_eq!(udp_rows.len(), 2);
+        assert!(!udp_rows[0].candidate.listening, "0A не означает LISTEN для UDP");
+        assert!(udp_rows[0].candidate.has_owner);
+
+        let local6 = v6("2001:db8::1", 40001);
+        let remote6 = v6("2001:db8::2", 18080);
+        let text6 = format!(
+            "{HEADER}\
+               0: {local6} {remote6} 01 {TAIL}   1001 0 301 1\n\
+               1: {local6} {} 0A {TAIL}   1001 0 0 1\n",
+            v6("::", 0)
+        );
+        let mut rows6 = Vec::new();
+        parse_proc_socket_table(&text6, true, SocketProtocol::Tcp, &mut rows6);
+        assert_eq!(rows6.len(), 2);
+        assert_eq!(rows6[0].candidate.local, sa("[2001:db8::1]:40001"));
+        assert_eq!(rows6[0].candidate.remote, Some(sa("[2001:db8::2]:18080")));
+        assert!(!rows6[0].candidate.listening);
+        assert_eq!(rows6[1].candidate.remote, None);
+        assert!(rows6[1].candidate.listening);
+        assert!(!rows6[1].candidate.has_owner);
+        assert_eq!((rows6[1].uid, rows6[1].inode), (1001, 0));
+    }
+
+    #[test]
+    fn chooses_owner_row_and_lowest_pid_among_duplicate_holders() {
+        let proc = FakeProc::new();
+        let local = v4("127.0.0.1", 40010);
+        let remote = v4("127.0.0.1", 18080);
+        let mut table = String::from(HEADER);
+        table.push_str("garbage line\n");
+        table.push_str("short: :\n");
+        table.push_str(
+            "   0: ZZZZ:0050 00000000:0000 01 00000000:00000000 00:00000000 00000000 1000 0 18000 1\n",
+        );
+        table.push_str(
+            "   1: 0100007F:0050 00000000:0000 ZZ 00000000:00000000 00:00000000 00000000 1000 0 18001 1\n",
+        );
+        table.push_str(
+            "   2: 0100007F:0050 00000000:0000 01 00000000:00000000 00:00000000 00000000 nope 0 18002 1\n",
+        );
+        table.push_str(&table_row(3, &local, &remote, "01", proc.uid, 0));
+        table.push_str(&table_row(4, &local, &remote, "01", proc.uid, 18001));
+        proc.write_table("tcp", &table);
+        proc.add_process(900, 18001, "/usr/bin/p900");
+        proc.add_process(120, 18001, "/usr/bin/p120");
+        proc.add_process(300, 18001, "/usr/bin/p300");
+        assert_eq!(
+            proc.resolver().resolve(&tcp("127.0.0.1:40010", "127.0.0.1:18080")).unwrap(),
+            ProcessInfo { pid: 120, path: PathBuf::from("/usr/bin/p120") }
+        );
+    }
+}
