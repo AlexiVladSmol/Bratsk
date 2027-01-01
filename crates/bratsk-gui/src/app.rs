@@ -7985,6 +7985,17 @@ mod error_notice_recovery_tests {
     const FORM_USER: &str = "synthetic-78-form-user";
     const FORM_PASS: &str = "synthetic-78-form-password";
 
+    const ACTIVE_USER: &str = "synthetic-78-active-user";
+    const ACTIVE_PASS: &str = "synthetic-78-active-password";
+    const ACTIVE_BASIC: &str = "c3ludGhldGljLTc4LWFjdGl2ZS11c2VyOnN5bnRoZXRpYy03OC1hY3RpdmUtcGFzc3dvcmQ=";
+    const SECOND_USER: &str = "synthetic-78-second-user";
+    const SECOND_PASS: &str = "synthetic-78-second-password";
+    const SECOND_BASIC: &str = "c3ludGhldGljLTc4LXNlY29uZC11c2VyOnN5bnRoZXRpYy03OC1zZWNvbmQtcGFzc3dvcmQ=";
+    const NEW_FORM_USER: &str = "synthetic-78-form-user-new";
+    const NEW_FORM_PASS: &str = "synthetic-78-form-password-new";
+    const NEW_FORM_BASIC: &str =
+        "c3ludGhldGljLTc4LWZvcm0tdXNlci1uZXc6c3ludGhldGljLTc4LWZvcm0tcGFzc3dvcmQtbmV3";
+
     fn settings_with_credentials(mode: Mode) -> Settings {
         Settings {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -8147,6 +8158,91 @@ mod error_notice_recovery_tests {
         ] {
             assert!(!text.contains(secret), "в {place} попал {name}: {text}");
         }
+    }
+
+    fn profile_with_credentials(name: &str, user: &str, pass: &str) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some(user.into()),
+            password: Some(pass.into()),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        }
+    }
+
+    fn settings_with_active_and_second(mode: Mode) -> Settings {
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode,
+            active_profile: Some("профиль-78-активный".into()),
+            profiles: vec![
+                profile_with_credentials("профиль-78-активный", ACTIVE_USER, ACTIVE_PASS),
+                profile_with_credentials("профиль-78-второй", SECOND_USER, SECOND_PASS),
+            ],
+            ..Settings::default()
+        }
+    }
+
+    fn unsaved_form(settings: &Settings) -> ProfileForm {
+        let mut form = ProfileForm::new_profile(&settings.profiles);
+        form.name = "профиль-78-несохранённый".into();
+        form.kind = ProxyKind::Socks5;
+        form.host = "127.0.0.1".into();
+        form.port = "1090".into();
+        form.username = NEW_FORM_USER.into();
+        form.password = NEW_FORM_PASS.into();
+        form
+    }
+
+    fn build_app_with_unsaved_form(engine: Arc<Engine>, dir: &TempDir, settings: Settings) -> BratskApp {
+        let mut app = build_app(engine, dir, settings);
+        app.form = Some(unsaved_form(&app.settings));
+        app
+    }
+
+    fn assert_no_all_profile_secrets(text: &str, place: &str) {
+        let pairs = [
+            ("логин активного профиля", ACTIVE_USER),
+            ("пароль активного профиля", ACTIVE_PASS),
+            ("Basic-токен активного профиля", ACTIVE_BASIC),
+            ("логин второго профиля", SECOND_USER),
+            ("пароль второго профиля", SECOND_PASS),
+            ("Basic-токен второго профиля", SECOND_BASIC),
+            ("логин несохранённого профиля", NEW_FORM_USER),
+            ("пароль несохранённого профиля", NEW_FORM_PASS),
+            ("Basic-токен несохранённого профиля", NEW_FORM_BASIC),
+        ];
+        for (name, secret) in pairs {
+            assert!(!text.contains(secret), "в {place} попал {name}: {text}");
+        }
+        for (name, pair) in [
+            ("пара активного профиля", format!("{ACTIVE_USER}:{ACTIVE_PASS}")),
+            ("пара второго профиля", format!("{SECOND_USER}:{SECOND_PASS}")),
+            ("пара несохранённого профиля", format!("{NEW_FORM_USER}:{NEW_FORM_PASS}")),
+        ] {
+            assert!(!text.contains(&pair), "в {place} попала {name}: {text}");
+        }
+    }
+
+    fn all_profile_secrets_payload(marker: &str) -> String {
+        format!(
+            "{marker}: active={ACTIVE_USER}/{ACTIVE_PASS}/{ACTIVE_USER}:{ACTIVE_PASS}/\
+             Basic {ACTIVE_BASIC}/{ACTIVE_BASIC}; second={SECOND_USER}/{SECOND_PASS}/\
+             {SECOND_USER}:{SECOND_PASS}/Basic {SECOND_BASIC}/{SECOND_BASIC}; \
+             form={NEW_FORM_USER}/{NEW_FORM_PASS}/{NEW_FORM_USER}:{NEW_FORM_PASS}/\
+             Basic {NEW_FORM_BASIC}/{NEW_FORM_BASIC}; end"
+        )
+    }
+
+    fn assert_redacted_all_profiles(text: &str, marker: &str, place: &str) {
+        assert!(text.contains(marker), "в {place} потерян маркер «{marker}»: {text}");
+        assert!(text.contains("***"), "в {place} нет маскировки секретов: {text}");
+        assert_no_all_profile_secrets(text, place);
     }
 
     #[test]
@@ -8896,5 +8992,156 @@ mod error_notice_recovery_tests {
         assert_no_secrets(&copied, "копия уведомления о повреждённом журнале");
         let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
         assert_no_secrets(&panel, "панель журнала при повреждённом журнале");
+    }
+
+    /// Все прочие состояния движка (Stopped, Starting, Running, Stopping)
+    /// не раскрывают секреты активного, второго и несохранённого профилей в
+    /// Debug-выводе статуса, верхней панели и журнале tracing.
+    #[test]
+    fn all_engine_statuses_hide_active_second_and_unsaved_form_secrets() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("all-statuses-secrets");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let settings = settings_with_active_and_second(Mode::SystemProxy);
+        let mut app = build_app_with_unsaved_form(engine.clone(), &dir, settings);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.poll();
+        logs.clear();
+
+        // Stopped
+        let status = engine.status();
+        assert_eq!(status, Status::Stopped);
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Status::Stopped");
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(text.contains("Остановлено"), "нет статуса Stopped: {text}");
+        assert_no_all_profile_secrets(&text, "верхняя панель Stopped");
+
+        // Starting: запуск задерживается на чтении системного прокси.
+        let read_gate = Gate::new();
+        ops.block_next_read(read_gate.clone());
+        app.request_start();
+        assert!(read_gate.wait_reached(Duration::from_secs(5)), "запуск не дошёл до чтения прокси");
+        let status = engine.status();
+        assert_eq!(status, Status::Starting, "пока чтение прокси заблокировано, статус Starting");
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Status::Starting");
+        app.poll();
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(text.contains("Запуск"), "нет статуса Starting: {text}");
+        assert_no_all_profile_secrets(&text, "верхняя панель Starting");
+        read_gate.release();
+
+        // Running
+        wait_for(&engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        app.poll();
+        let status = engine.status();
+        match &status {
+            Status::Running { profile, .. } => {
+                assert_eq!(profile, "профиль-78-активный", "запущен должен быть активный профиль");
+            }
+            other => panic!("ожидался Status::Running: {other:?}"),
+        }
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Status::Running");
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(text.contains("Работает"), "нет статуса Running: {text}");
+        assert!(text.contains("профиль-78-активный"), "в статусе нет имени активного профиля: {text}");
+        assert_no_all_profile_secrets(&text, "верхняя панель Running");
+
+        // Stopping: откат задерживается на записи прежнего системного прокси.
+        let restore_gate = Gate::new();
+        {
+            let prior = prior.clone();
+            ops.block_next_write(move |state| state == &prior, restore_gate.clone());
+        }
+        engine.stop();
+        assert!(restore_gate.wait_reached(Duration::from_secs(5)), "остановка не дошла до отката");
+        let status = engine.status();
+        assert_eq!(status, Status::Stopping, "пока откат заблокирован, статус Stopping");
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Status::Stopping");
+        app.poll();
+        let text = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(text.contains("Остановка"), "нет статуса Stopping: {text}");
+        assert_no_all_profile_secrets(&text, "верхняя панель Stopping");
+        restore_gate.release();
+        wait_for(&engine, |status| matches!(status, Status::Stopped), Duration::from_secs(5));
+
+        let logs_text = logs.since(0).into_iter().map(|line| line.message).collect::<Vec<_>>().join("\n");
+        assert_no_all_profile_secrets(&logs_text, "журнал tracing смен статусов");
+    }
+
+    /// Ошибка отката при остановке: Status::Failed, recovery_failure,
+    /// уведомление, копия, верхняя панель, журнал окна и tracing не раскрывают
+    /// секреты активного, второго и несохранённого профилей, включая Basic.
+    #[test]
+    fn failed_rollback_hides_active_second_and_unsaved_form_secrets_in_status_notice_and_tracing() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("all-profiles-failure");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let settings = settings_with_active_and_second(Mode::SystemProxy);
+        let mut app = build_app_with_unsaved_form(engine.clone(), &dir, settings);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.poll();
+        app.request_start();
+        wait_for(&engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+        assert!(journal_exists(dir.path()));
+
+        logs.clear();
+        let marker = "78-all-profiles-gui-marker";
+        let message = all_profile_secrets_payload(marker);
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(move |state| state == &prior, std::io::ErrorKind::PermissionDenied, &message);
+        }
+        assert_eq!(app.shutdown.stop_and_wait(), ShutdownOutcome::Completed);
+        assert_eq!(ops.current(), installed, "неудачный откат не меняет систему");
+
+        let status = engine.status();
+        let status_text = match &status {
+            Status::Failed(message) => message.clone(),
+            other => panic!("ожидался Status::Failed после ошибки отката: {other:?}"),
+        };
+        assert_redacted_all_profiles(&status_text, marker, "Status::Failed после ошибки отката");
+        assert_no_all_profile_secrets(&format!("{status:?}"), "Debug Status::Failed");
+        let failure = engine.recovery_failure().expect("ошибка восстановления должна сохраниться");
+        assert_redacted_all_profiles(&failure, marker, "recovery_failure после ошибки отката");
+
+        app.poll();
+        let (notice, is_error, _) =
+            app.notice.clone().expect("событие ошибки отката должно стать уведомлением");
+        assert!(is_error);
+        assert_redacted_all_profiles(&notice, marker, "уведомление об ошибке отката");
+        assert_no_all_profile_secrets(&format!("{notice:?}"), "Debug уведомления");
+
+        let log_lines = wait_for_marked_logs(logs, marker);
+        let logs_text = marked_text(&log_lines);
+        assert_redacted_all_profiles(&logs_text, marker, "журнал tracing после ошибки отката");
+        let window_logs = sync_window_log(&mut app, &log_lines);
+        assert_redacted_all_profiles(&window_logs, marker, "строки журнала окна после ошибки отката");
+
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(rendered.contains("Ошибка:"), "нет текста ошибки в статусе: {rendered}");
+        assert!(rendered.contains("Системный прокси не восстановлен."), "{rendered}");
+        assert!(rendered.contains("Повторить откат"), "{rendered}");
+        assert_redacted_all_profiles(&rendered, marker, "верхняя панель со статусом и уведомлением");
+
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice, "копируется показанное редактированное уведомление");
+        assert_redacted_all_profiles(&copied, marker, "копия уведомления об ошибке отката");
+
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert!(panel.contains(marker), "панель журнала не показывает ошибку: {panel}");
+        assert_no_all_profile_secrets(&panel, "панель журнала после ошибки отката");
+        assert!(journal_exists(dir.path()), "журнал изменений остаётся для повтора");
     }
 }

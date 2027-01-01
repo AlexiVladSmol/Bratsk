@@ -1335,4 +1335,136 @@ mod tests {
         assert_eq!(e.status(), Status::Stopped);
         assert_eq!(e.speed(), None);
     }
+
+    /// Все варианты `Status` и `RecoveryEvent` очищаются от секретов
+    /// активного, второго и несохранённого профилей, включая Basic-токены,
+    /// при обновлении списка редактирования. Проверяются также Debug-вывод
+    /// статуса и событий и уже сохранённые ошибка/события в очереди.
+    #[test]
+    fn all_statuses_and_events_redact_active_second_and_unsaved_profile_secrets() {
+        const ACTIVE_USER: &str = "synthetic-78-active-user";
+        const ACTIVE_PASS: &str = "synthetic-78-active-password";
+        const ACTIVE_BASIC: &str = "c3ludGhldGljLTc4LWFjdGl2ZS11c2VyOnN5bnRoZXRpYy03OC1hY3RpdmUtcGFzc3dvcmQ=";
+        const SECOND_USER: &str = "synthetic-78-second-user";
+        const SECOND_PASS: &str = "synthetic-78-second-password";
+        const SECOND_BASIC: &str = "c3ludGhldGljLTc4LXNlY29uZC11c2VyOnN5bnRoZXRpYy03OC1zZWNvbmQtcGFzc3dvcmQ=";
+        const FORM_USER: &str = "synthetic-78-form-user-new";
+        const FORM_PASS: &str = "synthetic-78-form-password-new";
+        const FORM_BASIC: &str =
+            "c3ludGhldGljLTc4LWZvcm0tdXNlci1uZXc6c3ludGhldGljLTc4LWZvcm0tcGFzc3dvcmQtbmV3";
+
+        let profile = |name: &str, user: &str, pass: &str| ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some(user.into()),
+            password: Some(pass.into()),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        };
+        let profiles = vec![
+            profile("профиль-78-активный", ACTIVE_USER, ACTIVE_PASS),
+            profile("профиль-78-второй", SECOND_USER, SECOND_PASS),
+        ];
+        let extra = bratsk_core::credential_redaction_secrets(Some(FORM_USER), Some(FORM_PASS));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ops = RecordingOps::new(SystemProxyState::default());
+        let e = Engine::new(rt.handle().clone(), dir.path().to_path_buf(), ops);
+
+        let marker = "engine-78-all-statuses-events";
+        let payload = format!(
+            "{marker}|active={ACTIVE_USER}/{ACTIVE_PASS}/{ACTIVE_USER}:{ACTIVE_PASS}/\
+             Basic {ACTIVE_BASIC}/{ACTIVE_BASIC}|second={SECOND_USER}/{SECOND_PASS}/\
+             {SECOND_USER}:{SECOND_PASS}/Basic {SECOND_BASIC}/{SECOND_BASIC}|form={FORM_USER}/\
+             {FORM_PASS}/{FORM_USER}:{FORM_PASS}/Basic {FORM_BASIC}/{FORM_BASIC}"
+        );
+        let raw_secrets = [
+            ACTIVE_USER,
+            ACTIVE_PASS,
+            ACTIVE_BASIC,
+            SECOND_USER,
+            SECOND_PASS,
+            SECOND_BASIC,
+            FORM_USER,
+            FORM_PASS,
+            FORM_BASIC,
+        ];
+        let assert_redacted = |text: &str, place: &str| {
+            assert!(text.contains(marker), "в {place} потерян маркер: {text}");
+            assert!(text.contains("***"), "в {place} нет маскировки: {text}");
+            for secret in raw_secrets {
+                assert!(!text.contains(secret), "в {place} раскрыт секрет {secret:?}: {text}");
+            }
+        };
+
+        // Очередь событий заполняется до обновления списка секретов: каждое
+        // событие и сохранённая ошибка должны очиститься без изменения типа.
+        {
+            let mut recovery = e.shared.lock_recovery();
+            recovery.failure = Some(payload.clone());
+            recovery.push_event(RecoveryEvent::Failed(payload.clone()));
+            recovery.push_event(RecoveryEvent::Unavailable(payload.clone()));
+            recovery.push_event(RecoveryEvent::TimedOut(payload.clone()));
+            recovery.push_event(RecoveryEvent::Recovered {
+                undone: vec![payload.clone(), "системный прокси".into()],
+            });
+        }
+
+        let statuses = [
+            ("Stopped", Status::Stopped),
+            ("Starting", Status::Starting),
+            (
+                "Running",
+                Status::Running {
+                    profile: "профиль-78-активный".into(),
+                    listen: "127.0.0.1:18080".parse().unwrap(),
+                    mode: Mode::LocalOnly,
+                    since: Instant::now(),
+                },
+            ),
+            ("Stopping", Status::Stopping),
+            ("Failed", Status::Failed(payload.clone())),
+        ];
+        for (label, status) in statuses {
+            e.shared.state.lock().unwrap().status = status;
+            e.set_redaction_profiles_and_extra_secrets(&profiles, &extra);
+            let status = e.status();
+            let debug = format!("{status:?}");
+            for secret in raw_secrets {
+                assert!(!debug.contains(secret), "{label}: секрет {secret:?} в Debug: {debug}");
+            }
+            if let Status::Failed(message) = status {
+                assert_redacted(&message, "Status::Failed");
+            } else {
+                assert!(!debug.contains(marker), "{label}: неожиданный маркер: {debug}");
+            }
+        }
+
+        let failure = e.recovery_failure().expect("сохранённая ошибка должна остаться");
+        assert_redacted(&failure, "recovery_failure");
+        let events = e.take_recovery_events();
+        assert_eq!(events.len(), 4, "ожидались все варианты событий: {events:?}");
+        for event in &events {
+            let debug = format!("{event:?}");
+            assert_redacted(&debug, "RecoveryEvent");
+        }
+        match &events[..] {
+            [RecoveryEvent::Failed(failed), RecoveryEvent::Unavailable(unavailable), RecoveryEvent::TimedOut(timed_out), RecoveryEvent::Recovered { undone }] =>
+            {
+                assert_redacted(failed, "RecoveryEvent::Failed");
+                assert_redacted(unavailable, "RecoveryEvent::Unavailable");
+                assert_redacted(timed_out, "RecoveryEvent::TimedOut");
+                assert_eq!(undone.len(), 2, "ожидались два пункта отката: {undone:?}");
+                assert_redacted(&undone[0], "RecoveryEvent::Recovered.undone");
+                assert_eq!(undone[1], "системный прокси", "безопасный пункт не должен меняться");
+            }
+            other => panic!("неожиданный набор событий: {other:?}"),
+        }
+        assert_redacted(&e.redact_text(&payload), "Engine::redact_text");
+    }
 }

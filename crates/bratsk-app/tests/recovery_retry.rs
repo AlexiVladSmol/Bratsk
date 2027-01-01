@@ -436,3 +436,115 @@ fn shutdown_rollback_failure_redacts_status_failure_and_events() {
     assert_eq!(ops.current(), installed);
     assert!(journal_exists(dir.path()));
 }
+
+const SECOND_USER: &str = "synthetic-78-second-user";
+const SECOND_PASS: &str = "synthetic-78-second-password";
+const SECOND_BASIC: &str = "c3ludGhldGljLTc4LXNlY29uZC11c2VyOnN5bnRoZXRpYy03OC1zZWNvbmQtcGFzc3dvcmQ=";
+const NEW_FORM_USER: &str = "synthetic-78-form-user-new";
+const NEW_FORM_PASS: &str = "synthetic-78-form-password-new";
+const NEW_FORM_BASIC: &str = "c3ludGhldGljLTc4LWZvcm0tdXNlci1uZXc6c3ludGhldGljLTc4LWZvcm0tcGFzc3dvcmQtbmV3";
+
+fn settings_with_all_profiles(mode: Mode) -> Settings {
+    let mut settings = settings_with_secret(mode);
+    let mut second = settings.profiles[0].clone();
+    second.name = "второй-78".into();
+    second.port = 1081;
+    second.username = Some(SECOND_USER.into());
+    second.password = Some(SECOND_PASS.into());
+    settings.profiles.push(second);
+    settings
+}
+
+fn assert_no_all_profile_secrets(text: &str, place: &str) {
+    for (name, secret) in [
+        ("логин активного профиля", SECRET_USER),
+        ("пароль активного профиля", SECRET_PASS),
+        ("Basic-токен активного профиля", SECRET_BASIC),
+        ("логин второго профиля", SECOND_USER),
+        ("пароль второго профиля", SECOND_PASS),
+        ("Basic-токен второго профиля", SECOND_BASIC),
+        ("логин несохранённого профиля", NEW_FORM_USER),
+        ("пароль несохранённого профиля", NEW_FORM_PASS),
+        ("Basic-токен несохранённого профиля", NEW_FORM_BASIC),
+    ] {
+        assert!(!text.contains(secret), "в {place} попал {name}: {text}");
+    }
+    for (name, pair) in [
+        ("пара активного профиля", format!("{SECRET_USER}:{SECRET_PASS}")),
+        ("пара второго профиля", format!("{SECOND_USER}:{SECOND_PASS}")),
+        ("пара несохранённого профиля", format!("{NEW_FORM_USER}:{NEW_FORM_PASS}")),
+    ] {
+        assert!(!text.contains(&pair), "в {place} попала {name}: {text}");
+    }
+}
+
+fn all_profile_payload(marker: &str) -> String {
+    format!(
+        "{marker}: active={SECRET_USER}/{SECRET_PASS}/{SECRET_USER}:{SECRET_PASS}/\
+         Basic {SECRET_BASIC}/{SECRET_BASIC}; second={SECOND_USER}/{SECOND_PASS}/\
+         {SECOND_USER}:{SECOND_PASS}/Basic {SECOND_BASIC}/{SECOND_BASIC}; \
+         form={NEW_FORM_USER}/{NEW_FORM_PASS}/{NEW_FORM_USER}:{NEW_FORM_PASS}/\
+         Basic {NEW_FORM_BASIC}/{NEW_FORM_BASIC}; end"
+    )
+}
+
+/// Стартовое восстановление с ошибкой, содержащей секреты активного, второго
+/// и несохранённого профилей (включая Basic), не раскрывает их в событиях,
+/// recovery_failure и журнале tracing; успешный повтор также безопасен.
+#[test]
+fn startup_recovery_failure_redacts_active_second_and_unsaved_profiles_everywhere() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let prior = original_proxy();
+    let ops = FakeOps::new(prior.clone());
+    let installed = leave_recovery_journal(dir.path(), ops.clone());
+    let settings = settings_with_all_profiles(Mode::LocalOnly);
+    let extra = bratsk_core::credential_redaction_secrets(Some(NEW_FORM_USER), Some(NEW_FORM_PASS));
+    let e = engine(&rt, dir.path(), ops.clone());
+    e.set_redaction_profiles_and_extra_secrets(&settings.profiles, &extra);
+    let marker = "engine-78-all-profiles-startup-marker";
+    let message = all_profile_payload(marker);
+    fail_restore(&ops, &prior, &message);
+    let logs = global_test_logs();
+    let before = logs.since(0).last().map(|line| line.seq).unwrap_or(0);
+
+    let report = e.recover().unwrap().expect("журнал прошлого сеанса должен быть найден");
+    assert!(!report.is_clean());
+    let failure = e.recovery_failure().expect("ошибка восстановления сохраняется");
+    assert!(failure.contains(marker), "ошибка потеряла текст: {failure}");
+    assert!(failure.contains("***"), "ошибка должна маскировать секреты: {failure}");
+    assert_no_all_profile_secrets(&failure, "recovery_failure стартового восстановления");
+    let events = take_events(&e);
+    assert!(
+        matches!(&events[..], [RecoveryEvent::Failed(message)] if message.contains(marker)),
+        "ожидалось событие Failed с текстом ошибки: {events:?}"
+    );
+    assert_no_all_profile_secrets(&format!("{events:?}"), "события стартового восстановления");
+    let logs_text = logs
+        .since(before)
+        .into_iter()
+        .filter(|line| line.message.contains(marker))
+        .map(|line| line.message)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(logs_text.contains(marker), "журнал не содержит ошибку восстановления: {logs_text}");
+    assert_no_all_profile_secrets(&logs_text, "журнал стартового восстановления");
+    assert_eq!(ops.current(), installed);
+    assert!(journal_exists(dir.path()), "журнал сохраняется для повтора");
+
+    e.start_recovery_retry().expect("повтор должен запуститься");
+    wait_until(|| !e.recovery_retry_running(), "повтор отката не завершился");
+    let recovered = take_events(&e);
+    assert!(
+        matches!(
+            &recovered[..],
+            [RecoveryEvent::Recovered { undone }]
+                if undone.len() == 1 && undone[0] == "системный прокси"
+        ),
+        "ожидалось событие Recovered: {recovered:?}"
+    );
+    assert_no_all_profile_secrets(&format!("{recovered:?}"), "события успешного повтора");
+    assert_eq!(e.recovery_failure(), None);
+    assert_eq!(ops.current(), prior);
+    assert!(!journal_exists(dir.path()));
+}

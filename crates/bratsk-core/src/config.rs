@@ -604,6 +604,96 @@ mod tests {
         assert!(!s.contains("secret"), "{s}");
     }
 
+    fn profile_with_credentials(name: &str, user: &str, pass: &str) -> ProxyProfile {
+        ProxyProfile {
+            name: name.into(),
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some(user.into()),
+            password: Some(pass.into()),
+            tls: false,
+            tls_server_name: None,
+            tls_ca_file: None,
+            tls_split: true,
+        }
+    }
+
+    /// Секреты активного, второго (неактивного) и несохранённого профилей,
+    /// включая `Basic`-токены, собраны и скрываются от длинных значений к
+    /// коротким: логин не разрезает пару и заголовок авторизации.
+    #[test]
+    fn redaction_secrets_cover_active_second_and_unsaved_profiles_with_basic() {
+        const ACTIVE_USER: &str = "synthetic-78-active-user";
+        const ACTIVE_PASS: &str = "synthetic-78-active-password";
+        const ACTIVE_BASIC: &str = "c3ludGhldGljLTc4LWFjdGl2ZS11c2VyOnN5bnRoZXRpYy03OC1hY3RpdmUtcGFzc3dvcmQ=";
+        const SECOND_USER: &str = "synthetic-78-second-user";
+        const SECOND_PASS: &str = "synthetic-78-second-password";
+        const SECOND_BASIC: &str = "c3ludGhldGljLTc4LXNlY29uZC11c2VyOnN5bnRoZXRpYy03OC1zZWNvbmQtcGFzc3dvcmQ=";
+        const FORM_USER: &str = "synthetic-78-form-user-new";
+        const FORM_PASS: &str = "synthetic-78-form-password-new";
+        const FORM_BASIC: &str =
+            "c3ludGhldGljLTc4LWZvcm0tdXNlci1uZXc6c3ludGhldGljLTc4LWZvcm0tcGFzc3dvcmQtbmV3";
+
+        let active = profile_with_credentials("активный", ACTIVE_USER, ACTIVE_PASS);
+        let second = profile_with_credentials("второй", SECOND_USER, SECOND_PASS);
+        let form_secrets = credential_redaction_secrets(Some(FORM_USER), Some(FORM_PASS));
+
+        for (label, profile, user, pass, token) in [
+            ("активный", &active, ACTIVE_USER, ACTIVE_PASS, ACTIVE_BASIC),
+            ("второй", &second, SECOND_USER, SECOND_PASS, SECOND_BASIC),
+        ] {
+            let secrets = profile.redaction_secrets();
+            let pair = format!("{user}:{pass}");
+            let header = format!("Basic {token}");
+            for expected in [user, pass, pair.as_str(), header.as_str(), token] {
+                assert!(
+                    secrets.iter().any(|secret| secret == expected),
+                    "в секретах {label} профиля нет {expected:?}: {secrets:?}"
+                );
+            }
+        }
+        let form_header = format!("Basic {FORM_BASIC}");
+        for expected in [FORM_USER, FORM_PASS, &format!("{FORM_USER}:{FORM_PASS}"), &form_header, FORM_BASIC]
+        {
+            assert!(
+                form_secrets.iter().any(|secret| secret == expected),
+                "в секретах формы нет {expected:?}: {form_secrets:?}"
+            );
+        }
+
+        let mut all_secrets = active.redaction_secrets();
+        all_secrets.extend(second.redaction_secrets());
+        all_secrets.extend(form_secrets);
+        let payload = format!(
+            "marker|active_user={ACTIVE_USER}|active_pass={ACTIVE_PASS}|\
+             active_pair={ACTIVE_USER}:{ACTIVE_PASS}|active_header=Basic {ACTIVE_BASIC}|\
+             active_token={ACTIVE_BASIC}|second_user={SECOND_USER}|second_pass={SECOND_PASS}|\
+             second_pair={SECOND_USER}:{SECOND_PASS}|second_header=Basic {SECOND_BASIC}|\
+             second_token={SECOND_BASIC}|form_user={FORM_USER}|form_pass={FORM_PASS}|\
+             form_pair={FORM_USER}:{FORM_PASS}|form_header=Basic {FORM_BASIC}|form_token={FORM_BASIC}"
+        );
+        let redacted = redact_secrets_in_text(&payload, &all_secrets);
+        assert!(redacted.contains("marker"), "маркер потерян: {redacted}");
+        for expected in [
+            "active_pair=***",
+            "active_header=***",
+            "active_token=***",
+            "second_pair=***",
+            "second_header=***",
+            "second_token=***",
+            "form_pair=***",
+            "form_header=***",
+            "form_token=***",
+        ] {
+            assert!(redacted.contains(expected), "нет «{expected}» в результате: {redacted}");
+        }
+        for secret in &all_secrets {
+            assert!(!secret.is_empty());
+            assert!(!redacted.contains(secret), "не скрыт секрет {secret:?}: {redacted}");
+        }
+    }
+
     #[test]
     fn unknown_profile_rejected() {
         let s = SAMPLE.replace("profile = \"squid\"", "profile = \"nope\"");
