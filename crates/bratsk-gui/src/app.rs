@@ -8616,6 +8616,188 @@ mod profile_duplicate_ui_tests {
         let text = rendered_text(&render_editor(&mut app, &ctx, Vec::new()));
         assert!(!text.contains(SOURCE_SECRET), "пароль в редакторе: {text}");
     }
+
+    #[test]
+    fn editor_port_roundtrip_to_default_clears_dirty_state_but_keeps_manual_flag() {
+        let rt = runtime();
+        let dir = TempDir::new("port-dirty-roundtrip");
+        let store = Arc::new(RecordingStore::default());
+        let original = profile("office", ProxyKind::Http, "10.0.0.5", 3128, Some(SOURCE_SECRET));
+        let mut app = seed_app(&rt, &dir, vec![original], Some("office"), &store);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        assert!(!app.form_dirty(), "исходная форма должна быть чистой");
+
+        let output = render_editor(&mut app, &ctx, Vec::new());
+        let port_pos = find_text_center(&output.shapes, "3128")
+            .unwrap_or_else(|| panic!("поле порта не найдено: {}", rendered_text(&output)));
+        click_editor_at(&mut app, &ctx, port_pos);
+        press_key(&mut app, &ctx, egui::Key::End);
+        let _ = render_editor(&mut app, &ctx, vec![egui::Event::Text("8".into())]);
+        {
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.port, "31288");
+            assert!(form.port_manual);
+        }
+        assert!(app.form_dirty(), "изменённый порт должен считаться изменением формы");
+
+        press_key(&mut app, &ctx, egui::Key::Backspace);
+        {
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.port, "3128");
+            assert!(form.port_manual, "возврат значения не сбрасывает признак ручного ввода");
+        }
+        assert!(!app.form_dirty(), "возврат порта к значению по умолчанию не должен оставлять форму грязной");
+
+        // Ручной ввод по-прежнему защищает порт от подмены при смене типа.
+        click_editor_text(&mut app, &ctx, "SOCKS5 (Dante, ssh -D)");
+        {
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.kind, ProxyKind::Socks5);
+            assert_eq!(form.port, "3128", "порт, изменённый вручную, нельзя подменять");
+            assert!(form.port_manual);
+        }
+        assert!(app.form_dirty(), "смена типа должна делать форму грязной");
+
+        click_editor_text(&mut app, &ctx, "Отменить");
+        assert!(!app.form_dirty(), "отмена должна возвращать чистое состояние");
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.kind, ProxyKind::Http);
+        assert_eq!(form.port, "3128");
+        assert!(!form.port_manual);
+    }
+
+    #[test]
+    fn duplicate_warns_only_when_discarding_dirty_form() {
+        let rt = runtime();
+        let dir = TempDir::new("dup-dirty-notice");
+        let store = Arc::new(RecordingStore::default());
+        let original = profile("office", ProxyKind::Http, "10.0.0.5", 3128, Some(SOURCE_SECRET));
+        let mut app = seed_app(&rt, &dir, vec![original], Some("office"), &store);
+        let path = dir.path().join("settings.toml");
+        let file_before = std::fs::read(&path).unwrap();
+        let settings_before = app.settings.clone();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.notice = None;
+
+        // Ручной ввод с возвратом порта к 3128 не делает форму грязной —
+        // дублирование не должно предупреждать о потере изменений.
+        {
+            let form = app.form.as_mut().unwrap();
+            form.port = "8080".into();
+            form.mark_port_edited();
+            form.port = "3128".into();
+            assert!(form.port_manual);
+        }
+        assert!(!app.form_dirty());
+        click_profiles_text(&mut app, &ctx, "Дублировать");
+        assert!(app.notice.is_none(), "чистая форма не должна давать предупреждение: {:?}", app.notice);
+        assert_eq!(app.form.as_ref().unwrap().name, "office (2)");
+        assert_eq!(app.settings, settings_before);
+        assert_eq!(std::fs::read(&path).unwrap(), file_before);
+        assert!(store.ops().is_empty());
+
+        // Грязный черновик: предупреждение не ошибка, копия открывается из
+        // сохранённого исходника, черновик отбрасывается без записи.
+        app.selected = Some(0);
+        app.form = Some(ProfileForm::from_profile(&app.settings.profiles[0]));
+        app.form.as_mut().unwrap().host = "draft.invalid".into();
+        app.form_error = Some("старая ошибка формы".into());
+        app.notice = None;
+        assert!(app.form_dirty());
+        click_profiles_text(&mut app, &ctx, "Дублировать");
+        let (message, is_error, _) =
+            app.notice.clone().expect("отмена грязного черновика должна быть сообщена");
+        assert_eq!(message, "Несохранённые изменения профиля отменены");
+        assert!(!is_error, "предупреждение не должно выглядеть ошибкой");
+        assert!(app.form_error.is_none());
+        let form = app.form.as_ref().expect("дубликат должен открыться");
+        assert_eq!(form.name, "office (2)");
+        assert_eq!(form.host, "10.0.0.5", "черновик должен быть заменён копией исходника");
+        assert_eq!(form.password, SOURCE_SECRET);
+        assert!(!form.show_password, "пароль копии должен быть скрыт");
+        assert_eq!(app.selected, None);
+        assert_eq!(app.settings, settings_before);
+        assert_eq!(std::fs::read(&path).unwrap(), file_before);
+        assert!(store.ops().is_empty(), "предупреждение не должно трогать хранилище: {:?}", store.ops());
+    }
+
+    #[test]
+    fn duplicate_password_edits_are_saved_under_final_name_without_touching_source() {
+        const COPY_SECRET: &str = "synthetic-76-copy-secret";
+        let rt = runtime();
+        let dir = TempDir::new("dup-secret-edits");
+        let store = Arc::new(RecordingStore::default());
+        let original = profile("office", ProxyKind::Http, "10.0.0.5", 3128, Some(SOURCE_SECRET));
+        let mut app = seed_app(&rt, &dir, vec![original.clone()], Some("office"), &store);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+        click_profiles_text(&mut app, &ctx, "Дублировать");
+        {
+            let form = app.form.as_mut().expect("копия должна открыться");
+            form.name = "office-copy".into();
+            form.password = COPY_SECRET.into();
+        }
+        click_editor_text(&mut app, &ctx, "Сохранить");
+        assert!(app.form_error.is_none(), "ошибка сохранения копии: {:?}", app.form_error);
+        assert!(app.flush_settings(), "сохранение копии не завершилось");
+
+        assert_eq!(app.settings.profiles.len(), 2);
+        assert_eq!(app.settings.profiles[0], original, "исходный профиль не должен меняться");
+        assert_eq!(app.settings.profiles[1].name, "office-copy");
+        assert_eq!(app.settings.profiles[1].password.as_deref(), Some(COPY_SECRET));
+        assert_eq!(store.stored(&profile_key("office")), Some(SOURCE_SECRET.to_string()));
+        assert_eq!(store.stored(&profile_key("office-copy")), Some(COPY_SECRET.to_string()));
+        assert_eq!(store.stored(&profile_key("office (2)")), None);
+        let ops = store.ops();
+        assert!(ops.iter().any(|op| op == &format!("set:{}", profile_key("office-copy"))), "{ops:?}");
+        assert!(
+            !ops.iter().any(|op| op == &format!("set:{}", profile_key("office"))),
+            "секрет исходника не должен перезаписываться: {ops:?}"
+        );
+        let text = std::fs::read_to_string(dir.path().join("settings.toml")).unwrap();
+        assert!(!text.contains(SOURCE_SECRET), "исходный пароль попал в файл: {text}");
+        assert!(!text.contains(COPY_SECRET), "пароль копии попал в файл: {text}");
+        store.clear_ops();
+
+        // Очистка пароля в следующей копии не удаляет секреты исходника и
+        // предыдущей копии и не записывает пустой секрет.
+        click_profiles_text(&mut app, &ctx, "Дублировать");
+        {
+            let form = app.form.as_mut().expect("вторая копия должна открыться");
+            assert_eq!(form.name, "office-copy (2)");
+            assert_eq!(form.password, COPY_SECRET);
+            form.password.clear();
+        }
+        click_editor_text(&mut app, &ctx, "Сохранить");
+        assert!(app.form_error.is_none(), "ошибка сохранения второй копии: {:?}", app.form_error);
+        assert!(app.flush_settings(), "сохранение второй копии не завершилось");
+        assert_eq!(app.settings.profiles.len(), 3);
+        assert_eq!(app.settings.profiles[2].name, "office-copy (2)");
+        assert_eq!(app.settings.profiles[2].password, None);
+        assert_eq!(store.stored(&profile_key("office")), Some(SOURCE_SECRET.to_string()));
+        assert_eq!(store.stored(&profile_key("office-copy")), Some(COPY_SECRET.to_string()));
+        assert_eq!(store.stored(&profile_key("office-copy (2)")), None);
+        let ops = store.ops();
+        assert!(
+            !ops.iter().any(|op| op == &format!("delete:{}", profile_key("office"))),
+            "секрет исходника не должен удаляться: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op == &format!("delete:{}", profile_key("office-copy"))),
+            "секрет копии не должен удаляться: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op == &format!("set:{}", profile_key("office-copy (2)"))),
+            "пустой пароль не должен записываться в хранилище: {ops:?}"
+        );
+        let reloaded = Settings::load(&dir.path().join("settings.toml"), store.as_ref()).unwrap();
+        assert_eq!(reloaded.profiles[0].password.as_deref(), Some(SOURCE_SECRET));
+        assert_eq!(reloaded.profiles[1].password.as_deref(), Some(COPY_SECRET));
+        assert_eq!(reloaded.profiles[2].password, None);
+    }
 }
 
 #[cfg(test)]

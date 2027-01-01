@@ -1388,4 +1388,54 @@ mod tests {
         http_default.set_kind(ProxyKind::Socks5);
         assert_eq!(http_default.port, "1080");
     }
+
+    #[test]
+    fn port_manual_is_excluded_from_equality_but_other_saved_fields_are_not() {
+        const SECRET: &str = "synthetic-76-equality-secret";
+        let source = duplicate_profile("office", ProxyKind::Http, 3128, Some(SECRET));
+        let baseline = ProfileForm::from_profile(&source);
+        assert!(!baseline.port_manual);
+
+        // Ручной ввод и возврат порта к значению по умолчанию оставляют
+        // port_manual=true, но сохранённые поля совпадают с исходными.
+        let mut form = baseline.clone();
+        form.mark_port_edited();
+        form.port = "8080".into();
+        assert_ne!(form, baseline, "изменённый порт должен делать форму отличной");
+        form.port = "3128".into();
+        assert!(form.port_manual, "признак ручного ввода нужен для защиты порта при смене типа");
+        assert_eq!(form, baseline, "возврат порта к значению по умолчанию не должен оставлять форму грязной");
+
+        // Для профиля с нестандартным портом признак ручного ввода также не
+        // влияет на сравнение, пока сохранённые поля не изменились.
+        let custom = duplicate_profile("custom", ProxyKind::Http, 8080, Some(SECRET));
+        let custom_baseline = ProfileForm::from_profile(&custom);
+        assert!(custom_baseline.port_manual);
+        let mut custom_form = custom_baseline.clone();
+        custom_form.mark_port_edited();
+        assert_eq!(custom_form, custom_baseline);
+        custom_form.port = "3128".into();
+        assert_ne!(custom_form, custom_baseline);
+        custom_form.port = "8080".into();
+        assert_eq!(custom_form, custom_baseline);
+
+        // Ручная реализация PartialEq не должна пропустить ни одно сохраняемое
+        // поле формы: иначе изменение настроек профиля не считалось бы грязным.
+        let assert_differs = |label: &str, mutate: fn(&mut ProfileForm)| {
+            let mut changed = baseline.clone();
+            mutate(&mut changed);
+            assert_ne!(changed, baseline, "поле {label} должно участвовать в сравнении");
+        };
+        assert_differs("original_name", |f| f.original_name = Some("other".into()));
+        assert_differs("name", |f| f.name = "other".into());
+        assert_differs("kind", |f| f.kind = ProxyKind::Socks5);
+        assert_differs("host", |f| f.host = "other.invalid".into());
+        assert_differs("port", |f| f.port = "8080".into());
+        assert_differs("username", |f| f.username = "other".into());
+        assert_differs("password", |f| f.password = "synthetic-76-other-password".into());
+        assert_differs("tls", |f| f.tls = false);
+        assert_differs("tls_server_name", |f| f.tls_server_name = "other.invalid".into());
+        assert_differs("tls_ca_file", |f| f.tls_ca_file = "/tmp/ca.pem".into());
+        assert_differs("tls_split", |f| f.tls_split = !f.tls_split);
+    }
 }
