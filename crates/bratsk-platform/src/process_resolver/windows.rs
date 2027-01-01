@@ -381,15 +381,16 @@ fn invalid_table() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        ipv4, parse_tcp_table, parse_udp_table, port, process_error, process_image_path, table_entries,
-        win32_error, TableBuffer,
+        get_table, ipv4, parse_tcp_table, parse_udp_table, port, process_error, process_image_path,
+        table_entries, win32_error, TableBuffer, MAX_TABLE_BYTES,
     };
+    use crate::process_resolver::{choose_candidate_with_owner, LocalSocket};
     use std::io;
     use std::mem::{offset_of, size_of};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-        ERROR_NOT_FOUND,
+        ERROR_NOT_FOUND, NO_ERROR,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
@@ -599,9 +600,9 @@ mod tests {
         assert_eq!(rows6[0].pid, 666);
     }
 
-    fn table_error<T>(result: io::Result<Vec<T>>) -> io::Error {
+    fn table_error<T>(result: io::Result<T>) -> io::Error {
         match result {
-            Ok(_) => panic!("ожидалась ошибка разбора таблицы"),
+            Ok(_) => panic!("ожидалась ошибка"),
             Err(error) => error,
         }
     }
@@ -674,5 +675,178 @@ mod tests {
         let error = process_image_path(0).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("PID 0"), "сообщение: {error}");
+    }
+
+    #[test]
+    fn get_table_treats_zero_size_insufficient_buffer_as_invalid_data() {
+        let calls = std::cell::Cell::new(0u32);
+        let error = table_error(get_table("GetExtendedTcpTable", |buf, size| {
+            calls.set(calls.get() + 1);
+            assert!(buf.is_null());
+            // SAFETY: get_table передаёт валидный указатель на размер таблицы.
+            unsafe { *size = 0 };
+            ERROR_INSUFFICIENT_BUFFER
+        }));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("нулевым размером"), "сообщение: {error}");
+        assert_eq!(calls.get(), 1);
+
+        let calls = std::cell::Cell::new(0u32);
+        let error = table_error(get_table("GetExtendedUdpTable", |buf, size| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            if call == 1 {
+                assert!(buf.is_null());
+                // SAFETY: get_table передаёт валидный указатель на размер таблицы.
+                unsafe { *size = 16 };
+                ERROR_INSUFFICIENT_BUFFER
+            } else {
+                assert!(!buf.is_null());
+                // SAFETY: get_table передаёт валидный указатель на размер таблицы.
+                unsafe { *size = 0 };
+                ERROR_INSUFFICIENT_BUFFER
+            }
+        }));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("нулевым размером"), "сообщение: {error}");
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn get_table_retries_and_returns_valid_buffer() {
+        let calls = std::cell::Cell::new(0u32);
+        let table = get_table("GetExtendedTcpTable", |buf, size| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            match call {
+                1 => {
+                    assert!(buf.is_null());
+                    // SAFETY: get_table передаёт валидный указатель на размер таблицы.
+                    unsafe { *size = 8 };
+                    ERROR_INSUFFICIENT_BUFFER
+                }
+                2 => {
+                    assert!(!buf.is_null());
+                    // SAFETY: буфер выровнен под u32, размер 8 байт достаточен для записи.
+                    unsafe {
+                        buf.cast::<u32>().write(0x1122_3344);
+                        *size = 16;
+                    }
+                    ERROR_INSUFFICIENT_BUFFER
+                }
+                _ => {
+                    assert!(!buf.is_null());
+                    // SAFETY: буфер выровнен под u32, размер 16 байт достаточен для записи.
+                    unsafe {
+                        buf.cast::<u32>().write(0x5566_7788);
+                        *size = 12;
+                    }
+                    NO_ERROR
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 3);
+        assert_eq!(table.bytes, 12);
+        assert_eq!(table.words.len(), 4);
+        assert_eq!(table.words[0], 0x5566_7788);
+    }
+
+    #[test]
+    fn get_table_handles_empty_table_and_error_cases() {
+        let empty = get_table("GetExtendedTcpTable", |buf, size| {
+            assert!(buf.is_null());
+            // SAFETY: get_table передаёт валидный указатель на размер таблицы.
+            unsafe { *size = 0 };
+            NO_ERROR
+        })
+        .unwrap();
+        assert_eq!(empty.bytes, 0);
+        assert!(empty.words.is_empty());
+
+        let denied = table_error(get_table("GetExtendedTcpTable", |_, size| {
+            // SAFETY: get_table передаёт валидный указатель на размер таблицы.
+            unsafe { *size = 0 };
+            ERROR_ACCESS_DENIED
+        }));
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+
+        let huge = table_error(get_table("GetExtendedUdpTable", |_, size| {
+            // SAFETY: get_table передаёт валидный указатель на размер таблицы.
+            unsafe { *size = u32::try_from(MAX_TABLE_BYTES + 1).unwrap() };
+            ERROR_INSUFFICIENT_BUFFER
+        }));
+        assert_eq!(huge.kind(), io::ErrorKind::InvalidData);
+        assert!(huge.to_string().contains("слишком большой"), "сообщение: {huge}");
+
+        let calls = std::cell::Cell::new(0u32);
+        let oversized = table_error(get_table("GetExtendedTcpTable", |buf, size| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            if call == 1 {
+                assert!(buf.is_null());
+                // SAFETY: get_table передаёт валидный указатель на размер таблицы.
+                unsafe { *size = 4 };
+                ERROR_INSUFFICIENT_BUFFER
+            } else {
+                // SAFETY: get_table передаёт валидный указатель на размер таблицы.
+                unsafe { *size = 8 };
+                NO_ERROR
+            }
+        }));
+        assert_eq!(oversized.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn udp_equal_rank_with_different_pids_is_ambiguous() {
+        let table = table_with_rows([
+            udp4_row((Ipv4Addr::new(127, 0, 0, 1), 5353), 1001),
+            udp4_row((Ipv4Addr::new(127, 0, 0, 1), 5353), 1002),
+        ]);
+        let mut rows = Vec::new();
+        parse_udp_table(AF_INET, &table, &mut rows).unwrap();
+        assert_eq!(rows.len(), 2);
+        let query = LocalSocket::udp(sa("127.0.0.1:5353"), None);
+        let error =
+            choose_candidate_with_owner(rows.iter(), &query, |row| &row.candidate, |row| u64::from(row.pid))
+                .err()
+                .expect("равный ранг UDP с разными PID должен быть неоднозначным");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("неоднозначный UDP-сокет"), "сообщение: {error}");
+
+        let same_pid = table_with_rows([
+            udp4_row((Ipv4Addr::new(127, 0, 0, 1), 5354), 2001),
+            udp4_row((Ipv4Addr::new(127, 0, 0, 1), 5354), 2001),
+        ]);
+        let mut rows_same = Vec::new();
+        parse_udp_table(AF_INET, &same_pid, &mut rows_same).unwrap();
+        let query = LocalSocket::udp(sa("127.0.0.1:5354"), None);
+        let chosen = choose_candidate_with_owner(
+            rows_same.iter(),
+            &query,
+            |row| &row.candidate,
+            |row| u64::from(row.pid),
+        )
+        .unwrap()
+        .expect("строки с тем же PID должны выбираться без неоднозначности");
+        assert_eq!(chosen.pid, 2001);
+
+        let ranked = table_with_rows([
+            udp4_row((Ipv4Addr::UNSPECIFIED, 5355), 3001),
+            udp4_row((Ipv4Addr::new(127, 0, 0, 1), 5355), 3002),
+        ]);
+        let mut rows_ranked = Vec::new();
+        parse_udp_table(AF_INET, &ranked, &mut rows_ranked).unwrap();
+        let query = LocalSocket::udp(sa("127.0.0.1:5355"), None);
+        let chosen = choose_candidate_with_owner(
+            rows_ranked.iter(),
+            &query,
+            |row| &row.candidate,
+            |row| u64::from(row.pid),
+        )
+        .unwrap()
+        .expect("точный локальный адрес важнее wildcard того же порта");
+        assert_eq!(chosen.pid, 3002);
     }
 }

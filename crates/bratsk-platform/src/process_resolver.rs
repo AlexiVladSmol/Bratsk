@@ -595,4 +595,61 @@ mod tests {
             LocalSocket::tcp(sa("[::ffff:127.0.0.1]:40000"), Some(sa("[::ffff:127.0.0.1]:18080")));
         assert!(choose_candidate([&v4_row], &query_mapped, |row| row).is_some());
     }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn owned_candidate(
+        local: &str,
+        remote: Option<&str>,
+        listening: bool,
+        has_owner: bool,
+        owner: u64,
+    ) -> (RowCandidate, u64) {
+        (candidate(local, remote, listening, has_owner), owner)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn udp_equal_rank_with_different_owners_is_rejected_as_ambiguous() {
+        let first = owned_candidate("127.0.0.1:5353", None, false, true, 101);
+        let second = owned_candidate("127.0.0.1:5353", None, false, true, 202);
+        let query = LocalSocket::udp(sa("127.0.0.1:5353"), None);
+        for rows in [[&first, &second], [&second, &first]] {
+            let error = choose_candidate_with_owner(rows, &query, |row| &row.0, |row| row.1)
+                .err()
+                .expect("ничья разных владельцев UDP должна быть явной ошибкой");
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            let message = error.to_string();
+            assert!(message.contains("неоднозначный UDP-сокет"), "сообщение: {message}");
+            assert!(message.contains("127.0.0.1:5353"), "сообщение: {message}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn udp_equal_rank_with_same_owner_is_accepted() {
+        let first = owned_candidate("127.0.0.1:5354", None, false, true, 303);
+        let second = owned_candidate("127.0.0.1:5354", Some("127.0.0.1:9000"), false, true, 303);
+        let query = LocalSocket::udp(sa("127.0.0.1:5354"), None);
+        let chosen = choose_candidate_with_owner([&first, &second], &query, |row| &row.0, |row| row.1)
+            .unwrap()
+            .expect("одинаковый владелец не должен считаться неоднозначностью");
+        assert_eq!(chosen.1, 303);
+        assert_eq!(chosen.0.remote, None);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn udp_ambiguity_is_cleared_by_better_ranked_candidate() {
+        let lower_1 = owned_candidate("127.0.0.1:5355", None, false, true, 10);
+        let lower_2 = owned_candidate("127.0.0.1:5355", None, false, true, 20);
+        let best = owned_candidate("127.0.0.1:5355", Some("127.0.0.1:9000"), false, true, 30);
+        let query = LocalSocket::udp(sa("127.0.0.1:5355"), Some(sa("127.0.0.1:9000")));
+        for rows in [[&lower_1, &lower_2, &best], [&lower_1, &best, &lower_2], [&best, &lower_1, &lower_2]] {
+            let chosen = choose_candidate_with_owner(rows, &query, |row| &row.0, |row| row.1)
+                .unwrap()
+                .expect("лучший кандидат должен выбираться без ошибки");
+            assert_eq!(chosen.1, 30);
+            assert_eq!(chosen.0.remote, Some(sa("127.0.0.1:9000")));
+        }
+    }
 }

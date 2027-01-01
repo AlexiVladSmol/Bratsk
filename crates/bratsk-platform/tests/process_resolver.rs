@@ -155,6 +155,78 @@ async fn platform_resolver_async_returns_explicit_error_for_unknown_socket() {
     );
 }
 
+fn assert_send<T: Send>() {}
+fn assert_send_sync<T: Send + Sync>() {}
+fn assert_process_resolver<T: ProcessResolver>() {}
+
+#[test]
+fn resolver_public_contract_types_and_traits() {
+    assert_send_sync::<PlatformProcessResolver>();
+    assert_send_sync::<UnsupportedProcessResolver>();
+    assert_send_sync::<Arc<dyn ProcessResolver>>();
+    assert_send::<bratsk_platform::process_resolver::ProcessFuture>();
+    assert_process_resolver::<PlatformProcessResolver>();
+    assert_process_resolver::<UnsupportedProcessResolver>();
+}
+
+#[cfg(target_os = "linux")]
+const PROC_HEADER: &str =
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+
+#[cfg(target_os = "linux")]
+fn proc_v4(ip: std::net::Ipv4Addr, port: u16) -> String {
+    format!("{:08X}:{port:04X}", u32::from_ne_bytes(ip.octets()))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_v6(ip: std::net::Ipv6Addr, port: u16) -> String {
+    let mut address = String::with_capacity(32);
+    for chunk in ip.octets().as_chunks::<4>().0 {
+        address.push_str(&format!("{:08X}", u32::from_ne_bytes(*chunk)));
+    }
+    format!("{address}:{port:04X}")
+}
+
+#[cfg(target_os = "linux")]
+fn proc_row(sl: usize, local: &str, remote: &str, state: &str, uid: u32, inode: u64) -> String {
+    format!(
+        "{sl:4}: {local} {remote} {state} 00000000:00000000 00:00000000 00000000 {uid} 0 {inode} 1 0 0 0 0\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn proc_add_holder(root: &Path, pid: u32, inode: u64, exe: Option<&str>) {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let dir = root.join(pid.to_string());
+    fs::create_dir_all(dir.join("fd")).unwrap();
+    symlink(format!("socket:[{inode}]"), dir.join("fd").join("7")).unwrap();
+    if let Some(exe) = exe {
+        symlink(exe, dir.join("exe")).unwrap();
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn assert_resolves_current_process_sockets(resolver: &impl ProcessResolver) {
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+
+    let pid = std::process::id();
+    let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(server_addr).unwrap();
+    let (_accepted, _) = listener.accept().unwrap();
+    let info = resolver.resolve_tcp(client.local_addr().unwrap(), Some(server_addr)).unwrap();
+    assert_eq!(info.pid, pid);
+    assert_eq!(std::fs::canonicalize(info.executable()).unwrap(), exe);
+
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let info = resolver.resolve_udp(udp.local_addr().unwrap(), None).unwrap();
+    assert_eq!(info.pid, pid);
+    assert_eq!(std::fs::canonicalize(info.executable()).unwrap(), exe);
+}
+
 #[cfg(target_os = "linux")]
 fn fake_linux_proc(pid: u32, inode: u64, exe: &str) -> tempfile::TempDir {
     use std::fs;
@@ -292,22 +364,119 @@ fn linux_resolver_udp_wildcard_respects_family_and_dual_stack_ambiguity() {
 #[test]
 fn linux_resolver_finds_current_process_for_real_tcp_and_udp_sockets() {
     use bratsk_platform::LinuxProcessResolver;
-    use std::net::{TcpListener, TcpStream, UdpSocket};
 
-    let resolver = LinuxProcessResolver::new();
-    let pid = std::process::id();
-    let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+    assert_resolves_current_process_sockets(&LinuxProcessResolver::new());
+}
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let server_addr = listener.local_addr().unwrap();
-    let client = TcpStream::connect(server_addr).unwrap();
-    let (_accepted, _) = listener.accept().unwrap();
-    let info = resolver.resolve_tcp(client.local_addr().unwrap(), Some(server_addr)).unwrap();
-    assert_eq!(info.pid, pid);
-    assert_eq!(std::fs::canonicalize(info.executable()).unwrap(), exe);
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn platform_resolver_finds_current_process_for_real_tcp_and_udp_sockets() {
+    assert_resolves_current_process_sockets(&platform_process_resolver());
+}
 
-    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let info = resolver.resolve_udp(udp.local_addr().unwrap(), None).unwrap();
-    assert_eq!(info.pid, pid);
-    assert_eq!(std::fs::canonicalize(info.executable()).unwrap(), exe);
+#[cfg(windows)]
+#[test]
+fn windows_resolver_finds_current_process_for_real_tcp_and_udp_sockets() {
+    use bratsk_platform::WindowsProcessResolver;
+
+    assert_resolves_current_process_sockets(&WindowsProcessResolver::new());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_resolver_reports_ambiguous_udp_equal_rank_owners() {
+    use bratsk_platform::LinuxProcessResolver;
+    use std::fs;
+    use std::net::Ipv4Addr;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("net")).unwrap();
+    let uid = fs::metadata(root).unwrap().uid();
+    let local = proc_v4(Ipv4Addr::new(127, 0, 0, 1), 5353);
+    let remote = proc_v4(Ipv4Addr::UNSPECIFIED, 0);
+    fs::write(
+        root.join("net").join("udp"),
+        format!(
+            "{PROC_HEADER}{}{}",
+            proc_row(0, &local, &remote, "07", uid, 24001),
+            proc_row(1, &local, &remote, "07", uid, 24002)
+        ),
+    )
+    .unwrap();
+    proc_add_holder(root, 8101, 24001, Some("/usr/bin/udp-a"));
+    proc_add_holder(root, 8102, 24002, Some("/usr/bin/udp-b"));
+    let resolver = LinuxProcessResolver::with_proc_root(root);
+    let error = resolver
+        .resolve_udp(sa("127.0.0.1:5353"), None)
+        .expect_err("равный ранг UDP с разными inode должен быть неоднозначным");
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("неоднозначный UDP-сокет"), "сообщение: {error}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_resolver_continues_after_holder_pid_vanishes() {
+    use bratsk_platform::LinuxProcessResolver;
+    use std::fs;
+    use std::net::Ipv4Addr;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("net")).unwrap();
+    let uid = fs::metadata(root).unwrap().uid();
+    let local = proc_v4(Ipv4Addr::new(127, 0, 0, 1), 40040);
+    let remote = proc_v4(Ipv4Addr::new(127, 0, 0, 1), 18080);
+    fs::write(
+        root.join("net").join("tcp"),
+        format!("{PROC_HEADER}{}", proc_row(0, &local, &remote, "01", uid, 25001)),
+    )
+    .unwrap();
+    // Первый PID исчез между чтением fd и exe: остаётся только fd-ссылка.
+    proc_add_holder(root, 100, 25001, None);
+    proc_add_holder(root, 200, 25001, Some("/usr/bin/survivor"));
+    let resolver = LinuxProcessResolver::with_proc_root(root);
+    let socket = LocalSocket::tcp(sa("127.0.0.1:40040"), Some(sa("127.0.0.1:18080")));
+    let info = resolver.resolve(&socket).unwrap();
+    assert_eq!(info.pid, 200);
+    assert_eq!(info.executable(), Path::new("/usr/bin/survivor"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_resolver_keeps_readable_table_when_other_table_is_denied() {
+    use bratsk_platform::LinuxProcessResolver;
+    use std::fs;
+    use std::net::Ipv6Addr;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("net")).unwrap();
+    let uid = fs::metadata(root).unwrap().uid();
+    if uid == 0 {
+        return;
+    }
+    let tcp = root.join("net").join("tcp");
+    let tcp6 = root.join("net").join("tcp6");
+    let local6 = proc_v6(Ipv6Addr::LOCALHOST, 40050);
+    let remote6 = proc_v6(Ipv6Addr::LOCALHOST, 18080);
+    fs::write(&tcp, PROC_HEADER).unwrap();
+    fs::write(&tcp6, format!("{PROC_HEADER}{}", proc_row(0, &local6, &remote6, "01", uid, 26001))).unwrap();
+    proc_add_holder(root, 8201, 26001, Some("/usr/bin/v6-survivor"));
+    fs::set_permissions(&tcp, fs::Permissions::from_mode(0o000)).unwrap();
+    let resolver = LinuxProcessResolver::with_proc_root(root);
+    let result = resolver.resolve_tcp(sa("[::1]:40050"), Some(sa("[::1]:18080")));
+    fs::set_permissions(&tcp, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(result.unwrap().pid, 8201);
+
+    // Если совпадения в доступной таблице нет, запрет на другую таблицу
+    // сохраняется как PermissionDenied, а не превращается в NotFound.
+    fs::write(&tcp6, PROC_HEADER).unwrap();
+    fs::set_permissions(&tcp, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = resolver.resolve_tcp(sa("[::1]:40051"), Some(sa("[::1]:18080")));
+    fs::set_permissions(&tcp, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 }

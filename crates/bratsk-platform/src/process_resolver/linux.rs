@@ -990,4 +990,120 @@ mod tests {
             ProcessInfo { pid: 120, path: PathBuf::from("/usr/bin/p120") }
         );
     }
+
+    #[test]
+    fn udp_equal_rank_with_different_inodes_is_ambiguous() {
+        let proc = FakeProc::new();
+        let local = v4("127.0.0.1", 5353);
+        let wildcard_remote = v4("0.0.0.0", 0);
+        proc.write_table(
+            "udp",
+            &format!(
+                "{HEADER}{}{}{}",
+                table_row(0, &local, &wildcard_remote, "07", proc.uid, 21001),
+                table_row(1, &local, &wildcard_remote, "07", proc.uid, 21002),
+                table_row(2, &v4("0.0.0.0", 5354), &wildcard_remote, "07", proc.uid, 21003),
+            ),
+        );
+        proc.add_process(6001, 21001, "/usr/bin/udp-a");
+        proc.add_process(6002, 21002, "/usr/bin/udp-b");
+        proc.add_process(6003, 21003, "/usr/bin/udp-wild");
+        let resolver = proc.resolver();
+        let error = assert_kind(resolver.resolve_udp(sa("127.0.0.1:5353"), None), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("неоднозначный UDP-сокет"), "сообщение: {error}");
+        assert_eq!(
+            resolver.resolve_udp(sa("127.0.0.1:5354"), None).unwrap().pid,
+            6003,
+            "одиночный wildcard другого порта не становится неоднозначным"
+        );
+    }
+
+    #[test]
+    fn udp_inherited_inode_prefers_lowest_pid_without_ambiguity() {
+        let proc = FakeProc::new();
+        proc.write_table(
+            "udp",
+            &format!(
+                "{HEADER}{}",
+                table_row(0, &v4("127.0.0.1", 5355), &v4("0.0.0.0", 0), "07", proc.uid, 21101)
+            ),
+        );
+        proc.add_process(7002, 21101, "/usr/bin/inherited-b");
+        proc.add_process(7001, 21101, "/usr/bin/inherited-a");
+        assert_eq!(
+            proc.resolver().resolve_udp(sa("127.0.0.1:5355"), None).unwrap(),
+            ProcessInfo { pid: 7001, path: PathBuf::from("/usr/bin/inherited-a") }
+        );
+    }
+
+    #[test]
+    fn vanished_holder_falls_back_to_next_pid_with_same_inode() {
+        let proc = FakeProc::new();
+        let local = v4("127.0.0.1", 40020);
+        let remote = v4("127.0.0.1", 18080);
+        proc.write_table("tcp", &format!("{HEADER}{}", table_row(0, &local, &remote, "01", proc.uid, 22001)));
+        proc.add_fd_only(100, 22001);
+        proc.add_process(200, 22001, "/usr/bin/survivor");
+        assert_eq!(
+            proc.resolver().resolve(&tcp("127.0.0.1:40020", "127.0.0.1:18080")).unwrap(),
+            ProcessInfo { pid: 200, path: PathBuf::from("/usr/bin/survivor") }
+        );
+
+        let gone = FakeProc::new();
+        gone.write_table(
+            "tcp",
+            &format!("{HEADER}{}", table_row(0, &v4("127.0.0.1", 40021), &remote, "01", gone.uid, 22002)),
+        );
+        gone.add_fd_only(100, 22002);
+        gone.add_fd_only(200, 22002);
+        assert_kind(
+            gone.resolver().resolve(&tcp("127.0.0.1:40021", "127.0.0.1:18080")),
+            io::ErrorKind::NotFound,
+        );
+    }
+
+    #[test]
+    fn denied_table_does_not_hide_readable_other_family_table() {
+        let proc = FakeProc::new();
+        if proc.uid == 0 {
+            return;
+        }
+        proc.write_table("tcp", HEADER);
+        proc.write_table(
+            "tcp6",
+            &format!("{HEADER}{}", table_row(0, &v6("::1", 40030), &v6("::1", 18080), "01", proc.uid, 23001)),
+        );
+        proc.add_process(7001, 23001, "/usr/bin/v6-readable");
+        let tcp_path = proc.root().join("net").join("tcp");
+        fs::set_permissions(&tcp_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = proc.resolver().resolve(&tcp("[::1]:40030", "[::1]:18080"));
+        fs::set_permissions(&tcp_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(result.unwrap(), ProcessInfo { pid: 7001, path: PathBuf::from("/usr/bin/v6-readable") });
+
+        let reverse = FakeProc::new();
+        reverse.write_table(
+            "tcp",
+            &format!(
+                "{HEADER}{}",
+                table_row(0, &v4("127.0.0.1", 40031), &v4("127.0.0.1", 18080), "01", reverse.uid, 23002)
+            ),
+        );
+        reverse.write_table("tcp6", HEADER);
+        reverse.add_process(7002, 23002, "/usr/bin/v4-readable");
+        let tcp6_path = reverse.root().join("net").join("tcp6");
+        fs::set_permissions(&tcp6_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = reverse.resolver().resolve(&tcp("127.0.0.1:40031", "127.0.0.1:18080"));
+        fs::set_permissions(&tcp6_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(result.unwrap().pid, 7002);
+
+        let absent = FakeProc::new();
+        absent.write_table("tcp6", HEADER);
+        let tcp_path = absent.root().join("net").join("tcp");
+        fs::write(&tcp_path, HEADER).unwrap();
+        fs::set_permissions(&tcp_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = absent.resolver().resolve(&tcp("[::1]:40032", "[::1]:18080"));
+        fs::set_permissions(&tcp_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = assert_kind(result, io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("чтение"), "сообщение: {error}");
+    }
 }
