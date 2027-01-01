@@ -15,7 +15,7 @@ use bratsk_app::engine::{RecoveryEvent, ShutdownOutcome};
 use bratsk_app::settings::{SaveEvents, SettingsSaver};
 use bratsk_app::{Engine, LogBuffer, LogLine, Mode, SecretStore, Settings, Status};
 use bratsk_core::inbound::check_listen_policy;
-use bratsk_core::{ProxyKind, ProxyProfile};
+use bratsk_core::{credential_redaction_secrets, redact_secrets_in_text, ProxyKind, ProxyProfile};
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{RecoveryReport, SystemOps};
 use eframe::egui::{self, RichText};
@@ -446,39 +446,53 @@ impl BratskApp {
             notice: None,
             pending_external_start: None,
         };
-        app.engine.set_redaction_profiles(&app.settings.profiles);
+        app.sync_redaction_to_engine();
         app.process_recovery_events();
         app
     }
 
+    /// Секреты несохранённой формы: логин, пароль, пара и Basic-токен.
+    fn form_redaction_secrets(&self) -> Vec<String> {
+        let Some(form) = &self.form else { return Vec::new() };
+        let username = (!form.username.is_empty()).then_some(form.username.as_str());
+        let password = (!form.password.is_empty()).then_some(form.password.as_str());
+        let mut secrets = credential_redaction_secrets(username, password);
+        // Прежнее поведение: пара с пустым логином тоже скрывалась формой.
+        if form.username.is_empty() && !form.password.is_empty() {
+            secrets.push(format!("{}:{}", form.username, form.password));
+        }
+        let trimmed = form.username.trim();
+        if !trimmed.is_empty() && trimmed != form.username {
+            secrets.extend(credential_redaction_secrets(Some(trimmed), password));
+        }
+        secrets
+    }
+
+    /// Общий список редактирования: секреты всех сохранённых профилей и
+    /// несохранённой формы, включая пары и Basic-токены.
+    fn redaction_secrets(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        for profile in &self.settings.profiles {
+            secrets.extend(profile.redaction_secrets());
+        }
+        secrets.extend(self.form_redaction_secrets());
+        secrets
+    }
+
     /// Скрывает в тексте уведомления известные секреты текущих профилей и формы.
     fn redact_notice_text(&self, text: &str) -> String {
-        let mut out = text.to_string();
-        for profile in &self.settings.profiles {
-            out = profile.redact_secrets(&out);
-        }
-        if let Some(form) = &self.form {
-            let mut secrets: Vec<String> = Vec::new();
-            if !form.username.is_empty() {
-                secrets.push(form.username.clone());
-            }
-            if !form.password.is_empty() {
-                secrets.push(form.password.clone());
-            }
-            if !form.username.is_empty() || !form.password.is_empty() {
-                secrets.push(format!("{}:{}", form.username, form.password));
-            }
-            secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
-            for secret in secrets {
-                if !secret.is_empty() {
-                    out = out.replace(&secret, "***");
-                }
-            }
-        }
-        out
+        redact_secrets_in_text(text, &self.redaction_secrets())
+    }
+
+    /// Передаёт движку общий список секретов профилей и несохранённой формы,
+    /// чтобы статусы, ошибки восстановления и журнал не раскрывали их.
+    fn sync_redaction_to_engine(&self) {
+        let extra = self.form_redaction_secrets();
+        self.engine.set_redaction_profiles_and_extra_secrets(&self.settings.profiles, &extra);
     }
 
     fn notify(&mut self, text: impl Into<String>, is_error: bool) {
+        self.sync_redaction_to_engine();
         let text = text.into();
         let text = self.redact_notice_text(&text);
         self.notice = Some((text, is_error, Instant::now()));
@@ -486,12 +500,15 @@ impl BratskApp {
 
     /// Переносит в уведомления события восстановления системного прокси.
     fn process_recovery_events(&mut self) {
+        self.sync_redaction_to_engine();
         for event in self.engine.take_recovery_events() {
             match event {
                 RecoveryEvent::Recovered { undone } => {
                     if undone.is_empty() {
                         info!("системный прокси восстановлен");
                     } else {
+                        let undone: Vec<String> =
+                            undone.iter().map(|item| self.redact_notice_text(item)).collect();
                         info!("системный прокси восстановлен: {}", undone.join("; "));
                     }
                     self.notice = None;
@@ -515,7 +532,7 @@ impl BratskApp {
             self.notify("Приложение завершает работу — повтор отката отменён", true);
             return;
         }
-        self.engine.set_redaction_profiles(&self.settings.profiles);
+        self.sync_redaction_to_engine();
         if let Err(message) = self.engine.start_recovery_retry() {
             let message = self.redact_notice_text(&message);
             error!("{message}");
@@ -540,7 +557,7 @@ impl BratskApp {
     /// очередь сохранения. Возвращает `true`, если задание принято; ошибка
     /// записи появится позже через уведомление после [`Self::poll`].
     fn save_settings(&mut self) -> bool {
-        self.engine.set_redaction_profiles(&self.settings.profiles);
+        self.sync_redaction_to_engine();
         let saver = self.saver();
         match saver.enqueue(&self.settings, &self.removed) {
             Some(_) => true,
@@ -562,8 +579,9 @@ impl BratskApp {
         if let Some(failure) = failure {
             if !stale_failure {
                 had_failure = true;
-                error!("не удалось сохранить настройки: {}", failure.message);
-                self.notify(format!("Не удалось сохранить настройки: {}", failure.message), true);
+                let message = self.redact_notice_text(&failure.message);
+                error!("не удалось сохранить настройки: {message}");
+                self.notify(format!("Не удалось сохранить настройки: {message}"), true);
             }
         }
         if let Some(success) = success {
@@ -592,8 +610,9 @@ impl BratskApp {
             Ok(()) => true,
             Err(e) => {
                 if !had_failure {
-                    error!("не удалось сохранить настройки: {e}");
-                    self.notify(format!("Не удалось сохранить настройки: {e}"), true);
+                    let message = self.redact_notice_text(&e.to_string());
+                    error!("не удалось сохранить настройки: {message}");
+                    self.notify(format!("Не удалось сохранить настройки: {message}"), true);
                 }
                 false
             }
@@ -609,6 +628,7 @@ impl BratskApp {
     }
 
     fn request_start(&mut self) {
+        self.sync_redaction_to_engine();
         if self.shutdown.close_requested() {
             self.pending_external_start = None;
             self.notify("Приложение завершает работу — запуск отменён", true);
@@ -638,6 +658,7 @@ impl BratskApp {
 
     fn external_consent_modal(&mut self, ctx: &egui::Context) {
         let Some(req) = self.pending_external_start.clone() else { return };
+        self.sync_redaction_to_engine();
         if self.shutdown.close_requested() {
             self.pending_external_start = None;
             self.notify("Приложение завершает работу — запуск отменён", true);
@@ -729,13 +750,17 @@ impl BratskApp {
     }
 
     fn poll(&mut self) {
+        self.sync_redaction_to_engine();
         self.poll_save_results();
         self.process_recovery_events();
         let new = self.log.since(self.log_seq);
         if let Some(last) = new.last() {
             self.log_seq = last.seq;
         }
-        self.log_lines.extend(new);
+        for mut line in new {
+            line.message = self.redact_notice_text(&line.message);
+            self.log_lines.push(line);
+        }
         let excess = self.log_lines.len().saturating_sub(5000);
         self.log_lines.drain(..excess);
 
@@ -761,6 +786,7 @@ impl BratskApp {
     // ---------- верхняя панель ----------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        self.sync_redaction_to_engine();
         self.process_recovery_events();
         let palette = palette::current(ui);
         let status = self.engine.status();
@@ -972,7 +998,10 @@ impl BratskApp {
                     let (mark, mark_color) = match self.checks.get(&p.name) {
                         Some(Check::Running(_)) => (" — проверка…".to_string(), palette.muted),
                         Some(Check::Done(Ok(d))) => (format!(" — {} мс", d.as_millis()), palette.success),
-                        Some(Check::Done(Err(e))) => (format!(" — ошибка: {}", error_kind(e)), palette.error),
+                        Some(Check::Done(Err(e))) => {
+                            let message = self.redact_notice_text(e);
+                            (format!(" — ошибка: {}", error_kind(&message)), palette.error)
+                        }
                         None => (String::new(), palette.muted),
                     };
                     let fmt = |color| egui::TextFormat { color, ..Default::default() };
@@ -1358,7 +1387,8 @@ impl BratskApp {
             self.pick_ca_file();
         }
         if let Some(e) = &self.form_error {
-            ui.colored_label(palette.error, e);
+            let text = self.redact_notice_text(e);
+            ui.colored_label(palette.error, text);
         }
 
         ui.add_space(6.0);
@@ -1380,7 +1410,8 @@ impl BratskApp {
                         ui.colored_label(palette.success, format!("прокси работает, {} мс", d.as_millis()));
                     }
                     Check::Done(Err(e)) => {
-                        ui.colored_label(palette.error, format!("ошибка: {e}"));
+                        let message = self.redact_notice_text(e);
+                        ui.colored_label(palette.error, format!("ошибка: {message}"));
                     }
                 }
             }
@@ -1467,7 +1498,8 @@ impl BratskApp {
         self.pending_external_start = None;
         self.form = self.selected.map(|i| ProfileForm::from_profile(&self.settings.profiles[i]));
         if self.save_settings() {
-            info!("профиль «{name}» сохранён");
+            let safe_name = self.redact_notice_text(&name);
+            info!("профиль «{safe_name}» сохранён");
             if let Status::Running { profile, .. } = self.engine.status() {
                 if profile == name {
                     self.notify("Изменения профиля вступят в силу после перезапуска (Стоп → Старт)", false);
@@ -1713,7 +1745,9 @@ impl BratskApp {
     // ---------- окно лога ----------
 
     fn log_panel(&mut self, ui: &mut egui::Ui) {
+        self.sync_redaction_to_engine();
         let palette = palette::current(ui);
+        let secrets = self.redaction_secrets();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong("Журнал");
@@ -1781,17 +1815,29 @@ impl BratskApp {
                         Level::INFO => ui.visuals().text_color(),
                         _ => palette.muted,
                     };
-                    ui.label(RichText::new(l.to_string()).monospace().color(color));
+                    let message = redact_secrets_in_text(&l.message, &secrets);
+                    let shown = format!("{} {:<7} {}", l.time, l.level_label(), message);
+                    ui.label(RichText::new(shown).monospace().color(color));
                 }
             },
         );
     }
 
     fn export_log(&self) -> std::io::Result<PathBuf> {
+        self.sync_redaction_to_engine();
         let dir = bratsk_app::config_dir().join("logs");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("bratsk-{}.log", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-        let text: String = self.log_lines.iter().map(|l| format!("{l}\n")).collect();
+        let secrets = self.redaction_secrets();
+        let text: String = self
+            .log_lines
+            .iter()
+            .map(|l| {
+                let message = redact_secrets_in_text(&l.message, &secrets);
+                let line = format!("{} {:<7} {}", l.time, l.level_label(), message);
+                format!("{line}\n")
+            })
+            .collect();
         std::fs::write(&path, text)?;
         Ok(path)
     }
@@ -1834,11 +1880,13 @@ impl eframe::App for BratskApp {
                 self.advanced_section(ui);
             });
         });
+        self.sync_redaction_to_engine();
         self.external_consent_modal(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Закрытие окна: единый путь остановки с ограниченным ожиданием отката.
+        self.sync_redaction_to_engine();
         let _ = self.shutdown.stop_and_wait();
         // Последнее корректное состояние настроек не теряется при выходе.
         let _ = self.flush_settings();

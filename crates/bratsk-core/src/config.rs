@@ -119,36 +119,66 @@ impl ProxyProfile {
         })
     }
 
+    /// Значения, которые нужно скрывать в тексте: логин, пароль, пара
+    /// `логин:пароль` и основанный на ней Basic-токен.
+    pub fn redaction_secrets(&self) -> Vec<String> {
+        credential_redaction_secrets(self.username.as_deref(), self.password.as_deref())
+    }
+
     /// Скрывает логин, пароль и основанный на них заголовок авторизации в тексте.
     pub fn redact_secrets(&self, text: &str) -> String {
-        use base64::Engine as _;
-
-        let mut secrets: Vec<String> = Vec::new();
-        let push = |value: &str, secrets: &mut Vec<String>| {
-            if !value.is_empty() {
-                secrets.push(value.to_string());
-            }
-        };
-        if let Some(user) = &self.username {
-            push(user, &mut secrets);
-        }
-        if let Some(password) = &self.password {
-            push(password, &mut secrets);
-        }
-        if let Some((user, password)) = self.credentials() {
-            let pair = format!("{user}:{password}");
-            push(&pair, &mut secrets);
-            let token = base64::engine::general_purpose::STANDARD.encode(pair.as_bytes());
-            push(&format!("Basic {token}"), &mut secrets);
-            push(&token, &mut secrets);
-        }
-        secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
-        let mut out = text.to_string();
-        for secret in secrets {
-            out = out.replace(&secret, "***");
-        }
-        out
+        redact_secrets_in_text(text, &self.redaction_secrets())
     }
+}
+
+/// Значения, которые нужно скрывать для пары «логин/пароль»: сам логин,
+/// пароль, пара `логин:пароль` и основанный на ней заголовок `Basic`.
+pub fn credential_redaction_secrets(username: Option<&str>, password: Option<&str>) -> Vec<String> {
+    use base64::Engine as _;
+
+    fn push(secrets: &mut Vec<String>, value: &str) {
+        if !value.is_empty() {
+            secrets.push(value.to_string());
+        }
+    }
+
+    let mut secrets = Vec::new();
+    if let Some(user) = username {
+        push(&mut secrets, user);
+    }
+    if let Some(pass) = password {
+        push(&mut secrets, pass);
+    }
+    if let Some(user) = username.filter(|user| !user.is_empty()) {
+        let pass = password.unwrap_or("");
+        let pair = format!("{user}:{pass}");
+        push(&mut secrets, &pair);
+        let token = base64::engine::general_purpose::STANDARD.encode(pair.as_bytes());
+        push(&mut secrets, &format!("Basic {token}"));
+        push(&mut secrets, &token);
+    }
+    secrets
+}
+
+/// Скрывает перечисленные секреты в тексте от самых длинных к коротким,
+/// чтобы короткий логин не разрезал пару или Base64-токен.
+pub fn redact_secrets_in_text(text: &str, secrets: &[String]) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut ordered: Vec<&str> =
+        secrets.iter().map(String::as_str).filter(|secret| !secret.is_empty()).collect();
+    if ordered.is_empty() {
+        return text.to_string();
+    }
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let mut out = text.to_string();
+    for secret in ordered {
+        if out.contains(secret) {
+            out = out.replace(secret, "***");
+        }
+    }
+    out
 }
 
 impl fmt::Debug for ProxyProfile {

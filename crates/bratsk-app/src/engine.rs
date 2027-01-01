@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use bratsk_core::dialer::{Dialer, DirectDialer};
 use bratsk_core::inbound::{check_listen_policy, system_proxy_addr, LocalProxy};
 use bratsk_core::relay::{SpeedMeter, Stats, StatsSnapshot, TransferRate};
-use bratsk_core::{ProxyProfile, TargetAddr, Upstream};
+use bratsk_core::{redact_secrets_in_text, ProxyProfile, TargetAddr, Upstream};
 use bratsk_platform::journal::{JournalError, Redactor};
 use bratsk_platform::{RecoveryReport, SystemChanges, SystemOps, SystemProxyState};
 use tokio::net::TcpListener;
@@ -122,12 +122,57 @@ impl RecoveryState {
     }
 }
 
+/// Общий список редактирования: секреты всех профилей и несохранённых
+/// учётных данных формы. Значения заменяются от длинных к коротким, чтобы
+/// короткий логин не разрезал пару или Basic-токен.
+#[derive(Default)]
+struct RedactionState {
+    profile_secrets: Vec<String>,
+    extra_secrets: Vec<String>,
+    combined: Vec<String>,
+}
+
+impl RedactionState {
+    fn rebuild(&mut self) {
+        self.combined.clear();
+        self.combined.extend(self.profile_secrets.iter().cloned());
+        self.combined.extend(self.extra_secrets.iter().cloned());
+        self.combined.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    }
+
+    fn set_profiles(&mut self, profiles: &[ProxyProfile]) {
+        self.profile_secrets.clear();
+        for profile in profiles {
+            self.profile_secrets.extend(profile.redaction_secrets());
+        }
+        self.rebuild();
+    }
+
+    fn set_extra(&mut self, extra: &[String]) {
+        self.extra_secrets = extra.to_vec();
+        self.rebuild();
+    }
+
+    fn set_profiles_and_extra(&mut self, profiles: &[ProxyProfile], extra: &[String]) {
+        self.profile_secrets.clear();
+        for profile in profiles {
+            self.profile_secrets.extend(profile.redaction_secrets());
+        }
+        self.extra_secrets = extra.to_vec();
+        self.rebuild();
+    }
+
+    fn redact(&self, text: &str) -> String {
+        redact_secrets_in_text(text, &self.combined)
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     recovery: Mutex<RecoveryState>,
-    /// Профили, чьи логины/пароли и заголовки авторизации скрываются в
-    /// сообщениях об ошибках восстановления и журнале.
-    redaction_profiles: Mutex<Vec<ProxyProfile>>,
+    /// Секреты всех профилей и формы, скрываемые в сообщениях об ошибках
+    /// восстановления, статусе и журнале.
+    redaction: Mutex<RedactionState>,
 }
 
 impl Shared {
@@ -136,8 +181,8 @@ impl Shared {
     }
 
     fn redact(&self, text: &str) -> String {
-        let profiles = self.redaction_profiles.lock().unwrap_or_else(|e| e.into_inner());
-        redact_text_with_profiles(text, profiles.iter())
+        let redaction = self.redaction.lock().unwrap_or_else(|e| e.into_inner());
+        redaction.redact(text)
     }
 
     fn publish_recovery_failure(&self, message: String) {
@@ -146,14 +191,6 @@ impl Shared {
         recovery.failure = Some(message.clone());
         recovery.push_event(RecoveryEvent::Failed(message));
     }
-}
-
-fn redact_text_with_profiles<'a>(text: &str, profiles: impl Iterator<Item = &'a ProxyProfile>) -> String {
-    let mut out = text.to_string();
-    for profile in profiles {
-        out = profile.redact_secrets(&out);
-    }
-    out
 }
 
 pub struct Engine {
@@ -178,7 +215,7 @@ impl Engine {
                     active: None,
                 }),
                 recovery: Mutex::new(RecoveryState::default()),
-                redaction_profiles: Mutex::new(Vec::new()),
+                redaction: Mutex::new(RedactionState::default()),
             }),
             state_dir,
             ops,
@@ -186,14 +223,42 @@ impl Engine {
         }
     }
 
-    /// Обновляет профили для маскирования секретов в сообщениях об ошибках
-    /// восстановления и статусе. Уже сохранённые текст ошибки и события
-    /// очищаются от секретов новых профилей без изменения состояния.
+    /// Обновляет секреты всех сохранённых профилей для маскирования в
+    /// сообщениях об ошибках восстановления, статусе и журнале. Дополнительные
+    /// секреты формы сохраняются. Уже сохранённые ошибки и события очищаются
+    /// от секретов новых профилей без изменения состояния.
     pub fn set_redaction_profiles(&self, profiles: &[ProxyProfile]) {
         {
-            let mut guard = self.shared.redaction_profiles.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = profiles.to_vec();
+            let mut redaction = self.shared.redaction.lock().unwrap_or_else(|e| e.into_inner());
+            redaction.set_profiles(profiles);
         }
+        self.update_redacted_state();
+    }
+
+    /// Задаёт дополнительные секреты вне сохранённых профилей (например,
+    /// логин, пароль и Basic-токен несохранённой формы).
+    pub fn set_redaction_extra_secrets(&self, secrets: &[String]) {
+        {
+            let mut redaction = self.shared.redaction.lock().unwrap_or_else(|e| e.into_inner());
+            redaction.set_extra(secrets);
+        }
+        self.update_redacted_state();
+    }
+
+    /// Одновременно обновляет секреты профилей и дополнительные секреты формы.
+    pub fn set_redaction_profiles_and_extra_secrets(
+        &self,
+        profiles: &[ProxyProfile],
+        extra_secrets: &[String],
+    ) {
+        {
+            let mut redaction = self.shared.redaction.lock().unwrap_or_else(|e| e.into_inner());
+            redaction.set_profiles_and_extra(profiles, extra_secrets);
+        }
+        self.update_redacted_state();
+    }
+
+    fn update_redacted_state(&self) {
         {
             let mut recovery = self.shared.lock_recovery();
             if let Some(failure) = recovery.failure.as_mut() {
@@ -206,7 +271,11 @@ impl Engine {
                     | RecoveryEvent::TimedOut(message) => {
                         *message = self.shared.redact(message);
                     }
-                    RecoveryEvent::Recovered { .. } => {}
+                    RecoveryEvent::Recovered { undone } => {
+                        for item in undone {
+                            *item = self.shared.redact(item);
+                        }
+                    }
                 }
             }
         }
@@ -273,7 +342,8 @@ impl Engine {
                 Ok(Some(report)) if report.is_clean() => {
                     let had_failure = recovery.failure.take().is_some();
                     if had_failure {
-                        recovery.push_event(RecoveryEvent::Recovered { undone: report.undone.clone() });
+                        let undone = report.undone.iter().map(|item| self.shared.redact(item)).collect();
+                        recovery.push_event(RecoveryEvent::Recovered { undone });
                     }
                     recovered_clean = true;
                 }
@@ -496,22 +566,21 @@ impl Engine {
     ) -> oneshot::Receiver<Result<Duration, String>> {
         let (tx, rx) = oneshot::channel();
         let protect = self.protect;
+        let redactor = self.redactor();
         self.rt.spawn(async move {
             let res = async {
                 let target = TargetAddr::parse(target.trim(), Some(443))
-                    .map_err(|e| redact_check_error(&profile, e))?;
+                    .map_err(|e| redact_check_error(&profile, &redactor, e))?;
                 let dialer = make_dialer(protect, &[&profile]).await;
                 let check_profile = profile.clone();
                 let up = tokio::task::spawn_blocking(move || Upstream::new(check_profile, dialer))
                     .await
                     .map_err(|e| {
-                        format!(
-                            "не удалось подготовить подключение: {}",
-                            profile.redact_secrets(&e.to_string())
-                        )
+                        let detail = redactor(&profile.redact_secrets(&e.to_string()));
+                        format!("не удалось подготовить подключение: {detail}")
                     })?
-                    .map_err(|e| redact_check_error(&profile, e))?;
-                up.probe(&target).await.map_err(|e| redact_check_error(&profile, e))
+                    .map_err(|e| redact_check_error(&profile, &redactor, e))?;
+                up.probe(&target).await.map_err(|e| redact_check_error(&profile, &redactor, e))
             }
             .await;
             match &res {
@@ -525,8 +594,8 @@ impl Engine {
 }
 
 /// Редактирует секреты только в полезной нагрузке ошибки, сохраняя метку категории.
-fn redact_check_error(profile: &ProxyProfile, err: bratsk_core::Error) -> String {
-    err.redact(|text| profile.redact_secrets(text)).to_string()
+fn redact_check_error(profile: &ProxyProfile, redactor: &Redactor, err: bratsk_core::Error) -> String {
+    err.redact(|text| redactor(&profile.redact_secrets(text))).to_string()
 }
 
 /// Dialer для соединений к прокси: на Windows — защищённый (физический интерфейс),
@@ -586,7 +655,7 @@ fn recovery_journal_error(error: &JournalError) -> String {
 fn apply_recovery_retry_result(shared: &Shared, result: Result<Option<RecoveryReport>, JournalError>) {
     let (failure, event, restored) = match result {
         Ok(Some(report)) if report.is_clean() => {
-            let undone = report.undone.clone();
+            let undone: Vec<String> = report.undone.iter().map(|item| shared.redact(item)).collect();
             info!("системные настройки восстановлены повтором отката: {}", undone.join("; "));
             (None, RecoveryEvent::Recovered { undone }, true)
         }
@@ -694,12 +763,13 @@ impl Job {
         let result = self.run_steps(&token, &mut changes, &mut published).await;
         let mut cleanup_failure = None;
         let cleanup = match changes {
-            Some(ch) => match rollback_changes(ch, &self.profile).await {
+            Some(ch) => match rollback_changes(ch, redactor_for(self.shared.clone())).await {
                 Ok(report) => {
                     if report.is_clean() {
                         let mut recovery = self.shared.lock_recovery();
                         if recovery.failure.take().is_some() {
-                            recovery.push_event(RecoveryEvent::Recovered { undone: report.undone.clone() });
+                            let undone = report.undone.iter().map(|item| self.shared.redact(item)).collect();
+                            recovery.push_event(RecoveryEvent::Recovered { undone });
                         }
                     } else {
                         cleanup_failure = Some(format!(
@@ -725,7 +795,7 @@ impl Job {
             (Err(e), None) => Err(e),
             (Err(e), Some(c)) => Err(format!("{e}; {c}")),
         };
-        let outcome = outcome.map_err(|e| self.profile.redact_secrets(&e));
+        let outcome = outcome.map_err(|e| self.shared.redact(&e));
         if published {
             info!("остановлено");
         }
@@ -789,10 +859,12 @@ impl Job {
             };
             if let Some(r) = rec {
                 if r.is_clean() {
-                    warn!("откатаны изменения прошлого сеанса: {:?}; ошибки: {:?}", r.undone, r.failed);
+                    let undone: Vec<String> = r.undone.iter().map(|item| self.shared.redact(item)).collect();
+                    let failed: Vec<String> = r.failed.iter().map(|item| self.shared.redact(item)).collect();
+                    warn!("откатаны изменения прошлого сеанса: {:?}; ошибки: {:?}", undone, failed);
                     let mut recovery = self.shared.lock_recovery();
                     if recovery.failure.take().is_some() {
-                        recovery.push_event(RecoveryEvent::Recovered { undone: r.undone });
+                        recovery.push_event(RecoveryEvent::Recovered { undone });
                     }
                 } else {
                     let message = self.shared.redact(&recovery_report_error(&r));
@@ -854,11 +926,11 @@ impl Job {
     }
 }
 
-async fn rollback_changes(changes: SystemChanges, profile: &ProxyProfile) -> Result<RecoveryReport, String> {
+async fn rollback_changes(changes: SystemChanges, redact: Redactor) -> Result<RecoveryReport, String> {
     match tokio::task::spawn_blocking(move || changes.rollback()).await {
         Ok(mut report) => {
             for failed in &mut report.failed {
-                *failed = profile.redact_secrets(failed);
+                *failed = redact(failed);
             }
             if report.is_clean() {
                 info!("системные настройки восстановлены");
@@ -868,7 +940,7 @@ async fn rollback_changes(changes: SystemChanges, profile: &ProxyProfile) -> Res
             Ok(report)
         }
         Err(e) => {
-            let e = profile.redact_secrets(&e.to_string());
+            let e = redact(&e.to_string());
             warn!("откат системных настроек прерван: {e}");
             Err(format!("откат системных настроек прерван: {e}"))
         }
