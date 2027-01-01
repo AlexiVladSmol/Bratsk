@@ -8382,8 +8382,13 @@ mod error_notice_recovery_tests {
             let message = format!("стартовый отказ {SAVED_USER}:{SAVED_PASS} Basic {SAVED_BASIC}");
             ops.fail_next_write(move |state| state == &prior, std::io::ErrorKind::PermissionDenied, &message);
         }
-        let (engine, recovered) =
-            engine_with_recovery(rt.handle().clone(), dir.path().to_path_buf(), ops.clone());
+        let settings = settings_with_credentials(Mode::LocalOnly);
+        let (engine, recovered) = engine_with_recovery_and_profiles(
+            rt.handle().clone(),
+            dir.path().to_path_buf(),
+            ops.clone(),
+            &settings.profiles,
+        );
         let report = recovered.expect("recover не падает").expect("журнал должен быть найден");
         assert!(!report.is_clean());
         assert!(engine.recovery_failure().is_some());
@@ -8396,7 +8401,7 @@ mod error_notice_recovery_tests {
             &cc,
             engine.clone(),
             shutdown,
-            settings_with_credentials(Mode::LocalOnly),
+            settings,
             dir.path().join("settings.toml"),
             Arc::new(MemoryStore::default()),
             LogBuffer::new(128),
@@ -8508,5 +8513,340 @@ mod error_notice_recovery_tests {
         assert!(!failed_engine.recovery_retry_running());
         assert!(matches!(failed_engine.status(), Status::Failed(_)));
         assert_eq!(failed_ops.current(), prior, "неудачная попытка включения не меняет прокси");
+    }
+
+    static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_logs() -> std::sync::MutexGuard<'static, ()> {
+        LOG_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn global_test_logs() -> &'static LogBuffer {
+        use tracing_subscriber::prelude::*;
+        static LOGS: OnceLock<LogBuffer> = OnceLock::new();
+        LOGS.get_or_init(|| {
+            let buffer = LogBuffer::new(100_000);
+            let subscriber = tracing_subscriber::registry()
+                .with(tracing_subscriber::filter::LevelFilter::TRACE)
+                .with(buffer.layer());
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            buffer
+        })
+    }
+
+    fn render_log_panel(
+        app: &mut BratskApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.log_panel(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn marked_logs(logs: &LogBuffer, marker: &str) -> Vec<LogLine> {
+        logs.since(0).into_iter().filter(|line| line.message.contains(marker)).collect()
+    }
+
+    fn marked_text(lines: &[LogLine]) -> String {
+        lines.iter().map(|line| line.message.clone()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn wait_for_marked_logs(logs: &LogBuffer, marker: &str) -> Vec<LogLine> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let lines = marked_logs(logs, marker);
+            if !lines.is_empty() {
+                return lines;
+            }
+            let all: String =
+                logs.since(0).into_iter().map(|line| line.message).collect::<Vec<_>>().join("\n");
+            assert!(Instant::now() < deadline, "в журнале не появилось «{marker}»: {all}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn app_log_lines(app: &BratskApp) -> String {
+        app.log_lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Наполняет журнал окна только строками текущего сценария (по маркеру),
+    /// чтобы параллельные тесты общего процесса не влияли на проверку.
+    fn sync_window_log(app: &mut BratskApp, lines: &[LogLine]) -> String {
+        let buffer = LogBuffer::new(lines.len().max(16));
+        for line in lines {
+            buffer.push(line.level, line.message.clone());
+        }
+        app.log = buffer;
+        app.log_seq = 0;
+        app.log_lines.clear();
+        app.poll();
+        app_log_lines(app)
+    }
+
+    /// Ошибка отката при остановке: синтетические секреты профиля не должны
+    /// попасть в Status::Failed, recovery_failure, уведомление, буфер обмена,
+    /// журнал tracing, строки журнала окна и отрисовку панели журнала.
+    #[test]
+    fn rollback_failure_redacts_status_notice_copy_and_log() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("error-redaction-rollback");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let engine = make_engine(&rt, dir.path(), ops.clone());
+        let settings = settings_with_credentials(Mode::SystemProxy);
+        engine.start(&settings).unwrap();
+        wait_for(&engine, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+        let installed = ops.current();
+        assert_ne!(installed, prior);
+
+        logs.clear();
+        let marker = "78-rollback-log-marker";
+        let fail_message = format!("{marker}: {SAVED_USER}:{SAVED_PASS} Basic {SAVED_BASIC}");
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                &fail_message,
+            );
+        }
+        assert_eq!(engine.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+        assert_eq!(ops.current(), installed, "неудачный откат не меняет систему");
+
+        let status_text = match engine.status() {
+            Status::Failed(message) => message,
+            other => panic!("ожидался Status::Failed после ошибки отката: {other:?}"),
+        };
+        assert!(status_text.contains(marker), "статус потерял текст ошибки: {status_text}");
+        assert!(status_text.contains("***"), "статус должен маскировать секреты: {status_text}");
+        assert_no_secrets(&status_text, "Status::Failed после ошибки отката");
+        let failure = engine.recovery_failure().expect("ошибка восстановления должна сохраниться");
+        assert!(failure.contains(marker), "{failure}");
+        assert_no_secrets(&failure, "engine.recovery_failure после ошибки отката");
+        let mut app = build_app(engine.clone(), &dir, settings);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.poll();
+        let (notice, is_error, _) =
+            app.notice.clone().expect("событие ошибки отката должно стать уведомлением");
+        assert!(is_error);
+        assert!(notice.contains(marker), "уведомление потеряло текст ошибки: {notice}");
+        assert!(notice.contains("***"), "уведомление должно маскировать секреты: {notice}");
+        assert_no_secrets(&notice, "уведомление об ошибке отката");
+
+        let log_lines = wait_for_marked_logs(logs, marker);
+        let logs_text = marked_text(&log_lines);
+        assert_no_secrets(&logs_text, "журнал tracing после ошибки отката");
+        let window_logs = sync_window_log(&mut app, &log_lines);
+        assert!(window_logs.contains(marker), "окно журнала не получило ошибку: {window_logs}");
+        assert_no_secrets(&window_logs, "строки журнала окна после ошибки отката");
+
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(rendered.contains("Ошибка:"), "{rendered}");
+        assert!(rendered.contains(marker), "{rendered}");
+        assert_no_secrets(&rendered, "верхняя панель со статусом и уведомлением");
+
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice, "копируется показанное редактированное уведомление");
+        assert!(copied.contains("***"), "{copied}");
+        assert_no_secrets(&copied, "копия уведомления об ошибке отката");
+
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert!(panel.contains(marker), "панель журнала не показывает ошибку: {panel}");
+        assert_no_secrets(&panel, "панель журнала после ошибки отката");
+        assert!(journal_exists(dir.path()), "журнал изменений остаётся для повтора");
+    }
+
+    /// Ошибка стартового восстановления и неудачный повтор не раскрывают
+    /// секреты ни в журнале tracing/окна, ни в уведомлении, статусе и копии.
+    #[test]
+    fn startup_and_retry_recovery_failures_redact_notice_copy_and_log() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("error-redaction-startup");
+        let prior = prior_proxy();
+        let ops = FakeOps::new(prior.clone());
+        let settings = settings_with_credentials(Mode::LocalOnly);
+        let installed = bratsk_platform::SystemProxyState {
+            enabled: true,
+            server: Some("127.0.0.1:18080".into()),
+            bypass: Some("<local>".into()),
+            ..Default::default()
+        };
+        {
+            let (mut changes, report) = bratsk_platform::SystemChanges::begin(dir.path(), ops.clone())
+                .expect("начало журнала прошлого сеанса");
+            assert!(report.is_none());
+            changes.set_system_proxy(&installed).expect("установка прокси в журнал");
+            changes.keep_journal_for_recovery();
+        }
+        logs.clear();
+        let startup_marker = "78-startup-log-marker";
+        let startup_message = format!("{startup_marker}: {SAVED_USER}:{SAVED_PASS} Basic {SAVED_BASIC}");
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                &startup_message,
+            );
+        }
+        let (engine, recovered) = engine_with_recovery_and_profiles(
+            rt.handle().clone(),
+            dir.path().to_path_buf(),
+            ops.clone(),
+            &settings.profiles,
+        );
+        let report = recovered.expect("recover не падает").expect("журнал должен быть найден");
+        assert!(!report.is_clean());
+        let failure = engine.recovery_failure().expect("ошибка стартового восстановления");
+        assert!(failure.contains(startup_marker), "{failure}");
+        assert!(failure.contains("***"), "{failure}");
+        assert_no_secrets(&failure, "engine.recovery_failure после стартового восстановления");
+
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = BratskApp::new(
+            &cc,
+            engine.clone(),
+            shutdown,
+            settings.clone(),
+            dir.path().join("settings.toml"),
+            Arc::new(MemoryStore::default()),
+            LogBuffer::new(128),
+        );
+        let ctx = cc.egui_ctx;
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let (notice, is_error, _) =
+            app.notice.clone().expect("ошибка стартового восстановления должна быть видна сразу");
+        assert!(is_error);
+        assert!(notice.contains(startup_marker), "{notice}");
+        assert_no_secrets(&notice, "стартовое уведомление об ошибке восстановления");
+        app.poll();
+        let startup_lines = wait_for_marked_logs(logs, startup_marker);
+        assert_no_secrets(&marked_text(&startup_lines), "журнал стартового восстановления");
+        let startup_window_logs = sync_window_log(&mut app, &startup_lines);
+        assert!(startup_window_logs.contains(startup_marker), "{startup_window_logs}");
+        assert_no_secrets(&startup_window_logs, "строки журнала окна после старта");
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(rendered.contains(startup_marker), "{rendered}");
+        assert_no_secrets(&rendered, "верхняя панель после стартового восстановления");
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice);
+        assert_no_secrets(&copied, "копия стартового уведомления об ошибке");
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert_no_secrets(&panel, "панель журнала после стартового восстановления");
+
+        // Неудачный повтор: фоновая ошибка тоже не должна утечь в журнал,
+        // уведомление и копию.
+        logs.clear();
+        let retry_marker = "78-retry-log-marker";
+        let retry_message = format!("{retry_marker}: {SAVED_USER}:{SAVED_PASS} Basic {SAVED_BASIC}");
+        {
+            let prior = prior.clone();
+            ops.fail_next_write(
+                move |state| state == &prior,
+                std::io::ErrorKind::PermissionDenied,
+                &retry_message,
+            );
+        }
+        let _ = click_top_bar(&mut app, &ctx, "Повторить откат");
+        wait_until(|| !engine.recovery_retry_running(), "повтор отката не завершился");
+        let failure = engine.recovery_failure().expect("ошибка повтора сохраняется");
+        assert!(failure.contains(retry_marker), "{failure}");
+        assert_no_secrets(&failure, "engine.recovery_failure после неудачного повтора");
+        app.poll();
+        let (notice, is_error, _) = app.notice.clone().expect("ошибка повтора должна быть видна");
+        assert!(is_error);
+        assert!(notice.contains(retry_marker), "{notice}");
+        assert_no_secrets(&notice, "уведомление о неудачном повторе");
+        let retry_lines = wait_for_marked_logs(logs, retry_marker);
+        assert_no_secrets(&marked_text(&retry_lines), "журнал tracing после неудачного повтора");
+        let retry_window_logs = sync_window_log(&mut app, &retry_lines);
+        assert!(retry_window_logs.contains(retry_marker), "{retry_window_logs}");
+        assert_no_secrets(&retry_window_logs, "строки журнала окна после неудачного повтора");
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert!(rendered.contains(retry_marker), "{rendered}");
+        assert_no_secrets(&rendered, "верхняя панель после неудачного повтора");
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice);
+        assert_no_secrets(&copied, "копия уведомления о неудачном повторе");
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert_no_secrets(&panel, "панель журнала после неудачного повтора");
+        assert!(journal_exists(dir.path()), "журнал изменений остаётся для следующего повтора");
+    }
+
+    /// Ошибка разбора повреждённого журнала может содержать фрагмент секрета
+    /// (например, unknown variant); в журнал, статус, уведомление и копию он
+    /// попадать не должен.
+    #[test]
+    fn corrupted_journal_error_redacts_secret_in_notice_copy_and_log() {
+        let _guard = lock_logs();
+        let logs = global_test_logs();
+        let rt = runtime();
+        let dir = TempDir::new("error-redaction-corrupt");
+        let ops = FakeOps::new(prior_proxy());
+        let settings = settings_with_credentials(Mode::LocalOnly);
+        let marker = "78-corrupt-log-marker";
+        let kind = format!("{marker}-{SAVED_PASS}");
+        let json = format!(r#"{{"version":1,"pid":1,"created_unix":0,"changes":[{{"kind":"{kind}"}}]}}"#);
+        std::fs::write(dir.path().join("journal.json"), json).unwrap();
+        logs.clear();
+        let (engine, recovered) = engine_with_recovery_and_profiles(
+            rt.handle().clone(),
+            dir.path().to_path_buf(),
+            ops,
+            &settings.profiles,
+        );
+        let report = recovered.expect("повреждённый журнал не должен ломать recover").expect("отчёт есть");
+        assert!(!report.is_clean());
+        let failure = engine.recovery_failure().expect("ошибка повреждённого журнала сохраняется");
+        assert!(failure.contains("повреждён"), "{failure}");
+        assert!(failure.contains(marker), "{failure}");
+        assert!(failure.contains("***"), "{failure}");
+        assert_no_secrets(&failure, "engine.recovery_failure при повреждённом журнале");
+        assert_eq!(engine.status(), Status::Stopped);
+
+        let shutdown = Arc::new(ShutdownController::new(engine.clone()));
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = BratskApp::new(
+            &cc,
+            engine.clone(),
+            shutdown,
+            settings,
+            dir.path().join("settings.toml"),
+            Arc::new(MemoryStore::default()),
+            LogBuffer::new(128),
+        );
+        let ctx = cc.egui_ctx;
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let (notice, is_error, _) = app.notice.clone().expect("ошибка повреждённого журнала видна");
+        assert!(is_error);
+        assert!(notice.contains("повреждён"), "{notice}");
+        assert!(notice.contains(marker), "{notice}");
+        assert_no_secrets(&notice, "уведомление о повреждённом журнале");
+        app.poll();
+        let corrupt_lines = wait_for_marked_logs(logs, marker);
+        assert_no_secrets(&marked_text(&corrupt_lines), "журнал при повреждённом журнале изменений");
+        let window_logs = sync_window_log(&mut app, &corrupt_lines);
+        assert!(window_logs.contains("повреждён"), "{window_logs}");
+        assert!(window_logs.contains(marker), "{window_logs}");
+        assert_no_secrets(&window_logs, "строки журнала окна при повреждённом журнале");
+        let rendered = rendered_text(&render_top_bar(&mut app, &ctx, Vec::new()));
+        assert_no_secrets(&rendered, "верхняя панель при повреждённом журнале");
+        let copied = copied_text(click_top_bar(&mut app, &ctx, "Скопировать"));
+        assert_eq!(copied, notice);
+        assert_no_secrets(&copied, "копия уведомления о повреждённом журнале");
+        let panel = rendered_text(&render_log_panel(&mut app, &ctx, Vec::new()));
+        assert_no_secrets(&panel, "панель журнала при повреждённом журнале");
     }
 }

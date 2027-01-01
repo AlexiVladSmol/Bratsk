@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bratsk_app::engine::{RecoveryEvent, ShutdownOutcome};
-use bratsk_app::{Engine, Mode, Status};
+use bratsk_app::{Engine, LogBuffer, Mode, Settings, Status};
 use bratsk_platform::journal::JournalError;
 use bratsk_platform::{SystemChanges, SystemProxyState};
 use support::{engine, journal_exists, original_proxy, runtime, settings, wait_for, FakeOps, Gate};
@@ -326,4 +326,113 @@ fn recovery_event_queue_is_bounded_and_success_after_failure_emits_recovered() {
     assert_eq!(e.recovery_failure(), None);
     assert_eq!(ops.current(), prior);
     assert!(!journal_exists(dir.path()));
+}
+const SECRET_USER: &str = "synthetic-78-saved-user";
+const SECRET_PASS: &str = "synthetic-78-saved-password";
+const SECRET_BASIC: &str = "c3ludGhldGljLTc4LXNhdmVkLXVzZXI6c3ludGhldGljLTc4LXNhdmVkLXBhc3N3b3Jk";
+
+fn settings_with_secret(mode: Mode) -> Settings {
+    let mut settings = settings(mode);
+    settings.profiles[0].username = Some(SECRET_USER.into());
+    settings.profiles[0].password = Some(SECRET_PASS.into());
+    settings
+}
+
+fn assert_no_secret(text: &str, place: &str) {
+    for (name, secret) in [("логин", SECRET_USER), ("пароль", SECRET_PASS), ("Basic-токен", SECRET_BASIC)]
+    {
+        assert!(!text.contains(secret), "в {place} попал {name}: {text}");
+    }
+}
+
+fn global_test_logs() -> &'static LogBuffer {
+    use std::sync::OnceLock;
+    use tracing_subscriber::prelude::*;
+
+    static LOGS: OnceLock<LogBuffer> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let buffer = LogBuffer::new(20_000);
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::TRACE)
+            .with(buffer.layer());
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        buffer
+    })
+}
+
+fn logs_since(logs: &LogBuffer, after_seq: u64) -> String {
+    logs.since(after_seq).into_iter().map(|line| line.message).collect::<Vec<_>>().join("\n")
+}
+
+/// Стартовое восстановление: ошибка с секретами профиля не попадает в
+/// recovery_failure, события и журнал tracing (включая предупреждение отката).
+#[test]
+fn startup_recovery_failure_redacts_failure_events_and_log() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let prior = original_proxy();
+    let ops = FakeOps::new(prior.clone());
+    let installed = leave_recovery_journal(dir.path(), ops.clone());
+    let settings = settings_with_secret(Mode::LocalOnly);
+    let e = engine(&rt, dir.path(), ops.clone());
+    e.set_redaction_profiles(&settings.profiles);
+    let marker = "engine-78-startup-marker";
+    let message = format!("{marker} {SECRET_USER}:{SECRET_PASS} Basic {SECRET_BASIC}");
+    fail_restore(&ops, &prior, &message);
+    let logs = global_test_logs();
+    let before = logs.since(0).last().map(|line| line.seq).unwrap_or(0);
+
+    let report = e.recover().unwrap().expect("журнал прошлого сеанса должен быть найден");
+    assert!(!report.is_clean());
+    let failure = e.recovery_failure().expect("ошибка восстановления сохраняется");
+    assert!(failure.contains(marker), "ошибка потеряла текст: {failure}");
+    assert_no_secret(&failure, "recovery_failure стартового восстановления");
+    let events = take_events(&e);
+    assert!(
+        matches!(&events[..], [RecoveryEvent::Failed(message)] if message.contains(marker)),
+        "ожидалось событие Failed с текстом ошибки: {events:?}"
+    );
+    assert_no_secret(&format!("{events:?}"), "события стартового восстановления");
+    let logs_text = logs_since(logs, before);
+    assert!(logs_text.contains(marker), "журнал не содержит ошибку восстановления: {logs_text}");
+    assert_no_secret(&logs_text, "журнал стартового восстановления");
+    assert_eq!(ops.current(), installed);
+    assert!(journal_exists(dir.path()), "журнал сохраняется для повтора");
+}
+
+/// Ошибка отката при остановке: Status::Failed, recovery_failure и события
+/// не раскрывают логин/пароль/Basic-токен активного профиля.
+#[test]
+fn shutdown_rollback_failure_redacts_status_failure_and_events() {
+    let rt = runtime(2);
+    let dir = tempfile::tempdir().unwrap();
+    let prior = original_proxy();
+    let ops = FakeOps::new(prior.clone());
+    let e = engine(&rt, dir.path(), ops.clone());
+    let settings = settings_with_secret(Mode::SystemProxy);
+    e.start(&settings).unwrap();
+    wait_for(&e, |status| matches!(status, Status::Running { .. }), Duration::from_secs(5));
+    let installed = ops.current();
+    let marker = "engine-78-shutdown-marker";
+    let message = format!("{marker} {SECRET_USER}:{SECRET_PASS} Basic {SECRET_BASIC}");
+    fail_restore(&ops, &prior, &message);
+
+    assert_eq!(e.shutdown(Duration::from_secs(5)), ShutdownOutcome::Completed);
+    let status_text = match e.status() {
+        Status::Failed(message) => message,
+        other => panic!("ожидался Status::Failed после ошибки отката: {other:?}"),
+    };
+    assert!(status_text.contains(marker), "статус потерял текст ошибки: {status_text}");
+    assert_no_secret(&status_text, "Status::Failed после ошибки отката");
+    let failure = e.recovery_failure().expect("ошибка восстановления сохраняется");
+    assert!(failure.contains(marker), "{failure}");
+    assert_no_secret(&failure, "recovery_failure после ошибки отката");
+    let events = take_events(&e);
+    assert!(
+        matches!(&events[..], [RecoveryEvent::Failed(message)] if message.contains(marker)),
+        "ожидалось событие Failed: {events:?}"
+    );
+    assert_no_secret(&format!("{events:?}"), "события ошибки отката");
+    assert_eq!(ops.current(), installed);
+    assert!(journal_exists(dir.path()));
 }
